@@ -8,23 +8,14 @@
 -keepattributes *Annotation*
 -keepattributes InnerClasses,EnclosingMethod
 
-# Keep fields and constructors for serializable models and Navigation 3 route arguments
--keepclassmembers @kotlinx.serialization.Serializable class com.clinref.app.** {
-    <fields>;
-    <init>(...);
-}
-
 # Compose
 -dontwarn androidx.compose.**
 
-# Koog AI agents (zero reflection with native SimpleTool)
+# Koog AI agents (zero reflection with native Tool<Args, Result>)
 -dontwarn ai.koog.utils.io.**
 
 # Koog tool parameter descriptions for LLM JSON schema generation
 -keep @interface ai.koog.agents.core.tools.annotations.LLMDescription
-
-# Koog native class-based tools (zero reflection required)
--keep class com.clinref.app.data.tools.** { *; }
 
 # Ktor (engine discovery handled by Ktor consumer rules)
 -dontwarn java.lang.management.**

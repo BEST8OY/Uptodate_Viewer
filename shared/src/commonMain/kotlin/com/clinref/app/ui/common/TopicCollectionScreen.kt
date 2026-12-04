@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItemShapes
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
@@ -254,16 +255,17 @@ fun TopicCollectionScreen(
                     title = {
                         Text(
                             text = strings.title,
-                            style = if (adaptiveInfo.isCompactHeight) MaterialTheme.typography.titleLarge
-                                   else MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                            style = LocalTextStyle.current.copy(fontWeight = FontWeight.Bold),
+                            maxLines = if (adaptiveInfo.isCompactHeight) 1 else 2,
                         )
                     },
                     subtitle = if (entries.isNotEmpty()) {
                         {
                             Text(
                                 text = strings.subtitle(entries.size),
-                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     } else null,

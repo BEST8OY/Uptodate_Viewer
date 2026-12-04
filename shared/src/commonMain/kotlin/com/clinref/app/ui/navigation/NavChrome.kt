@@ -20,8 +20,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -53,6 +57,14 @@ val TopLevelRoute.icon: ImageVector
         HistoryRoute -> Icons.AutoMirrored.Filled.List
         FavoritesRoute -> Icons.Default.Favorite
         AiRoute -> Icons.AutoMirrored.Filled.Chat
+    }
+
+val TopLevelRoute.unselectedIcon: ImageVector
+    get() = when (this) {
+        TocRoute -> Icons.Outlined.Home
+        HistoryRoute -> Icons.AutoMirrored.Outlined.List
+        FavoritesRoute -> Icons.Outlined.FavoriteBorder
+        AiRoute -> Icons.AutoMirrored.Outlined.Chat
     }
 
 @Composable
@@ -87,7 +99,7 @@ internal fun ClinRefNavRail(
                         onClick = { onNavigate(route) },
                         icon = {
                             Icon(
-                                imageVector = route.icon,
+                                imageVector = if (isSelected) route.icon else route.unselectedIcon,
                                 contentDescription = route.title
                             )
                         },
@@ -129,7 +141,7 @@ internal fun BoxScope.ClinRefBottomBar(
                     onClick = { onNavigate(route) },
                     icon = {
                         Icon(
-                            imageVector = route.icon,
+                            imageVector = if (isSelected) route.icon else route.unselectedIcon,
                             contentDescription = route.title
                         )
                     },

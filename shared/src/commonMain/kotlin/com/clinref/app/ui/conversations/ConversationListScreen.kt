@@ -6,6 +6,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -65,6 +67,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButtonMenu
 import androidx.compose.material3.FloatingActionButtonMenuItem
+import androidx.compose.material3.FloatingToolbarDefaults
+import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,6 +93,7 @@ import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -128,6 +133,7 @@ import androidx.navigation3.runtime.NavKey
 import com.clinref.app.domain.ai.PatientProfile
 import com.clinref.app.repository.ConversationBackup
 import com.clinref.app.ui.adaptive.AdaptiveTokens
+import com.clinref.app.ui.adaptive.BottomSafeInsetsExcludingIme
 import com.clinref.app.ui.adaptive.CenteredReadableContainer
 import com.clinref.app.ui.adaptive.EndSafeInsets
 import com.clinref.app.ui.adaptive.HorizontalSafeInsets
@@ -164,11 +170,19 @@ import org.koin.compose.viewmodel.koinViewModel
 fun ConversationListScreen(
     onConversationSelected: (String) -> Unit,
     onOpenSettings: () -> Unit = {},
+    onSelectionModeChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     reselectEvents: Flow<NavKey> = emptyFlow(),
     viewModel: ConversationListViewModel = koinViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(uiState.isSelectionMode) {
+        onSelectionModeChanged(uiState.isSelectionMode)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onSelectionModeChanged(false) }
+    }
     val listState = rememberLazyListState()
     listState.bindReselectScrollToTop(reselectEvents, AiRoute)
     val snackbarHostState = remember { SnackbarHostState() }
@@ -358,7 +372,7 @@ fun ConversationListContent(
     val bottomInsetPadding = rememberContentBottomPadding(16.dp)
     val fabBottomPadding = rememberContentBottomPadding(0.dp)
     val snackbarBottomPadding = if (uiState.isSelectionMode) {
-        bottomInsetPadding
+        rememberContentBottomPadding(88.dp)
     } else {
         rememberContentBottomPadding(80.dp)
     }
@@ -421,15 +435,6 @@ fun ConversationListContent(
                     scrollBehavior = topAppBarScrollBehavior,
                     onToggleSelectionMode = onToggleSelectionMode,
                     onSelectAll = onSelectAll,
-                    onTogglePinSelected = onTogglePinSelected,
-                    onDeleteSelected = onShowDeleteConfirmation,
-                    onRenameSingleSelected = {
-                        val singleId = uiState.selectedIds.singleOrNull()
-                        if (singleId != null) {
-                            val session = uiState.conversations.find { it.id == singleId }
-                            onSessionToRenameChange(session)
-                        }
-                    },
                     onOpenSettings = onOpenSettings
                 )
             }
@@ -651,11 +656,72 @@ fun ConversationListContent(
                 )
             }
         }
+
+        // Contextual Floating Toolbar for selection batch actions (replaces bottom NavigationBar)
+        AnimatedVisibility(
+            visible = uiState.isSelectionMode,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(BottomSafeInsetsExcludingIme)
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            enter = slideInVertically(animationSpec = motionScheme.defaultSpatialSpec()) { it } +
+                fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
+            exit = slideOutVertically(animationSpec = nonBouncyExitSpring()) { it } +
+                fadeOut(animationSpec = motionScheme.fastEffectsSpec())
+        ) {
+            HorizontalFloatingToolbar(
+                expanded = true,
+                colors = FloatingToolbarDefaults.vibrantFloatingToolbarColors(),
+                modifier = Modifier.testTag("selection_floating_toolbar")
+            ) {
+                if (uiState.selectedIds.size == 1) {
+                    IconButton(
+                        onClick = {
+                            val singleId = uiState.selectedIds.singleOrNull()
+                            if (singleId != null) {
+                                val session = uiState.conversations.find { it.id == singleId }
+                                onSessionToRenameChange(session)
+                            }
+                        },
+                        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Rename consultation"
+                        )
+                    }
+                }
+
+                val hasSelection = uiState.selectedIds.isNotEmpty()
+
+                IconButton(
+                    onClick = onTogglePinSelected,
+                    enabled = hasSelection,
+                    modifier = Modifier.pointerHoverIcon(if (hasSelection) PointerIcon.Hand else PointerIcon.Default)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PushPin,
+                        contentDescription = "Pin or unpin selected"
+                    )
+                }
+
+                IconButton(
+                    onClick = onShowDeleteConfirmation,
+                    enabled = hasSelection,
+                    modifier = Modifier.pointerHoverIcon(if (hasSelection) PointerIcon.Hand else PointerIcon.Default)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Delete selected"
+                    )
+                }
+            }
+        }
     }
 }
 
 /**
- * Clean Top app bar with docked search and standard M3 multi-selection bar.
+ * Clean Top app bar with docked search and standard M3 contextual selection header.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -665,9 +731,6 @@ private fun ClinicalMessengerHeader(
     scrollBehavior: TopAppBarScrollBehavior,
     onToggleSelectionMode: () -> Unit,
     onSelectAll: () -> Unit,
-    onTogglePinSelected: () -> Unit,
-    onDeleteSelected: () -> Unit,
-    onRenameSingleSelected: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -688,31 +751,7 @@ private fun ClinicalMessengerHeader(
                 }
             },
             actions = {
-                // If exactly 1 item selected, allow renaming
-                if (uiState.selectedIds.size == 1) {
-                    IconButton(onClick = onRenameSingleSelected) {
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = "Rename consultation"
-                        )
-                    }
-                }
-
-                IconButton(onClick = onTogglePinSelected) {
-                    Icon(
-                        imageVector = Icons.Default.PushPin,
-                        contentDescription = "Pin or unpin selected"
-                    )
-                }
-
-                IconButton(onClick = onDeleteSelected) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "Delete selected"
-                    )
-                }
-
-                // Show Select All ONLY when partially selected (Close X handles deselect/exit)
+                // Keep at most 1 action in contextual TopAppBar; batch actions live in the bottom toolbar.
                 val notAllSelected = uiState.selectedIds.size < uiState.filteredConversations.size &&
                     uiState.filteredConversations.isNotEmpty()
                 if (notAllSelected) {
@@ -778,7 +817,7 @@ private fun ClinicalMessengerHeader(
                 scrollBehavior = scrollBehavior,
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surface
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
                 )
             )
 

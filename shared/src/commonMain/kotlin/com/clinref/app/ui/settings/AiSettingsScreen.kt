@@ -200,8 +200,7 @@ fun AiSettingsContent(
                 title = {
                     Text(
                         text = "AI Orchestration",
-                        style = if (adaptiveInfo.isCompactHeight) MaterialTheme.typography.titleLarge
-                               else MaterialTheme.typography.headlineMedium
+                        maxLines = if (adaptiveInfo.isCompactHeight) 1 else 2
                     )
                 },
                 navigationIcon = {

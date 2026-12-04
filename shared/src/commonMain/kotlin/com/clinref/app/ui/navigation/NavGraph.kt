@@ -102,6 +102,7 @@ fun NavGraph(
 
     val navigator = remember(navigationState) { Navigator(navigationState) }
     var selectedGraphicId by rememberSaveable { mutableStateOf<String?>(null) }
+    var isAiSelectionMode by remember { mutableStateOf(false) }
 
     BackHandler(
         enabled = !navigationState.isOnSubRoute && navigationState.topLevelRoute != navigationState.startRoute
@@ -163,6 +164,7 @@ fun NavGraph(
                     onOpenSettings = {
                         navigator.navigate(AiSettingsRoute)
                     },
+                    onSelectionModeChanged = { isAiSelectionMode = it },
                     reselectEvents = navigator.reselectEvents
                 )
             }
@@ -184,7 +186,9 @@ fun NavGraph(
 
     val isWideScreen = adaptiveInfo.useNavigationRail
     val isLargeWindow = adaptiveInfo.isLargeWindow
-    val bottomBarVisible = !navigationState.isOnSubRoute && !isWideScreen
+    val bottomBarVisible = !navigationState.isOnSubRoute &&
+        !isWideScreen &&
+        !(navigationState.topLevelRoute == AiRoute && isAiSelectionMode)
     val navRailVisible = isWideScreen && (isLargeWindow || !navigationState.isOnSubRoute)
     val motion = rememberNavMotion()
 

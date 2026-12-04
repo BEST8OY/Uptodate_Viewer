@@ -47,6 +47,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -416,27 +417,16 @@ fun ChatScreen(
                                 title = {
                                     Text(
                                         text = conversationTitle.ifBlank { "Clinical Workspace" },
-                                        style = if (paneAdaptiveInfo.isCompactHeight) {
-                                            MaterialTheme.typography.titleMedium.copy(
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        } else {
-                                            MaterialTheme.typography.titleLarge.copy(
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        },
-                                        maxLines = 1,
+                                        style = LocalTextStyle.current.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        maxLines = if (paneAdaptiveInfo.isCompactHeight) 1 else 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 },
                             subtitle = {
                                 Text(
                                     text = "${config.provider.displayName} · ${config.model.ifBlank { "Default" }}",
-                                    style = if (paneAdaptiveInfo.isCompactHeight) {
-                                        MaterialTheme.typography.bodySmall
-                                    } else {
-                                        MaterialTheme.typography.bodyMedium
-                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant

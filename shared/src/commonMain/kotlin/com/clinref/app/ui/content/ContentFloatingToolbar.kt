@@ -29,6 +29,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AppBarRow
+import androidx.compose.material3.AppBarScope
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingToolbarDefaults
@@ -52,6 +55,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
@@ -59,7 +64,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -103,7 +107,7 @@ internal fun ContentFloatingToolbar(
     interactive: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    val vibrantColors = FloatingToolbarDefaults.vibrantFloatingToolbarColors()
+    val standardColors = FloatingToolbarDefaults.standardFloatingToolbarColors()
     val motionScheme = MaterialTheme.motionScheme
     val textCharSequence = searchFieldState.text
     val isQueryNotEmpty = textCharSequence.isNotEmpty()
@@ -120,7 +124,7 @@ internal fun ContentFloatingToolbar(
         if (isSearching) {
             HorizontalFloatingToolbar(
                 expanded = true,
-                colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
+                colors = standardColors,
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                 modifier = Modifier
                     .padding(horizontal = 16.dp)
@@ -269,17 +273,23 @@ internal fun ContentFloatingToolbar(
                 contentAlignment = Alignment.Center
             ) {
                 val isNarrow = maxWidth < AdaptiveTokens.CompactToolbarBreakpoint
+                val horizontalPadding = if (isNarrow) 4.dp else 12.dp
+                // Bound AppBarRow width so HorizontalFloatingToolbar stays within 16dp edge margins
+                // alongside the 56dp FAB + 8dp gap and collapses excess trailing items into overflow.
+                val maxActionRowWidth = (maxWidth - 32.dp - 56.dp - 8.dp - horizontalPadding * 2)
+                    .coerceAtLeast(48.dp)
 
                 HorizontalFloatingToolbar(
                     expanded = true,
-                    contentPadding = if (isNarrow) PaddingValues(horizontal = 4.dp, vertical = 0.dp) else PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 0.dp),
                     floatingActionButton = {
                         TooltipBox(
                             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
                             tooltip = { AccessiblePlainTooltip("Search in document") },
                             state = rememberTooltipState()
                         ) {
-                            FloatingToolbarDefaults.VibrantFloatingActionButton(
+                            FloatingToolbarDefaults.StandardFloatingActionButton(
                                 onClick = onSearchClick,
                                 shape = CircleShape,
                                 modifier = Modifier
@@ -291,93 +301,110 @@ internal fun ContentFloatingToolbar(
                             }
                         }
                     },
-                    colors = vibrantColors,
+                    colors = standardColors,
                     content = {
-                        TooltipBox(
-                            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                            tooltip = { AccessiblePlainTooltip("Back") },
-                            state = rememberTooltipState()
+                        AppBarRow(
+                            modifier = Modifier.widthIn(max = maxActionRowWidth)
                         ) {
-                            IconButton(
-                                onClick = onBackClick,
+                            toolbarOverflowAction(
+                                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                                tooltip = "Back",
+                                menuLabel = "Back",
+                                contentDescription = "Back",
+                                testTag = "toolbar_back",
                                 enabled = canGoBack,
-                                modifier = Modifier
-                                    .testTag("toolbar_back")
-                                    .pointerHoverIcon(if (canGoBack) PointerIcon.Hand else PointerIcon.Default)
-                                    .focusProperties { canFocus = interactive && !isSearching }
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                            }
-                        }
-                        TooltipBox(
-                            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                            tooltip = { AccessiblePlainTooltip("Forward") },
-                            state = rememberTooltipState()
-                        ) {
-                            IconButton(
-                                onClick = onForwardClick,
+                                canFocus = interactive && !isSearching,
+                                onClick = onBackClick
+                            )
+                            toolbarOverflowAction(
+                                icon = Icons.AutoMirrored.Filled.ArrowForward,
+                                tooltip = "Forward",
+                                menuLabel = "Forward",
+                                contentDescription = "Forward",
+                                testTag = "toolbar_forward",
                                 enabled = canGoForward,
-                                modifier = Modifier
-                                    .testTag("toolbar_forward")
-                                    .pointerHoverIcon(if (canGoForward) PointerIcon.Hand else PointerIcon.Default)
-                                    .focusProperties { canFocus = interactive && !isSearching }
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Forward")
-                            }
-                        }
-                        TooltipBox(
-                            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                            tooltip = { AccessiblePlainTooltip("Home / Contents") },
-                            state = rememberTooltipState()
-                        ) {
-                            IconButton(
-                                onClick = onHomeClick,
-                                modifier = Modifier
-                                    .testTag("toolbar_home")
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .focusProperties { canFocus = interactive && !isSearching }
-                            ) {
-                                Icon(Icons.Default.Home, contentDescription = "Contents")
-                            }
-                        }
-                        TooltipBox(
-                            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                            tooltip = { AccessiblePlainTooltip("Outline") },
-                            state = rememberTooltipState()
-                        ) {
-                            IconButton(
-                                onClick = onOutlineClick,
+                                canFocus = interactive && !isSearching,
+                                onClick = onForwardClick
+                            )
+                            toolbarOverflowAction(
+                                icon = Icons.Default.Home,
+                                tooltip = "Home / Contents",
+                                menuLabel = "Contents",
+                                contentDescription = "Contents",
+                                testTag = "toolbar_home",
+                                enabled = true,
+                                canFocus = interactive && !isSearching,
+                                onClick = onHomeClick
+                            )
+                            toolbarOverflowAction(
+                                icon = Icons.Default.Menu,
+                                tooltip = "Outline",
+                                menuLabel = "Outline",
+                                contentDescription = "Outline",
+                                testTag = "toolbar_outline",
                                 enabled = outlineEnabled,
-                                modifier = Modifier
-                                    .testTag("toolbar_outline")
-                                    .pointerHoverIcon(if (outlineEnabled) PointerIcon.Hand else PointerIcon.Default)
-                                    .focusProperties { canFocus = interactive && !isSearching }
-                            ) {
-                                Icon(Icons.Default.Menu, contentDescription = "Outline")
-                            }
-                        }
-                        TooltipBox(
-                            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                            tooltip = { AccessiblePlainTooltip(if (isFavorite) "Remove favorite" else "Add favorite") },
-                            state = rememberTooltipState()
-                        ) {
-                            IconButton(
-                                onClick = onFavoriteClick,
-                                modifier = Modifier
-                                    .testTag("toolbar_favorite")
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .focusProperties { canFocus = interactive && !isSearching }
-                            ) {
-                                Icon(
-                                    imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites"
-                                )
-                            }
+                                canFocus = interactive && !isSearching,
+                                onClick = onOutlineClick
+                            )
+                            toolbarOverflowAction(
+                                icon = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                tooltip = if (isFavorite) "Remove favorite" else "Add favorite",
+                                menuLabel = if (isFavorite) "Remove favorite" else "Add favorite",
+                                contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
+                                testTag = "toolbar_favorite",
+                                enabled = true,
+                                canFocus = interactive && !isSearching,
+                                onClick = onFavoriteClick
+                            )
                         }
                     }
                 )
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+private fun AppBarScope.toolbarOverflowAction(
+    icon: ImageVector,
+    tooltip: String,
+    menuLabel: String,
+    contentDescription: String,
+    testTag: String,
+    enabled: Boolean,
+    canFocus: Boolean,
+    onClick: () -> Unit
+) {
+    customItem(
+        appbarContent = {
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                tooltip = { AccessiblePlainTooltip(tooltip) },
+                state = rememberTooltipState()
+            ) {
+                IconButton(
+                    onClick = onClick,
+                    enabled = enabled,
+                    modifier = Modifier
+                        .testTag(testTag)
+                        .pointerHoverIcon(if (enabled) PointerIcon.Hand else PointerIcon.Default)
+                        .focusProperties { this.canFocus = canFocus }
+                ) {
+                    Icon(imageVector = icon, contentDescription = contentDescription)
+                }
+            }
+        },
+        menuContent = { state ->
+            DropdownMenuItem(
+                text = { Text(menuLabel) },
+                leadingIcon = { Icon(imageVector = icon, contentDescription = null) },
+                enabled = enabled,
+                onClick = {
+                    state.dismiss()
+                    onClick()
+                }
+            )
+        }
+    )
 }
 
