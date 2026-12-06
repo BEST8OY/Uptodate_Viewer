@@ -317,6 +317,7 @@ html {
 body {
     margin: 0;
     padding: 0;
+    overflow-x: clip;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     font-size: 1rem;
     line-height: 1.6;
@@ -371,10 +372,12 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     fun layoutContainers(): String = """
 /* Layout Containers */
 .utdArticleSection, #topicContent, #topicContentCalculator {
+    width: 100%;
     max-width: 860px;
     margin: 0 auto;
     padding: 24px 20px 120px;
     overflow-x: auto;
+    overflow-wrap: break-word;
     -webkit-user-select: text;
     user-select: text;
 }
@@ -451,7 +454,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     margin: 8px 0;
 }
 #topicText { margin-top: 12px; }
-#topicText p { margin: 14px 0; text-align: left; }
+#topicText p { margin: 14px 0; text-align: left; word-break: break-word; overflow-wrap: anywhere; }
+#topicText li, .utdCallout .collapseContent, #disclaimer, #disclaimerContent { word-break: break-word; overflow-wrap: anywhere; }
 """.trimIndent()
 
     // ── Headings ─────────────────────────────────────────────────────
@@ -525,7 +529,13 @@ h6.h6 {
 
     fun links(): String = """
 /* Links */
-a { color: var(--primary); text-decoration: none; transition: color 0.15s; }
+a {
+    color: var(--primary);
+    text-decoration: none;
+    transition: color 0.15s;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
 a:hover { text-decoration: underline; }
 
 .medical, .medical_review, .abstract_t, .external, .contributor { color: var(--primary); }
@@ -805,6 +815,15 @@ ${sharedTableStyles()}
 /* Long references with raw URLs */
 .breakAll {
     word-break: break-all;
+    overflow-wrap: anywhere;
+}
+.reference {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+#reference li {
+    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 """.trimIndent()
 
@@ -862,6 +881,7 @@ ${sharedTableStyles()}
 }
 
 .drugH1Div { margin: 0 0 14px; }
+.drugH1Div p, .drugH1Div li { word-break: break-word; overflow-wrap: anywhere; }
 .drugH1Div ul { margin: 10px 0 0 20px; padding: 0; }
 .drugH1Div li { margin: 6px 0; line-height: 1.6; }
 
@@ -1012,6 +1032,22 @@ ${sharedTableStyles()}
 #topicContentCalculator { padding-top: 24px; }
 #mc3k { font-family: inherit; color: var(--text); overflow-x: auto; }
 
+.ac { text-align: center; }
+.al { text-align: left; }
+.ar, .ar42 { text-align: right; }
+.arm { text-align: right; vertical-align: middle; }
+.alm { text-align: left; vertical-align: middle; }
+.alnw, .alnw5, .alnwm { text-align: left; white-space: nowrap; }
+.arnw { text-align: right; white-space: nowrap; }
+.acnw { text-align: center; white-space: nowrap; }
+
+.medCalcTitleBox {
+    width: 100%;
+    border: none !important;
+    margin: 0 !important;
+}
+.medCalcTitleBox td { border: none !important; padding: 0 !important; }
+
 .medCalcFontTitleBox {
     display: block;
     font-size: 1.4rem;
@@ -1021,8 +1057,17 @@ ${sharedTableStyles()}
 }
 
 .medCalcFontIO { font-size: 1rem; font-weight: 700; color: var(--primary); }
-.medCalcFontCCTabBold, .medCalcFontOneBold { font-size: 0.95rem; font-weight: 600; color: var(--heading); }
-.medCalcFontOne { font-size: 0.9rem; color: var(--text); }
+.medCalcFontCCTabBold, .medCalcFontOneBold, .medCalcFontOneBoldClick { font-size: 0.95rem; font-weight: 600; color: var(--heading); }
+.medCalcFontZeroBold { font-size: 0.85rem; font-weight: 600; color: var(--heading); }
+.medCalcFontOne, .medCalcFontCCTab { font-size: 0.9rem; color: var(--text); }
+.medCalcFontOneClick, .medCalcFontOneBoldClick { cursor: pointer; padding: 4px 6px; border-radius: 4px; display: inline-block; }
+.resultBold { font-weight: 700 !important; color: var(--primary) !important; }
+.aared { color: var(--danger); font-weight: 600; }
+.parentNote { font-weight: 600; }
+.childNoteList { margin: 4px 0 4px 16px; }
+.childNote { font-size: 0.85rem; color: var(--text-secondary); }
+.td20 { width: 20%; }
+.td40percent { width: 40%; }
 
 .medCalcFontSelect {
     padding: 8px 12px;
@@ -1033,6 +1078,7 @@ ${sharedTableStyles()}
     width: 100%;
     max-width: 100%;
     min-width: 0;
+    min-height: 40px;
     font-size: 0.9rem;
 }
 @media (min-width: 480px) {
@@ -1056,7 +1102,7 @@ ${sharedTableStyles()}
     overflow-x: auto;
 }
 
-.medCalcFormuliBoxWhite {
+.medCalcFormuliBoxWhite, .medCalcFormulaBoxWhite {
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -1071,7 +1117,7 @@ ${sharedTableStyles()}
     white-space: nowrap;
 }
 
-.medCalcFontRef { font-size: 0.85rem; color: var(--text-secondary); }
+.medCalcFontRef { font-size: 0.85rem; color: var(--text-secondary); word-break: break-word; overflow-wrap: anywhere; }
 
 .medCalcFontTwo {
     font-size: 0.85rem;
@@ -1089,17 +1135,22 @@ ${sharedTableStyles()}
 #mc3k table[border] { border: 1px solid var(--border); }
 #mc3k table[border] td, #mc3k table[border] th { border: 1px solid var(--border); }
 
+.tableb1p4c { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 0.9rem; }
+.tableb1p4c td, .tableb1p4c th { padding: 8px 10px; border: 1px solid var(--border); }
+
 #calc_main { overflow-x: auto; }
 #calc_main table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 #calc_main td, #calc_main th { padding: 10px 12px; border: 1px solid var(--border); }
-#calc_main tr:first-child td { background: var(--surface) !important; }
+#calc_main th { background: var(--surface); color: var(--heading); font-weight: 600; }
+#calc_main tr[style*="background-color"] { background-color: transparent !important; }
+#calc_main tr[style*="background-color"]:nth-child(even) { background-color: var(--surface) !important; }
 
 #calc_tables_above_notes { margin-top: 20px; }
 #pretextrefs { margin-top: 16px; min-height: 8px; }
 #calc_notes ul { margin: 12px 0 12px 24px; }
-#calc_notes li { margin: 8px 0; }
+#calc_notes li { margin: 8px 0; word-break: break-word; overflow-wrap: anywhere; }
 #calc_refs ol { margin: 12px 0 12px 24px; }
-#calc_refs li { margin: 8px 0; }
+#calc_refs li { margin: 8px 0; word-break: break-word; overflow-wrap: anywhere; }
 
 #printDisclaimer, #disclaimerCalculator {
     margin-top: 24px;
@@ -1120,7 +1171,17 @@ ${sharedTableStyles()}
     color: var(--text);
     font-size: 1rem;
     max-width: 100%;
+    min-height: 40px;
     transition: border-color 0.15s;
+}
+
+#calc_main input[type="radio"],
+#calc_main input[type="checkbox"] {
+    accent-color: var(--primary);
+    width: 18px;
+    height: 18px;
+    vertical-align: middle;
+    cursor: pointer;
 }
 
 #calc_main input[type="number"]:focus,
@@ -1138,10 +1199,27 @@ ${sharedTableStyles()}
     cursor: default;
 }
 
+#calc_buttons {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    margin: 16px 0;
+}
+
+#calc_buttons .ac {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    width: 100%;
+}
+
 #calc_buttons input[type="submit"],
 #calc_buttons input[type="button"],
 #calc_buttons input[type="reset"] {
     padding: 10px 24px;
+    min-height: 40px;
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--surface);
@@ -1178,6 +1256,7 @@ ${sharedTableStyles()}
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 body {
+    overflow-x: clip;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     font-size: 15px;
     line-height: 1.6;
@@ -1190,7 +1269,12 @@ body {
 
 ${selectionStyles()}
 
-a { color: var(--primary); text-decoration: none; }
+a {
+    color: var(--primary);
+    text-decoration: none;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
 a:hover { text-decoration: underline; }
 """.trimIndent()
 
@@ -1328,6 +1412,16 @@ a:hover { text-decoration: underline; }
 .graphic_reference ol { margin: 8px 0 0 20px; padding: 0; }
 .graphic_reference li { margin: 4px 0; }
 
+.graphic_lgnd, .graphic_footnotes, .graphic_reference {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+
+.breakAll {
+    word-break: break-all;
+    overflow-wrap: anywhere;
+}
+
 #graphicVersion {
     font-size: 0.75rem;
     color: var(--text-tertiary);
@@ -1363,7 +1457,72 @@ a:hover { text-decoration: underline; }
     #topicContributors { padding: 12px 14px; }
     .meta-links-row { font-size: 0.85rem; }
 
-    #calc_main input[type="number"], #calc_main input[type="text"] { font-size: 0.9rem; }
+    #calc_main input[type="number"], #calc_main input[type="text"] { font-size: 0.95rem; }
+
+    /* Calculator Compact Layout */
+    .medCalcFontTitleBox { font-size: 1.15rem; padding: 10px 0; line-height: 1.35; }
+    .medCalcFontIO { font-size: 0.95rem; }
+    .medCalcFontFormuli { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; font-size: 0.8rem; }
+    .medCalcFormuliBox, .medCalcFormuliBoxWhite, .medCalcFormulaBoxWhite { padding: 10px 12px; }
+
+    #mc3k td, #mc3k th, .tableb1p4c td, .tableb1p4c th { padding: 7px 8px; }
+    .tableb1p4c { font-size: 0.8rem; }
+    .tableb1p4c .arnw, .tableb1p4c .alnw, .tableb1p4c .acnw { white-space: normal; }
+
+    /* Stack 2- and 3-column calculator form rows while keeping multi-column Likert grids tabular */
+    #calc_main table.medCalcFormuliBoxWhite tr:not(:has(> td:nth-child(4))),
+    #calc_main table.medCalcFormulaBoxWhite tr:not(:has(> td:nth-child(4))),
+    #calc_main table.medCalcFormuliBox tr:not(:has(> td:nth-child(4))) {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 8px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--border);
+    }
+    #calc_main table.medCalcFormuliBoxWhite tr:not(:has(> td:nth-child(4))):last-child,
+    #calc_main table.medCalcFormulaBoxWhite tr:not(:has(> td:nth-child(4))):last-child,
+    #calc_main table.medCalcFormuliBox tr:not(:has(> td:nth-child(4))):last-child {
+        border-bottom: none;
+    }
+    #calc_main table.medCalcFormuliBoxWhite tr:not(:has(> td:nth-child(4))) > td,
+    #calc_main table.medCalcFormulaBoxWhite tr:not(:has(> td:nth-child(4))) > td,
+    #calc_main table.medCalcFormuliBox tr:not(:has(> td:nth-child(4))) > td {
+        border: none !important;
+        padding: 0 !important;
+        width: auto;
+        text-align: left !important;
+        white-space: normal !important;
+    }
+    #calc_main table.medCalcFormuliBoxWhite tr:not(:has(> td:nth-child(4))) > td:first-child,
+    #calc_main table.medCalcFormulaBoxWhite tr:not(:has(> td:nth-child(4))) > td:first-child,
+    #calc_main table.medCalcFormuliBox tr:not(:has(> td:nth-child(4))) > td:first-child,
+    #calc_main table.medCalcFormuliBoxWhite tr:not(:has(> td:nth-child(4))) > td[colspan="2"],
+    #calc_main table.medCalcFormulaBoxWhite tr:not(:has(> td:nth-child(4))) > td[colspan="2"],
+    #calc_main table.medCalcFormuliBox tr:not(:has(> td:nth-child(4))) > td[colspan="2"] {
+        flex: 1 0 100%;
+    }
+    #calc_main input[type="number"],
+    #calc_main input[type="text"] {
+        width: auto !important;
+        min-width: 96px;
+        max-width: 100%;
+    }
+    #calc_main .medCalcFontSelect {
+        width: auto !important;
+        min-width: 96px;
+        max-width: 100% !important;
+    }
+
+    #calc_notes ul, #calc_refs ol { margin: 8px 0 8px 18px; padding-left: 8px; }
+    #calc_buttons input[type="submit"],
+    #calc_buttons input[type="button"],
+    #calc_buttons input[type="reset"] {
+        width: 100%;
+        max-width: 280px;
+        padding: 10px 16px;
+    }
+    #printDisclaimer, #disclaimerCalculator { padding: 14px; font-size: 0.8rem; }
 }
 
 @media (min-width: 481px) and (max-width: 599px) {

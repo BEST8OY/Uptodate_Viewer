@@ -63,6 +63,12 @@ import com.clinref.app.ui.settings.AiSettingsScreen
 import com.clinref.app.ui.setup.SetupScreen
 import com.clinref.app.ui.toc.TocScreen
 
+internal fun shouldShowNavigationRail(
+    useNavigationRail: Boolean,
+    isWindowCompactHeight: Boolean,
+    isOnSubRoute: Boolean
+): Boolean = useNavigationRail && (!isWindowCompactHeight || !isOnSubRoute)
+
 internal fun calculateEffectiveBottomBarHeightDp(
     bottomBarVisible: Boolean,
     measuredBottomBarHeightDp: Dp,
@@ -185,11 +191,14 @@ fun NavGraph(
     }
 
     val isWideScreen = adaptiveInfo.useNavigationRail
-    val isLargeWindow = adaptiveInfo.isLargeWindow
     val bottomBarVisible = !navigationState.isOnSubRoute &&
         !isWideScreen &&
         !(navigationState.topLevelRoute == AiRoute && isAiSelectionMode)
-    val navRailVisible = isWideScreen && (isLargeWindow || !navigationState.isOnSubRoute)
+    val navRailVisible = shouldShowNavigationRail(
+        useNavigationRail = isWideScreen,
+        isWindowCompactHeight = adaptiveInfo.isWindowCompactHeight,
+        isOnSubRoute = navigationState.isOnSubRoute
+    )
     val motion = rememberNavMotion()
 
     var bottomBarHeightPx by remember { mutableIntStateOf(0) }

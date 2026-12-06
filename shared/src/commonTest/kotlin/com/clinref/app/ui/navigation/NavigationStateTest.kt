@@ -305,4 +305,13 @@ class NavigationStateTest {
             )
         )
     }
+
+    @Test
+    fun `navigation rail stays visible on medium and expanded non-compact-height sub-routes`() {
+        assertFalse(shouldShowNavigationRail(useNavigationRail = false, isWindowCompactHeight = false, isOnSubRoute = false))
+        assertTrue(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = false, isOnSubRoute = false))
+        assertTrue(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = false, isOnSubRoute = true))
+        assertTrue(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = true, isOnSubRoute = false))
+        assertFalse(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = true, isOnSubRoute = true))
+    }
 }

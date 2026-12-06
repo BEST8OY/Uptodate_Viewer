@@ -94,4 +94,39 @@ class CssBuilderTableTest {
         assertTrue(css.contains("padding: 24px 24px 72px;"), "Graphic layout should include bottom inset")
         assertTrue(css.contains("padding: 16px 16px 64px;"), "Compact graphic responsive rule should include bottom inset")
     }
+
+    @Test
+    fun css_wrapsLongUrlsAndPreventsHorizontalViewportExpansion() {
+        val docCss = CssBuilder(ThemeColors.light()).buildDocumentCss()
+        val graphicCss = CssBuilder(ThemeColors.dark()).buildGraphicPopupCss()
+
+        assertTrue(docCss.contains("overflow-x: clip;"), "Document body should clip root horizontal overflow")
+        assertTrue(docCss.contains("overflow-wrap: anywhere;"), "Document CSS should wrap long unbroken URLs")
+        assertTrue(docCss.contains(".reference {"), "Document CSS should wrap drug monograph .reference blocks")
+        assertTrue(docCss.contains("#reference li {"), "Document CSS should wrap #reference list items")
+        assertTrue(docCss.contains("#topicText p {"), "Document CSS should wrap paragraph text/URLs")
+        assertTrue(docCss.contains(".drugH1Div p, .drugH1Div li {"), "Document CSS should wrap drug monograph blocks")
+
+        assertTrue(graphicCss.contains("overflow-x: clip;"), "Graphic body should clip root horizontal overflow")
+        assertTrue(graphicCss.contains("overflow-wrap: anywhere;"), "Graphic CSS should wrap long unbroken URLs")
+        assertTrue(graphicCss.contains(".graphic_lgnd, .graphic_footnotes, .graphic_reference {"), "Graphic CSS should wrap legend/footnote/reference URLs")
+        assertTrue(graphicCss.contains(".breakAll {"), "Graphic CSS should include .breakAll rule")
+    }
+
+    @Test
+    fun calculatorCss_supportsCompactScreensAndDatabaseClasses() {
+        val css = CssBuilder(ThemeColors.light()).buildDocumentCss()
+
+        // Database alignment & utility classes
+        assertTrue(css.contains(".ar, .ar42 {"), "Calculator CSS should define .ar and .ar42")
+        assertTrue(css.contains(".alnw, .alnw5, .alnwm {"), "Calculator CSS should define .alnw5 and .alnw")
+        assertTrue(css.contains(".tableb1p4c {"), "Calculator CSS should style .tableb1p4c interpretation tables")
+        assertTrue(css.contains(".medCalcFontOneClick,"), "Calculator CSS should style clickable radio labels")
+
+        // Compact (< 480px) rules
+        assertTrue(css.contains("tr:not(:has(> td:nth-child(4)))"), "Compact CSS should stack 2/3-col form rows without breaking 8-col Likert grids")
+        assertTrue(css.contains(".medCalcFontFormuli { white-space: pre-wrap;"), "Compact CSS should wrap calculator equations")
+        assertTrue(css.contains("#calc_main .medCalcFontSelect {"), "Compact CSS should override inline select widths inside #calc_main")
+        assertTrue(css.contains("#mc3k td, #mc3k th, .tableb1p4c td, .tableb1p4c th {"), "Compact CSS should tighten calculator table cell padding")
+    }
 }
