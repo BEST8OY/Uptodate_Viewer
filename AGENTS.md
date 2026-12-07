@@ -8,23 +8,23 @@
 
 ## Project Structure & Architecture
 - **Shared Multiplatform Library (`:shared`)**: Package `com.clinref.app` / `com.clinref.shared` targeting **Android** and **Desktop (JVM 17)** via Compose Multiplatform (CMP):
-  - `commonMain`: Compose M3 Expressive UI & adaptive layouts, Navigation 3 runtime & peer roots, ViewModels (MVI StateFlows), procedural two-stage AI clinical orchestrator (`ClinicalOrchestrator`), optional Gemini Decisions API (`DecisionClient`, `gemini-decision-1` for search/overview reranking and auto-prefetching) & 6 LLM providers (via Koog `PromptExecutor`), domain entities, Room 3 AppDatabase & DAOs, raw SQLite query engine via `BundledSQLiteDriver`, pure KMP `kzstd` decompression, and Koin DI modules (`commonModules`).
-  - `desktopMain`: Desktop JVM runtime (`DesktopApp.kt`), AES-256 encrypted secure preferences (`DesktopSecurePreferences`), Swing/AWT `ArticleWebView.desktop.kt` (`SwingPanel` + `JEditorPane`), desktop platform logger, and desktop Koin DI (`desktopAppModules`).
-  - `androidMain`: Android-specific implementations, hardware-accelerated Chrome `WebView` (`ArticleWebView.android.kt`, `NestedScrollWebView`, `JsBridge`), Android `BackHandler.android.kt`, and Android platform logger.
-- **Android App Launcher (`:androidApp`)**: Package `com.clinref.app` using Compose M3, Koin DI (`androidPlatformModule`), Navigation 3, and Room 3.
-- **Desktop App Launcher (`:desktopApp`)**: Package `com.clinref.desktop` targeting Desktop JVM 17. Standalone diagnostic runner and Compose Desktop launcher depending on `:shared`.
-- **Python Prototype (`python_prototype/`)**: Python 3.13 (`uv`). LangGraph/LangChain agent, algorithm verification testbed, and offline CDS benchmark harness.
-- **SQLite DBs (Project Root)**: 7 SQLite databases (`utdasset.sqlite`, `unidex.en.sqlite`, `fsearch.db`, `fcontentsearch.db`, `utdqf.sqlite`, `utdtoc.db`, `thumbs.db`) read directly by both the Python prototype and the Kotlin SQLite engine.
+  - `commonMain`: Compose M3 Expressive UI & adaptive layouts, Navigation 3 runtime & peer roots (`NavGraph`, unified `BackHandler.kt` via `NavigationBackHandler`), ViewModels (MVI StateFlows), procedural two-stage AI clinical orchestrator (`ClinicalOrchestrator`), optional Gemini Decisions API (`DecisionClient`, `gemini-decision-1` for search/overview reranking and auto-prefetching) & 6 LLM providers (via Koog `PromptExecutor`), domain entities, Room 3 `AppDatabase` & DAOs, raw SQLite query engine via `BundledSQLiteDriver`, pure KMP `kzstd` decompression, and Koin DI modules (`commonModules`).
+  - `desktopMain`: Desktop JVM runtime (`DesktopApp.kt`), AES-256 encrypted secure preferences (`DesktopSecurePreferences`), Swing/AWT `ArticleWebView.desktop.kt` (`SwingPanel`) & `SwingHtmlPane.kt` (`JEditorPane` + `JScrollPane`), desktop platform logger, and desktop Koin DI (`desktopAppModules`).
+  - `androidMain`: Android-specific implementations, hardware-accelerated Chrome `WebView` (`ArticleWebView.android.kt`, `ArticleScrollWebView`, `JsBridge`), Android setup/theme actuals, and Android platform logger.
+- **Android App Launcher (`:androidApp`)**: Package `com.clinref.app` hosting `ClinRefApp`, `MainActivity` (rendering `:shared`'s Compose M3 / Navigation 3 `NavGraph`), `androidPlatformModule` Koin DI, `SecurePreferences`, and foreground `ChatGenerationService`.
+- **Desktop App Launcher (`:desktopApp`)**: Package `com.clinref.desktop` targeting Desktop JVM 17. Thin CLI diagnostic runner (`Main.kt` -> `DesktopApp.main`) depending on `:shared`.
+- **Python Prototype (`python_prototype/`)**: Python 3.13+ (`uv`). LangGraph/LangChain agent, algorithm verification testbed, and offline CDS benchmark harness.
+- **SQLite DBs (Project Root)**: 7 SQLite files sit at the project root (`utdasset.sqlite`, `unidex.en.sqlite`, `fsearch.db`, `fcontentsearch.db`, `utdqf.sqlite`, `utdtoc.db`, `thumbs.db`); `DatabaseManager.DB_FILES` actively configures and reads the 4 core databases (`unidex.en.sqlite`, `utdtoc.db`, `fsearch.db`, `utdasset.sqlite`).
 
 ## Verification & Commands
 
 ### Build & Test Commands
 
 ```bash
-# Desktop tests & compilation check (primary local verification command — 372 tests in ~20-25s)
+# Desktop tests & compilation check (primary local verification command — 444 tests across 43 suites in ~35s)
 ./gradlew :shared:desktopTest --stacktrace
 
-# Run Desktop diagnostic verifier & app (queries root SQLite DBs, all 10 ViewModels, Room 3)
+# Run Desktop CLI diagnostic verifier (queries root SQLite DBs, all 10 ViewModels, Room 3)
 ./gradlew :desktopApp:run --console=plain
 
 # Quick desktop app compilation check
@@ -33,8 +33,8 @@
 # Quick shared desktop compilation check without running tests (fast typecheck)
 ./gradlew :shared:compileKotlinDesktop --stacktrace
 
-# Generate code coverage report via Jacoco (XML + HTML, when configured)
-./gradlew :shared:jacocoDesktopTestReport --stacktrace
+# Generate code coverage reports via Kover (XML + HTML for Desktop/JVM tests)
+./gradlew :shared:koverXmlReportDesktop :shared:koverHtmlReportDesktop --stacktrace
 
 # Lint (Android — CI only, requires Android SDK)
 ./gradlew lint --stacktrace
@@ -42,8 +42,8 @@
 # Full Android release build (CI only, requires Android SDK)
 ./gradlew assembleRelease --stacktrace
 
-# Desktop release package (whole-program ProGuard optimization, packaging only)
-./gradlew :shared:packageReleaseDistributionForCurrentOS --stacktrace
+# Desktop distribution install (JVM application distribution via Gradle application plugin)
+./gradlew :desktopApp:installDist --console=plain
 ```
 
 > **Important**: Android builds cannot be run locally — there is no Android SDK on this system. Android APKs are built exclusively via GitHub Actions CI. Only desktop targets can be run locally: use `:shared:desktopTest` for rapid verification and test passes; `:shared:compileKotlinDesktop` for fast syntax and typechecking without running tests; and `:desktopApp:run` for local desktop execution against SQLite databases. No separate typecheck or formatter commands — compilation is the typecheck.
@@ -54,33 +54,30 @@
 ```bash
 uv run pytest test_clinref.py        # Run unit tests (ONLY when python_prototype/ code was modified)
 uv run pytest test_integration.py   # Run integration tests against root SQLite DBs (ONLY when python_prototype/ code was modified)
-uv run pytest                       # Full suite: ~400+ tests (unit + integration + e2e + contracts + adversarial)
+uv run pytest                       # Full suite across 7 test_*.py files (unit + integration + e2e + contracts + adversarial)
 uv run python run.py                 # Run interactive CLI agent
 uv run python eval_prompt.py          # Score prompt conformance on Gemini via local agy bridge (no external API key needed!)
 ./benchmark_agy.sh                    # Convenient shortcut for live Gemini CDS benchmark (supports --case, --category, --verbose)
 uv run python eval_prompt.py --mode agent --provider mistral # Full agentic retrieval over SQLite (needs provider API key)
 ```
 
-### Kotlin Unit Tests
-- `ui/navigation/NavigationStateTest.kt`: Independent peer roots, multi-backstack state preservation, reselect scroll-to-top, Exit Through Home pattern.
-- `ui/search/SearchViewModelTest.kt`: Query debouncing (300ms), audience filtering, SavedStateHandle query restoration.
-- `ui/toc/TocViewModelTest.kt`: Tree expansion, root loading, expanded ID persistence, topic resolution.
-- `ui/conversations/ConversationListViewModelTest.kt`: Pinning, unread status, search filtering, multi-selection.
-- `ui/history/HistoryViewModelTest.kt` & `ui/favorites/FavoritesViewModelTest.kt`: StateFlow WhileSubscribed flow collection and DAO operations.
-- `ui/chat/ChatViewModelTest.kt`: Message dispatching, cancel generation, state machine transitions, conversation initialization.
-- `ui/chat/ChatScrollControllerTest.kt`: Initial scroll landing on last user message, prepend anchor preservation on pagination, and manual bottom jumps.
-- `data/local/AppDatabaseTest.kt`: Room 3 in-memory database, ConversationDao, MessageDao (cascade deletes), HistoryDao, FavoriteDao.
-- `data/MedicalDatabaseToolsTest.kt`: Outline section parsing, payload-derived graphic/related-topic inventories, link parsing, footnote bracket removal, parent-child section subsumption, graphic table markdown.
-- `domain/ai/ClinicalOrchestratorTest.kt`: Two-stage clinical retrieval while-loop, 1-pass empty evidence retry, parallel coroutines, canonical abstention, small-talk bypass, thinking-token stripping fallback, and token accounting.
-- `domain/ai/ChatExecutionManagerTest.kt`: Turn execution lifecycle, reliability timeout management, cancellation, streaming events, retry, and error state machine.
-- `domain/ai/DecisionClientTest.kt` & `domain/ai/DecisionGatesTest.kt`: Gemini Decisions API (`gemini-decision-1`), search candidate scoring, overview section/table scoring, auto-prefetching, and fail-open behavior.
-- `domain/ai/TurnContextAccumulatorTest.kt`: Tool call deduplication, outline title dash stripping (`-Antiplatelet` -> `Antiplatelet`), ref auto-population, and thread-safe concurrent collection.
+### Kotlin Unit Tests (43 suites in `shared/src/commonTest/`)
+Uses JUnit 4, `kotlin.test`, MockK, `kotlinx-coroutines-test`, and Turbine (`1.2.1`) for `SharedFlow` / `WhileSubscribed` flow assertions:
+- `ui/navigation/NavigationStateTest.kt` & `NavSaverRobustnessTest.kt`: Independent peer roots, multi-backstack state preservation, reselect scroll-to-top, Exit Through Home pattern, state restoration.
+- `ui/search/SearchViewModelTest.kt`, `ui/toc/TocViewModelTest.kt`, `ui/conversations/ConversationListViewModelTest.kt`, `ui/settings/SettingsViewModelTest.kt`: Query debouncing (300ms), tree expansion, pinning/filtering, provider/decision key settings.
+- `ui/content/ContentViewModelTest.kt`, `GraphicViewModelTest.kt`, `ArticleScrollJsTest.kt`, `ArticleScrollStateTest.kt`, `CssBuilderTableTest.kt`, `CssBuilderTextSelectionTest.kt`, `GraphicIdRobustnessTest.kt`, `ReferenceModelTest.kt`: Article loading, anchor/section scroll restoration, action/reference/grade sheets, CSS/JS injection.
+- `ui/history/HistoryViewModelTest.kt` & `ui/favorites/FavoritesViewModelTest.kt`: `StateFlow` `WhileSubscribed` flow collection and DAO operations.
+- `ui/chat/ChatViewModelTest.kt`, `ChatScrollControllerTest.kt`, `components/StreamingMarkdownStabilizerTest.kt`: Message dispatching, cancel generation, state machine transitions, scroll landing, prepend anchoring, markdown stabilization.
+- `ui/adaptive/AdaptiveLayoutTest.kt`: Window size class and multi-pane adaptive layout rules.
+- `data/local/AppDatabaseTest.kt`, `data/AssetRepositoryTest.kt`, `data/MedicalDatabaseToolsTest.kt`, `data/SearchDaoTest.kt`, `data/SqliteConcurrencyTest.kt`, `repository/ReadingPositionRepositoryTest.kt`, `util/HtmlNormalizerTest.kt`: Room 3 in-memory DAOs, SQLite concurrency, zstd asset decoding, outline parsing, parent-child section subsumption, graphic tables.
+- `domain/ai/ClinicalOrchestratorTest.kt`, `ChatExecutionManagerTest.kt`, `StreamingManagerTest.kt`, `QuestionRouterTest.kt`, `ReasoningTokenSanitizerTest.kt`, `KoogAgentFactoryTest.kt`, `SafeKoogHttpClientFactoryTest.kt`, `GoogleProviderParamsTest.kt`, `ProviderModelDeduplicationTest.kt`, `SystemPromptTest.kt`, `DecisionClientTest.kt`, `DecisionGatesTest.kt`, `TurnContextAccumulatorTest.kt`, `domain/GraphicDataTest.kt`: Two-stage retrieval, parallel coroutines, streaming/cancellation lifecycle, Gemini Decisions (`gemini-decision-1`), tool deduplication.
+- `adversarial/AdversarialInputFuzzTest.kt` & `UiConcurrencyStressTest.kt`: Malformed inputs, concurrency stress, and multi-tab backstack invariants.
 
 ## Architectural Parity & Design Precedence (Kotlin & Python)
 > **Design Precedence**: `python_prototype/` serves as an algorithm verification testbed and reference implementation. Algorithmic tool flow, safety regexes, and validation criteria should align, but **architectural parity must NEVER compromise idiomatic Kotlin, Jetpack Compose M3 Expressive, Room 3, Navigation 3, or Koin architecture**. When superior multiplatform UX or cleaner software engineering warrants divergence (e.g., rich UI models, navigation scoping, native DI), prioritize Kotlin/CMP architecture.
 
 1. **Lean Retrieval Pipeline (4 tools)**: `searchTopics` returns candidate topics `[{id, title}]`; `getTopicOverview` retrieves the compound bundle (section outline, `graphic_table` inventory, related topics, `topicType`, full markdown for calculators); `getTopicSectionsText` returns section text; `getGraphicContent` returns table markdown. Separate `getRelatedTopics` and `searchTopicSections` tools are deliberately NOT exposed — related topics and complete outline hierarchies already arrive inside the overview bundle, eliminating redundant round trips, 150-char evidence stalls, and tool selection ambiguity.
-2. **Intent-Aware Clinical Safety & Anti-Arithmetic Grounding**: Non-clinical greetings bypass tool requirements via Stage 0 small talk gating. In Kotlin production, quantitative grounding is enforced architecturally through closed-book Stage 2 prompt isolation (`SYNTHESIS_SYSTEM_PROMPT` conditioned strictly on `<retrieved_evidence>`), Stage 1 evidence gating with canonical abstention (`CANONICAL_ABSTENTION`), and strict anti-arithmetic verbatim dosing directives (weight-based doses like "100 mg/kg/day" must be copied verbatim; synthetic multiplication into absolute doses is strictly forbidden). Post-hoc regex gating (`SafetyValidator`) was decommissioned in Kotlin to allow unblocked real-time token streaming, while retained in `python_prototype/` for offline benchmark scoring. GRADE modal verbs ("recommend" vs "suggest" vs "may") and canonical abstention ("Not specified in retrieved UpToDate sections.") are enforced across both stacks. Single-fact queries omit redundant subheadings. Empty headings and headings stating nothing was specified are strictly prohibited.
+2. **Intent-Aware Clinical Safety & Anti-Arithmetic Grounding**: Non-clinical greetings bypass tool requirements via Stage 0 small talk gating. In Kotlin production, quantitative grounding is enforced architecturally through closed-book Stage 2 prompt isolation (`SYNTHESIS_SYSTEM_PROMPT` conditioned strictly on `<retrieved_evidence>`), Stage 1 evidence gating with canonical abstention (`CANONICAL_ABSTENTION`), and strict anti-arithmetic verbatim dosing directives (weight-based doses like "100 mg/kg/day" must be copied verbatim; synthetic multiplication into absolute doses is strictly forbidden). Post-hoc regex gating (`SafetyValidator`) was decommissioned in Kotlin to allow unblocked real-time token streaming; offline benchmark evaluation in `python_prototype/` (`eval_quantities.py`, `eval_remediation.py`, plus `validate_evidence` in `agent.py`) handles quantity and evidence checks. GRADE modal verbs ("recommend" vs "suggest" vs "may") and canonical abstention ("Not specified in retrieved UpToDate sections.") are enforced across both stacks. Single-fact queries omit redundant subheadings. Empty headings and headings stating nothing was specified are strictly prohibited.
 3. **Number & Quantity Normalization (Evaluation Harness)**: Quantities are extracted as canonical `<number> <unit>` tokens from both the answer and the evidence corpus, then compared by set membership in the `python_prototype/` evaluation harness. Normalizations: both range bounds (`5-10 mg` ≡ `5 to 10 mg`), thousand separators (`1,200 mg` ≡ `1200 mg`), trailing zeros (`2.0 mg` ≡ `2 mg`), `%` ≡ `percent`, `µg`/`μg`/`ug` ≡ `mcg`, singular/plural durations. Units outside the clinical vocabulary are not quantities. The evidence corpus also includes the user question and the active patient profile, so restating a patient-stated value is not flagged.
 4. **DB-Grounded Metadata**: `topicType` comes from the payload's `topicInfo.type` (`drug` / `medical` / `calc` / `narrative`), never from content-shape guesses. Table graphics come from the payload's structured `relatedGraphics` inventory (`subtype == "graphic_table"`), never from `outlineHtml` — outline hrefs carry no subtype, so an outline-derived inventory cannot tell a table from a photograph. The two Lexidrug appendix tables (`57469`, `116421`) are filtered as boilerplate.
 5. **HTML & Link Sanitization**: For LLM evidence text (`getTopicSectionsText`), anchor tags and `javascript:appAction(...)` link wrappers are converted directly into clean plain text (raw anchor text without synthetic `[Text](Topic-ID)` or `[Text](Graphic-ID)` markdown links) to eliminate context bloat and link hallucinations. Footnote citation brackets (`[1]`, `[1, 2]`) are stripped.
@@ -95,7 +92,7 @@ uv run python eval_prompt.py --mode agent --provider mistral # Full agentic retr
 - **ProGuard**: Keep rules in `androidApp/proguard-rules.pro` for Koog, Room3, Koin, serialization, and Compose must not be trimmed.
 - **KMP AGP 9 Setup**: `:shared` uses `com.android.kotlin.multiplatform.library` plugin with `withHostTest { }` inside `kotlin { android { ... } }`. Source sets (`commonMain`, `commonTest`, `androidMain`, `androidHostTest`) use explicit KMP DSL accessors.
 - **Navigation 3 Top-Level Peer Roots**: Bottom navigation and navigation rail top-level routes MUST be independent roots in `toDecoratedEntries` (`getTopLevelRoutesInUse() = listOf(topLevelRoute)`). NEVER stack `listOf(startRoute, topLevelRoute)` to implement "Exit through Home" — this corrupts `NavDisplay`'s internal scene state, z-index calculation, and predictive back targeting across multi-tab transitions. Instead, handle "Exit through Home" via an explicit top-level `BackHandler` (`enabled = !isOnSubRoute && topLevelRoute != startRoute`).
-- **Koog Tool Result Double-Encoding**: In Koog, `eventContext.toolResult` for string-returning tools is a `JSONPrimitive`. Calling `.toString()` outputs double-encoded, escaped JSON strings (`"\"{\\\"key\\\":...}\""`). Deserializing tool results or args in Kotlin must unbox string primitives (e.g., via `extractJsonString` / `parseAsJsonObject`) before attempting `as? JsonObject` to avoid silent `null` deserialization failures.
+- **Koog Tool Result Double-Encoding**: In Koog, `eventContext.toolResult` for string-returning tools is a `JSONPrimitive`. Calling `.toString()` outputs double-encoded, escaped JSON strings (`"\"{\\\"key\\\":...}\""`). Deserializing tool results or args in Kotlin must unbox string primitives (via `AiJsonUtils.extractJsonString`) before attempting `as? JsonObject` to avoid silent `null` deserialization failures.
 - **Koog Tool Argument Deserialization Resilience**: In Koog `SimpleTool<Args>`, LLMs frequently generate `snake_case` JSON keys (e.g., `topic_id`, `section_ids`, `graphic_id`). All `Args` data classes must annotate properties with `@OptIn(ExperimentalSerializationApi::class)` and `@JsonNames(...)` aliases to prevent runtime `MissingFieldException` failures.
 - **Procedural Orchestration Over Graph DSL**: Koog's Graph DSL previously suffered from subtle edge-trigger bugs where an `onTextMessage` lambda returned an `Option.of("")` that satisfied the edge unconditionally. To eliminate fragile edge routing and hidden state mutations, the AI pipeline uses `ClinicalOrchestrator`—a clean, procedural Kotlin coroutine orchestrator executing Stage 0 small talk, Stage 1 parallel tool retrieval, and Stage 2 closed-book streaming synthesis directly on `PromptExecutor` without Graph DSL overhead.
 - **Streaming Buffer Hygiene**: When an agent emits preliminary thoughts or tokens before tool calls, streaming managers must clear text buffers on `onToolCallStarting` so that intermediate thought tokens do not bleed into the final streamed clinical response.

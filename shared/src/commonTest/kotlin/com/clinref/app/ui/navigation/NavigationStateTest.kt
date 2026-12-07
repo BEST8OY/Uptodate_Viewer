@@ -6,8 +6,8 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
 import com.clinref.app.ui.common.nonBouncyExitSpring
 import com.clinref.app.ui.common.nonBouncyFastExitSpring
+import app.cash.turbine.test
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -103,17 +103,11 @@ class NavigationStateTest {
     @Test
     fun `reselecting active top-level route when already at root emits reselect event`() = runTest {
         val navigator = createNavigator()
-        var emittedEvent: NavKey? = null
-        val job = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-            navigator.reselectEvents.collect {
-                emittedEvent = it
-            }
+        navigator.reselectEvents.test {
+            navigator.navigate(TocRoute)
+            assertEquals(TocRoute, awaitItem())
+            expectNoEvents()
         }
-
-        navigator.navigate(TocRoute)
-        testScheduler.runCurrent()
-        assertEquals(TocRoute, emittedEvent)
-        job.cancel()
     }
 
     @Test

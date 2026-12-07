@@ -6,11 +6,10 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import app.cash.turbine.test
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -45,16 +44,13 @@ class HistoryViewModelTest {
             HistoryEntry("topic-1", "Hypertension", 1000L),
             HistoryEntry("topic-2", "Diabetes", 2000L)
         )
-        historyFlow.value = entries
-
         val viewModel = HistoryViewModel(historyRepository)
-        val collectJob = backgroundScope.launch(testDispatcher) {
-            viewModel.history.collect()
-        }
-        advanceUntilIdle()
 
-        assertEquals(entries, viewModel.history.value)
-        collectJob.cancel()
+        viewModel.history.test {
+            assertEquals(emptyList<HistoryEntry>(), awaitItem())
+            historyFlow.value = entries
+            assertEquals(entries, awaitItem())
+        }
     }
 
     @Test

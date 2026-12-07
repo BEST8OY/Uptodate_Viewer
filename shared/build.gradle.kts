@@ -5,7 +5,7 @@ plugins {
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
-    id("jacoco")
+    alias(libs.plugins.kover)
 }
 
 kotlin {
@@ -82,6 +82,7 @@ kotlin {
                 implementation(libs.junit)
                 implementation(libs.mockk)
                 implementation(libs.coroutines.test)
+                implementation(libs.turbine)
                 implementation(libs.koog.agents.test)
             }
         }
@@ -120,41 +121,26 @@ dependencies {
     add("kspDesktop", libs.room3.compiler)
 }
 
-tasks.withType<Test>().configureEach {
-    extensions.findByType<JacocoTaskExtension>()?.let {
-        it.isEnabled = false
-    }
-}
-
-tasks.register<JacocoReport>("jacocoDesktopTestReport") {
-    dependsOn(tasks.named("desktopTest"))
-    group = "Reporting"
-    description = "Generate Jacoco coverage reports for Desktop tests."
-
+kover {
     reports {
-        xml.required.set(true)
-        html.required.set(true)
+        filters {
+            excludes {
+                androidGeneratedClasses()
+                classes(
+                    "*.AppDatabase_Impl*",
+                    "*.AppDatabaseConstructor*",
+                    "*.*Dao_Impl*",
+                    "*.*\$serializer*",
+                    "*ComposableSingletons*",
+                    "*.*_Factory*",
+                    "*.*_MembersInjector*"
+                )
+                annotatedBy(
+                    "androidx.compose.runtime.Composable",
+                    "org.jetbrains.compose.ui.tooling.preview.Preview",
+                    "androidx.compose.ui.tooling.preview.Preview"
+                )
+            }
+        }
     }
-
-    val mainClasses = fileTree(layout.buildDirectory.dir("classes/kotlin/desktop/main")) {
-        exclude(
-            "**/AppDatabase_Impl*",
-            "**/AppDatabaseConstructor*",
-            "**/*Dao_Impl*",
-            "**/*\$serializer*",
-            "**/*_Factory*",
-            "**/*_MembersInjector*"
-        )
-    }
-
-    classDirectories.setFrom(mainClasses)
-    sourceDirectories.setFrom(
-        files(
-            "src/commonMain/kotlin",
-            "src/desktopMain/kotlin"
-        )
-    )
-    executionData.setFrom(
-        layout.buildDirectory.file("jacoco/desktopTest.exec")
-    )
 }

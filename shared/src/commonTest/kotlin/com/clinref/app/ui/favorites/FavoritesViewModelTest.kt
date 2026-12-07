@@ -5,11 +5,10 @@ import com.clinref.app.repository.FavoriteRepository
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import app.cash.turbine.test
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -44,16 +43,13 @@ class FavoritesViewModelTest {
             FavoriteEntry("fav-1", "Cardiomyopathy", 1500L),
             FavoriteEntry("fav-2", "Atrial Fibrillation", 2500L)
         )
-        favoritesFlow.value = entries
-
         val viewModel = FavoritesViewModel(favoriteRepository)
-        val collectJob = backgroundScope.launch(testDispatcher) {
-            viewModel.favorites.collect()
-        }
-        advanceUntilIdle()
 
-        assertEquals(entries, viewModel.favorites.value)
-        collectJob.cancel()
+        viewModel.favorites.test {
+            assertEquals(emptyList<FavoriteEntry>(), awaitItem())
+            favoritesFlow.value = entries
+            assertEquals(entries, awaitItem())
+        }
     }
 
     @Test

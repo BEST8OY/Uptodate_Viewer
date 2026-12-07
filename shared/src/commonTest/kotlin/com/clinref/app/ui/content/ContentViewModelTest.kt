@@ -10,10 +10,10 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import app.cash.turbine.test
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -271,15 +271,11 @@ class ContentViewModelTest {
     @Test
     fun `scrollToSection emits to sectionJumps flow`() = runTest(testDispatcher) {
         val vm = createViewModel()
-        val jumps = mutableListOf<String>()
-        val job = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
-            vm.sectionJumps.collect { jumps.add(it) }
+        vm.sectionJumps.test {
+            vm.scrollToSection("sec-prognosis")
+            assertEquals("sec-prognosis", awaitItem())
+            expectNoEvents()
         }
-
-        vm.scrollToSection("sec-prognosis")
-
-        assertEquals(listOf("sec-prognosis"), jumps)
-        job.cancel()
     }
 
     @Test
@@ -339,16 +335,11 @@ class ContentViewModelTest {
         vm.loadTopic(topicId)
         advanceUntilIdle()
 
-        val jumps = mutableListOf<String>()
-        val job = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
-            vm.sectionJumps.collect { jumps.add(it) }
+        vm.sectionJumps.test {
+            vm.handleAction("action_0")
+            assertEquals(sameTopicSection, awaitItem())
+            expectNoEvents()
         }
-
-        vm.handleAction("action_0")
-        advanceUntilIdle()
-
-        assertEquals(listOf(sameTopicSection), jumps)
-        job.cancel()
     }
 
     @Test
@@ -408,16 +399,11 @@ class ContentViewModelTest {
         vm.loadTopic(topicId)
         advanceUntilIdle()
 
-        val jumps = mutableListOf<String>()
-        val job = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
-            vm.sectionJumps.collect { jumps.add(it) }
+        vm.sectionJumps.test {
+            vm.handleAction("action_0")
+            assertEquals("H99", awaitItem())
+            expectNoEvents()
         }
-
-        vm.handleAction("action_0")
-        advanceUntilIdle()
-
-        assertEquals(listOf("H99"), jumps)
-        job.cancel()
     }
 
     @Test
@@ -550,17 +536,12 @@ class ContentViewModelTest {
     @Test
     fun `jumpToReference emits ref anchor to sectionJumps and dismisses sheet`() = runTest(testDispatcher) {
         val vm = createViewModel()
-        val jumps = mutableListOf<String>()
-        val job = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
-            vm.sectionJumps.collect { jumps.add(it) }
+        vm.sectionJumps.test {
+            vm.jumpToReference(60)
+            assertEquals("ref_60", awaitItem())
+            assertEquals(null, vm.activeSheet.value)
+            expectNoEvents()
         }
-
-        vm.jumpToReference(60)
-        advanceUntilIdle()
-
-        assertEquals(listOf("ref_60"), jumps)
-        assertEquals(null, vm.activeSheet.value)
-        job.cancel()
     }
 
     @Test

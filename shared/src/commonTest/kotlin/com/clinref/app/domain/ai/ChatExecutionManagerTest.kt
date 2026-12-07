@@ -11,6 +11,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import app.cash.turbine.test
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -307,11 +308,6 @@ class ChatExecutionManagerTest {
     fun testAddMessageThrowsInHandleAgentErrorStillEmitsGenerationError() = runTest(testDispatcher) {
         coEvery { conversationRepository.addMessage(match { it.isError }) } throws RuntimeException("Disk full")
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) {
-            manager.events.collect { events.add(it) }
-        }
-
         securePreferences.saveConfiguration(
             AiConfiguration(
                 provider = AiProvider.ANTHROPIC,
@@ -321,16 +317,19 @@ class ChatExecutionManagerTest {
         )
         coEvery { koogAgentFactory.resolveRuntime(any()) } throws RuntimeException("Agent initialization failed")
 
-        manager.sendMessage("conv-1", "Query")
-        advanceUntilIdle()
+        manager.events.test {
+            manager.sendMessage("conv-1", "Query")
+            advanceUntilIdle()
 
-        val errorEvent = events.filterIsInstance<ChatExecutionEvent.GenerationError>().firstOrNull()
-        assertNotNull("GenerationError must still emit even if repository throws", errorEvent)
-        assertEquals("conv-1", errorEvent?.conversationId)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            val errorEvent = awaitItem() as? ChatExecutionEvent.GenerationError
+            assertNotNull("GenerationError must still emit even if repository throws", errorEvent)
+            assertEquals("conv-1", errorEvent?.conversationId)
+            expectNoEvents()
+        }
         assertNull("activeAssistantMessageId must be null after error", manager.activeAssistantMessageId.value)
         assertNull("activeConversationId must be null after error", manager.activeConversationId.value)
-
-        eventsJob.cancel()
     }
 
     @Test
@@ -345,22 +344,18 @@ class ChatExecutionManagerTest {
         }
         coEvery { conversationRepository.addMessage(match { it.role == "cancelled" }) } throws RuntimeException("DB locked")
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) {
-            testManager.events.collect { events.add(it) }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Question")
+            testManager.cancelGeneration("conv-1")
+            advanceUntilIdle()
+
+            val cancelEvent = awaitItem() as? ChatExecutionEvent.GenerationCancelled
+            assertNotNull("GenerationCancelled must still emit even if repository throws", cancelEvent)
+            assertEquals("conv-1", cancelEvent?.conversationId)
+            expectNoEvents()
         }
-
-        testManager.sendMessage("conv-1", "Question")
-        testManager.cancelGeneration("conv-1")
-        advanceUntilIdle()
-
-        val cancelEvent = events.filterIsInstance<ChatExecutionEvent.GenerationCancelled>().firstOrNull()
-        assertNotNull("GenerationCancelled must still emit even if repository throws", cancelEvent)
-        assertEquals("conv-1", cancelEvent?.conversationId)
         assertNull("activeAssistantMessageId must be null after cancellation", testManager.activeAssistantMessageId.value)
         assertNull("activeConversationId must be null after cancellation", testManager.activeConversationId.value)
-
-        eventsJob.cancel()
     }
 
     @Test
@@ -374,23 +369,20 @@ class ChatExecutionManagerTest {
         )
         coEvery { koogAgentFactory.resolveRuntime(any()) } throws RuntimeException("Core crash")
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) {
-            manager.events.collect { events.add(it) }
-        }
+        manager.events.test {
+            manager.sendMessage("conv-1", "Query")
+            advanceUntilIdle()
 
-        manager.sendMessage("conv-1", "Query")
-        advanceUntilIdle()
-
-        val hasTerminalEvent = events.any {
-            it is ChatExecutionEvent.AssistantMessageCompleted ||
-                it is ChatExecutionEvent.GenerationError ||
-                it is ChatExecutionEvent.GenerationCancelled
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            val terminal = awaitItem()
+            val hasTerminalEvent = terminal is ChatExecutionEvent.AssistantMessageCompleted ||
+                terminal is ChatExecutionEvent.GenerationError ||
+                terminal is ChatExecutionEvent.GenerationCancelled
+            assertTrue("A terminal event must be guaranteed", hasTerminalEvent)
+            expectNoEvents()
         }
-        assertTrue("A terminal event must be guaranteed", hasTerminalEvent)
         assertNull(manager.activeAssistantMessageId.value)
-
-        eventsJob.cancel()
     }
 
     @Test
@@ -454,17 +446,17 @@ class ChatExecutionManagerTest {
             tokenUsage = StreamingManager.TokenUsage(10, 10, 20)
         )
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) { testManager.events.collect { events.add(it) } }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Guidance request")
+            advanceUntilIdle()
 
-        testManager.sendMessage("conv-1", "Guidance request")
-        advanceUntilIdle()
-
-        assertEquals(1, events.filterIsInstance<ChatExecutionEvent.AssistantMessageCompleted>().size)
-        assertEquals(0, events.filterIsInstance<ChatExecutionEvent.GenerationError>().size)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            assertTrue(awaitItem() is ChatExecutionEvent.AssistantMessageCompleted)
+            expectNoEvents()
+        }
         assertEquals(1, persistedMessages.filter { it.role == "assistant" }.size)
         assertTrue(persistedMessages.none { it.content.contains("terminated without event") })
-        eventsJob.cancel()
     }
 
     @Test
@@ -487,17 +479,17 @@ class ChatExecutionManagerTest {
             tokenUsage = StreamingManager.TokenUsage(10, 10, 20)
         )
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) { testManager.events.collect { events.add(it) } }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Query")
+            advanceUntilIdle()
 
-        testManager.sendMessage("conv-1", "Query")
-        advanceUntilIdle()
-
-        assertEquals(1, events.filterIsInstance<ChatExecutionEvent.AssistantMessageCompleted>().size)
-        assertEquals(0, events.filterIsInstance<ChatExecutionEvent.GenerationError>().size)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            assertTrue(awaitItem() is ChatExecutionEvent.AssistantMessageCompleted)
+            expectNoEvents()
+        }
         assertEquals(1, persistedMessages.filter { it.role == "assistant" }.size)
         assertTrue(persistedMessages.none { it.content.contains("terminated without event") })
-        eventsJob.cancel()
     }
 
     @Test
@@ -517,17 +509,17 @@ class ChatExecutionManagerTest {
 
         every { streamingManager.agentState.value } returns StreamingManager.AgentState.Idle
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) { testManager.events.collect { events.add(it) } }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Query")
+            advanceUntilIdle()
 
-        testManager.sendMessage("conv-1", "Query")
-        advanceUntilIdle()
-
-        assertEquals(1, events.filterIsInstance<ChatExecutionEvent.AssistantMessageCompleted>().size)
-        assertEquals(0, events.filterIsInstance<ChatExecutionEvent.GenerationError>().size)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            assertTrue(awaitItem() is ChatExecutionEvent.AssistantMessageCompleted)
+            expectNoEvents()
+        }
         assertEquals(1, persistedMessages.filter { it.role == "assistant" }.size)
         assertTrue(persistedMessages.none { it.content.contains("terminated without event") })
-        eventsJob.cancel()
     }
 
     @Test
@@ -544,18 +536,18 @@ class ChatExecutionManagerTest {
             throw kotlinx.coroutines.CancellationException("Cancelled by test")
         }
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) { testManager.events.collect { events.add(it) } }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Query")
+            advanceUntilIdle()
 
-        testManager.sendMessage("conv-1", "Query")
-        advanceUntilIdle()
-
-        assertEquals(1, events.filterIsInstance<ChatExecutionEvent.GenerationCancelled>().size)
-        assertEquals(0, events.filterIsInstance<ChatExecutionEvent.GenerationError>().size)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationCancelled)
+            expectNoEvents()
+        }
         assertEquals(0, persistedMessages.filter { it.role == "assistant" }.size)
         assertEquals(1, persistedMessages.filter { it.role == "cancelled" }.size)
         assertTrue(persistedMessages.none { it.content.contains("terminated without event") })
-        eventsJob.cancel()
     }
 
     @Test
@@ -566,17 +558,17 @@ class ChatExecutionManagerTest {
 
         coEvery { koogAgentFactory.resolveRuntime(any()) } throws RuntimeException("Agent network fault")
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) { testManager.events.collect { events.add(it) } }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Query")
+            advanceUntilIdle()
 
-        testManager.sendMessage("conv-1", "Query")
-        advanceUntilIdle()
-
-        val errors = events.filterIsInstance<ChatExecutionEvent.GenerationError>()
-        assertEquals(1, errors.size)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationError)
+            expectNoEvents()
+        }
         assertEquals(1, persistedMessages.filter { it.role == "assistant" && it.isError }.size)
         assertTrue(persistedMessages.none { it.content.contains("terminated without event") })
-        eventsJob.cancel()
     }
 
     private fun createConfiguredTestManager(
@@ -636,50 +628,50 @@ class ChatExecutionManagerTest {
             kotlinx.coroutines.awaitCancellation()
         }
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) { testManager.events.collect { events.add(it) } }
+        testManager.events.test {
+            // 1. Start Q1 and wait until it is actively running inside runTurn
+            testManager.sendMessage("conv-1", "Q1")
+            q1Running.await()
 
-        // 1. Start Q1 and wait until it is actively running inside runTurn
-        testManager.sendMessage("conv-1", "Q1")
-        q1Running.await()
+            // 2. Cancel Q1 - its coroutine catches cancellation and pauses in runTurn's finally on q1FinallyGate
+            testManager.cancelGeneration("conv-1")
 
-        // 2. Cancel Q1 - its coroutine catches cancellation and pauses in runTurn's finally on q1FinallyGate
-        testManager.cancelGeneration("conv-1")
+            // 3. Immediately start Q2 while Q1's finally has not yet executed
+            testManager.sendMessage("conv-1", "Q2")
+            q2Running.await()
 
-        // 3. Immediately start Q2 while Q1's finally has not yet executed
-        testManager.sendMessage("conv-1", "Q2")
-        q2Running.await()
+            val q2AssistantId = testManager.activeAssistantMessageId.value
+            assertNotNull("Q2 should have an active assistant message ID", q2AssistantId)
 
-        val q2AssistantId = testManager.activeAssistantMessageId.value
-        assertNotNull("Q2 should have an active assistant message ID", q2AssistantId)
+            // Simulate Q2 streaming tokens
+            realStreamingManager.onStreamingTextDelta("Q2 tokens in progress", turnId = q2AssistantId)
+            assertEquals("Q2 tokens in progress", realStreamingManager.streamingText.value)
 
-        // Simulate Q2 streaming tokens
-        realStreamingManager.onStreamingTextDelta("Q2 tokens in progress", turnId = q2AssistantId)
-        assertEquals("Q2 tokens in progress", realStreamingManager.streamingText.value)
+            // 4. Release Q1's finally gate and let Q1's cancellation finish
+            q1FinallyGate.complete(Unit)
+            testScheduler.runCurrent()
 
-        // 4. Release Q1's finally gate and let Q1's cancellation finish
-        q1FinallyGate.complete(Unit)
-        testScheduler.runCurrent()
-
-        // 5. Assert Q2 state survived and no spurious GenerationError was emitted for Q1
-        assertEquals(
-            "Q2 activeAssistantMessageId must NOT be wiped by Q1 finally",
-            q2AssistantId,
-            testManager.activeAssistantMessageId.value
-        )
-        assertEquals(
-            "Q2 streamingText must NOT be wiped by Q1 finally",
-            "Q2 tokens in progress",
-            realStreamingManager.streamingText.value
-        )
-        val spuriousErrors = events.filterIsInstance<ChatExecutionEvent.GenerationError>()
-        assertEquals(
-            "No spurious GenerationError should be emitted when Q1 cancels while Q2 is running",
-            0,
-            spuriousErrors.size
-        )
-
-        eventsJob.cancel()
+            // 5. Assert Q2 state survived and no spurious GenerationError was emitted for Q1
+            assertEquals(
+                "Q2 activeAssistantMessageId must NOT be wiped by Q1 finally",
+                q2AssistantId,
+                testManager.activeAssistantMessageId.value
+            )
+            assertEquals(
+                "Q2 streamingText must NOT be wiped by Q1 finally",
+                "Q2 tokens in progress",
+                realStreamingManager.streamingText.value
+            )
+            val events = cancelAndConsumeRemainingEvents()
+            val spuriousErrors = events.filterIsInstance<app.cash.turbine.Event.Item<ChatExecutionEvent>>()
+                .map { it.value }
+                .filterIsInstance<ChatExecutionEvent.GenerationError>()
+            assertEquals(
+                "No spurious GenerationError should be emitted when Q1 cancels while Q2 is running",
+                0,
+                spuriousErrors.size
+            )
+        }
     }
 
     @Test
@@ -735,21 +727,20 @@ class ChatExecutionManagerTest {
             clinicalOrchestrator.runTurn(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
         } throws timeoutEx
 
-        val events = mutableListOf<ChatExecutionEvent>()
-        val eventsJob = launch(UnconfinedTestDispatcher(testScheduler)) {
-            testManager.events.collect { events.add(it) }
+        testManager.events.test {
+            testManager.sendMessage("conv-1", "Treatment query")
+            advanceUntilIdle()
+
+            assertTrue(awaitItem() is ChatExecutionEvent.GenerationStarted)
+            assertTrue(awaitItem() is ChatExecutionEvent.UserMessageAdded)
+            val errorEvent = awaitItem() as? ChatExecutionEvent.GenerationError
+            assertNotNull("Must emit GenerationError on socket timeout", errorEvent)
+            assertTrue(
+                "Error content must show Reference core timeout user guidance instead of generic crash",
+                errorEvent!!.message.content.contains("Reference core timeout. Please resubmit.")
+            )
+            expectNoEvents()
         }
-
-        testManager.sendMessage("conv-1", "Treatment query")
-        advanceUntilIdle()
-
-        val errorEvent = events.filterIsInstance<ChatExecutionEvent.GenerationError>().firstOrNull()
-        assertNotNull("Must emit GenerationError on socket timeout", errorEvent)
-        assertTrue(
-            "Error content must show Reference core timeout user guidance instead of generic crash",
-            errorEvent!!.message.content.contains("Reference core timeout. Please resubmit.")
-        )
-        eventsJob.cancel()
     }
 
     @Test

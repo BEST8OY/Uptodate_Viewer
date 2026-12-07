@@ -23,9 +23,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import app.cash.turbine.test
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import com.clinref.app.domain.ai.ChatExecutionEvent
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -153,20 +153,17 @@ class ChatViewModelTest {
         viewModel.loadConversation("conv-1")
         advanceUntilIdle()
 
-        val events = mutableListOf<ChatScrollEvent>()
-        val job = launch {
-            viewModel.scrollEvents.collect { events.add(it) }
+        viewModel.scrollEvents.test {
+            viewModel.sendMessage("Checking renal function")
+            val event = awaitItem()
+            assertTrue("ScrollToMessage event must be emitted", event is ChatScrollEvent.ScrollToMessage)
+            val scrollEvent = event as ChatScrollEvent.ScrollToMessage
+            assertTrue(scrollEvent.animated)
+            val userMsg = viewModel.messages.value.first { it.role == "user" }
+            assertEquals(userMsg.id, scrollEvent.messageId)
+            assertTrue("ScrollToBottom event must follow", awaitItem() is ChatScrollEvent.ScrollToBottom)
+            expectNoEvents()
         }
-
-        viewModel.sendMessage("Checking renal function")
-        advanceUntilIdle()
-
-        val event = events.filterIsInstance<ChatScrollEvent.ScrollToMessage>().firstOrNull()
-        assertNotNull("ScrollToMessage event must be emitted", event)
-        assertTrue(event!!.animated)
-        val userMsg = viewModel.messages.value.first { it.role == "user" }
-        assertEquals(userMsg.id, event.messageId)
-        job.cancel()
     }
 
     @Test
@@ -290,25 +287,19 @@ class ChatViewModelTest {
         vm.loadConversation("conv-1")
         advanceUntilIdle()
 
-        var scrollEventEmitted = false
-        val job = launch {
-            vm.scrollEvents.collect {
-                scrollEventEmitted = true
-            }
+        vm.scrollEvents.test {
+            val assistantMsg = MessageEntity(
+                id = "asst-1",
+                conversationId = "conv-1",
+                role = "assistant",
+                content = "Completed guidance.",
+                timestamp = 2000L
+            )
+            executionEvents.emit(ChatExecutionEvent.AssistantMessageCompleted("conv-1", assistantMsg))
+            advanceUntilIdle()
+
+            expectNoEvents()
         }
-
-        val assistantMsg = MessageEntity(
-            id = "asst-1",
-            conversationId = "conv-1",
-            role = "assistant",
-            content = "Completed guidance.",
-            timestamp = 2000L
-        )
-        executionEvents.emit(ChatExecutionEvent.AssistantMessageCompleted("conv-1", assistantMsg))
-        advanceUntilIdle()
-
-        assertFalse("AssistantMessageCompleted must NOT emit scroll events", scrollEventEmitted)
-        job.cancel()
     }
 
     @Test
