@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Cross-platform DatabaseManager providing thread-safe [SQLiteConnection] instances
- * for the 5 root SQLite databases using [BundledSQLiteDriver].
+ * for the 4 root SQLite databases using [BundledSQLiteDriver].
  *
  * Runs identically on Android, JVM Desktop (Linux/macOS/Windows), and iOS.
  */
@@ -30,8 +30,7 @@ class DatabaseManager(
             "unidex.en.sqlite",
             "utdtoc.db",
             "fsearch.db",
-            "utdasset.sqlite",
-            "utdqf.sqlite"
+            "utdasset.sqlite"
         )
     }
 
@@ -83,7 +82,6 @@ class DatabaseManager(
     fun getTocDb(): SQLiteConnection = getConnection("utdtoc.db")
     fun getFsearchDb(): SQLiteConnection = getConnection("fsearch.db")
     fun getAssetsDb(): SQLiteConnection = getConnection("utdasset.sqlite")
-    fun getQfDb(): SQLiteConnection = getConnection("utdqf.sqlite")
 
     fun closeAll() {
         synchronized(connections) {

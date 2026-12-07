@@ -47,7 +47,8 @@ fun SearchResultsContent(
     onAudienceChanged: (Audience) -> Unit,
     onTopicSelected: (String) -> Unit,
     onGraphicSelected: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    searchNotice: String? = null
 ) {
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
     val bottomInsetPadding = rememberContentBottomPadding(16.dp)
@@ -115,6 +116,16 @@ fun SearchResultsContent(
             }
 
             if (searchResults.isNotEmpty()) {
+                if (!searchNotice.isNullOrBlank()) {
+                    item {
+                        Text(
+                            text = searchNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = adaptiveInfo.horizontalMargin, vertical = 2.dp)
+                        )
+                    }
+                }
                 item {
                     Text(
                         text = "${searchResults.size} result${if (searchResults.size != 1) "s" else ""} found",

@@ -1,9 +1,11 @@
 package com.clinref.app.ui.search
 
 import androidx.lifecycle.SavedStateHandle
+import com.clinref.app.data.SearchDao
 import com.clinref.app.domain.Audience
 import com.clinref.app.domain.SearchResult
 import com.clinref.app.repository.SearchRepository
+import com.clinref.app.repository.SearchRepositoryOutcome
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -170,5 +172,55 @@ class SearchViewModelTest {
         assertEquals(Audience.PEDIATRIC, viewModel.selectedAudience.value)
         assertEquals(pediatricResults, viewModel.searchResults.value)
         verify(exactly = 0) { searchRepository.searchTopics("asthma", Audience.ADULT) }
+    }
+
+    @Test
+    fun `onQueryChanged with blank query clears searchResults notice and loading`() = runTest(testDispatcher) {
+        val expectedResults = listOf(SearchResult.Topic("Heart Failure Management", "101"))
+        every { searchRepository.searchTopics("heart", Audience.ALL) } returns expectedResults
+        val viewModel = createViewModel()
+
+        viewModel.search("heart")
+        advanceUntilIdle()
+        assertEquals(expectedResults, viewModel.searchResults.value)
+
+        viewModel.onQueryChanged("")
+        assertTrue(viewModel.searchResults.value.isEmpty())
+        assertTrue(viewModel.suggestions.value.isEmpty())
+        assertNull(viewModel.searchNotice.value)
+        assertFalse(viewModel.isLoading.value)
+    }
+
+    @Test
+    fun `search auto-refines via suggestions on empty submit and surfaces anchor_fallback notice`() = runTest(testDispatcher) {
+        val pneumoniaResults = listOf(SearchResult.Topic("Community-acquired pneumonia", "555"))
+        every { searchRepository.searchTopicsWithMeta("pneumon", Audience.ALL) } returns SearchRepositoryOutcome(
+            results = emptyList(),
+            matchType = SearchDao.SearchMatchType.EMPTY,
+            effectiveQuery = "pneumon"
+        )
+        every { searchRepository.getSuggestions("pneumon") } returns listOf("pneumonia")
+        every { searchRepository.searchTopics("pneumonia", Audience.ALL) } returns pneumoniaResults
+
+        val viewModel = createViewModel()
+        viewModel.search("pneumon")
+        advanceUntilIdle()
+
+        assertEquals(pneumoniaResults, viewModel.searchResults.value)
+        assertEquals("Showing results for 'pneumonia'", viewModel.searchNotice.value)
+
+        val ibuprofenResults = listOf(SearchResult.Topic("Ibuprofen: Drug information", "777"))
+        every { searchRepository.searchTopicsWithMeta("warfarin ibuprofen", Audience.ALL) } returns SearchRepositoryOutcome(
+            results = ibuprofenResults,
+            matchType = SearchDao.SearchMatchType.ANCHOR_FALLBACK,
+            effectiveQuery = "ibuprofen",
+            droppedTokens = listOf("warfarin")
+        )
+
+        viewModel.search("warfarin ibuprofen")
+        advanceUntilIdle()
+
+        assertEquals(ibuprofenResults, viewModel.searchResults.value)
+        assertEquals("Showing results for 'ibuprofen' (unmatched: warfarin)", viewModel.searchNotice.value)
     }
 }

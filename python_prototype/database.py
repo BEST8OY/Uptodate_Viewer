@@ -4,7 +4,6 @@ Connects to the same SQLite databases used by the Android app:
 - utdtoc.db: Table of contents + TOCMap
 - utdasset.sqlite: Compressed topic/graphic assets (bodyHtml, outlineHtml)
 - unidex.en.sqlite: Curated clinical search index & titles
-- utdqf.sqlite: Query prefix suggestions fallback
 """
 
 import json
@@ -98,7 +97,6 @@ class ClinRefDatabase:
         self._decompressor = zstandard.ZstdDecompressor()
         self._toc_conn: Optional[sqlite3.Connection] = None
         self._asset_conn: Optional[sqlite3.Connection] = None
-        self._qf_conn: Optional[sqlite3.Connection] = None
         self._unidex_conn: Optional[sqlite3.Connection] = None
 
     def _get_conn(self, attr: str, filename: str) -> sqlite3.Connection:
@@ -123,7 +121,7 @@ class ClinRefDatabase:
 
     def close(self):
         with self._lock:
-            for attr in ("_toc_conn", "_asset_conn", "_qf_conn", "_unidex_conn"):
+            for attr in ("_toc_conn", "_asset_conn", "_unidex_conn"):
                 conn = getattr(self, attr)
                 if conn:
                     conn.close()
@@ -231,6 +229,34 @@ class ClinRefDatabase:
         except Exception:
             return []
 
+    def _filter_existing_topic_assets(self, results: list[dict]) -> list[dict]:
+        """Batch-filter search hits to those with existing topic assets in utdasset.sqlite."""
+        titled = [r for r in results if r.get("title") and r.get("id")]
+        if not titled:
+            return []
+        num_ids = list(dict.fromkeys(
+            nid for nid in (self._extract_numeric_id(str(r["id"])) for r in titled) if nid is not None
+        ))
+        if not num_ids:
+            return []
+        existing: set[str] = set()
+        with self._lock:
+            for i in range(0, len(num_ids), 500):
+                chunk = num_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.asset.execute(
+                    f"SELECT id FROM topic_asset WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                existing.update(str(row[0]) for row in rows)
+        return [
+            r for r in titled
+            if (nid := self._extract_numeric_id(str(r["id"]))) is not None and nid in existing
+        ]
+
+    def _search_unidex_valid(self, query: str) -> list[dict]:
+        return self._filter_existing_topic_assets(self._search_unidex(query))
+
     def search_topics(self, query: str, limit: int = 10) -> list[dict]:
         """Search topics using unidex with replac normalization, gap-tolerant multi-token, and weight anchoring."""
         return self.search_topics_detailed(query, limit=limit)["results"]
@@ -243,16 +269,14 @@ class ClinRefDatabase:
 
         with self._lock:
             # 1. Direct exact match (never perturb valid exact keys like "a1c")
-            unidex_results = self._search_unidex(clean)
-            if unidex_results:
-                valid = [r for r in unidex_results if r.get("title") and self.has_topic_asset(r["id"])]
-                if valid:
-                    return {
-                        "results": valid[:limit],
-                        "match_type": "exact",
-                        "effective_query": clean,
-                        "dropped_tokens": [],
-                    }
+            valid = self._search_unidex_valid(clean)
+            if valid:
+                return {
+                    "results": valid[:limit],
+                    "match_type": "exact",
+                    "effective_query": clean,
+                    "dropped_tokens": [],
+                }
 
             # 2. Replac normalization cascade (misspellings M, stopwords S, fillers F, synonyms =)
             rules = self._get_replac_rules()
@@ -276,16 +300,14 @@ class ClinRefDatabase:
                     candidates.append(cand)
 
             for cand in candidates:
-                norm_results = self._search_unidex(cand)
-                if norm_results:
-                    valid = [r for r in norm_results if r.get("title") and self.has_topic_asset(r["id"])]
-                    if valid:
-                        return {
-                            "results": valid[:limit],
-                            "match_type": "normalized",
-                            "effective_query": cand,
-                            "dropped_tokens": [],
-                        }
+                valid = self._search_unidex_valid(cand)
+                if valid:
+                    return {
+                        "results": valid[:limit],
+                        "match_type": "normalized",
+                        "effective_query": cand,
+                        "dropped_tokens": [],
+                    }
 
             # 3. Gap-tolerant multi-token matching BEFORE single-token anchor fallback
             tokens = filler_free or stopword_free
@@ -298,36 +320,32 @@ class ClinRefDatabase:
                     + self._find_queries_containing_tokens(sig_tokens, include_hidden=True)
                 ))
                 for cq in all_tok_queries:
-                    results = self._search_unidex(cq)
-                    if results:
-                        valid = [r for r in results if r.get("title") and self.has_topic_asset(r["id"])]
-                        if valid:
-                            dropped = [t for t in sig_tokens if t not in cq.lower()]
-                            return {
-                                "results": valid[:limit],
-                                "match_type": "multi_token",
-                                "effective_query": cq,
-                                "dropped_tokens": dropped,
-                            }
+                    valid = self._search_unidex_valid(cq)
+                    if valid:
+                        dropped = [t for t in sig_tokens if t not in cq.lower()]
+                        return {
+                            "results": valid[:limit],
+                            "match_type": "multi_token",
+                            "effective_query": cq,
+                            "dropped_tokens": dropped,
+                        }
 
                 if len(weighted) >= 3 and weighted[0][1] > 0:
                     anchor = weighted[0][0]
                     other_tokens = [t for t, _ in weighted[1:] if len(t) > 2]
                     for other in other_tokens:
                         for cq in self._find_queries_containing_tokens([anchor, other], include_hidden=False):
-                            results = self._search_unidex(cq)
-                            if results:
-                                valid = [r for r in results if r.get("title") and self.has_topic_asset(r["id"])]
-                                if valid:
-                                    dropped = [t for t in sig_tokens if t not in cq.lower()]
-                                    return {
-                                        "results": valid[:limit],
-                                        "match_type": "multi_token",
-                                        "effective_query": cq,
-                                        "dropped_tokens": dropped,
-                                    }
+                            valid = self._search_unidex_valid(cq)
+                            if valid:
+                                dropped = [t for t in sig_tokens if t not in cq.lower()]
+                                return {
+                                    "results": valid[:limit],
+                                    "match_type": "multi_token",
+                                    "effective_query": cq,
+                                    "dropped_tokens": dropped,
+                                }
 
-                title_hits = [r for r in self._find_topics_by_title_tokens(sig_tokens) if self.has_topic_asset(r["id"])]
+                title_hits = self._filter_existing_topic_assets(self._find_topics_by_title_tokens(sig_tokens))
                 if title_hits:
                     return {
                         "results": title_hits[:limit],
@@ -343,16 +361,14 @@ class ClinRefDatabase:
                     anchor = weighted[0][0]
                     dropped = [t for t, _ in weighted[1:] if len(t) >= 2 and t != anchor]
                     for cq in self._find_queries_by_anchor(anchor):
-                        results = self._search_unidex(cq)
-                        if results:
-                            valid = [r for r in results if r.get("title") and self.has_topic_asset(r["id"])]
-                            if valid:
-                                return {
-                                    "results": valid[:limit],
-                                    "match_type": "anchor_fallback",
-                                    "effective_query": cq,
-                                    "dropped_tokens": dropped,
-                                }
+                        valid = self._search_unidex_valid(cq)
+                        if valid:
+                            return {
+                                "results": valid[:limit],
+                                "match_type": "anchor_fallback",
+                                "effective_query": cq,
+                                "dropped_tokens": dropped,
+                            }
 
             return {"results": [], "match_type": "empty", "effective_query": clean, "dropped_tokens": []}
 
@@ -412,15 +428,11 @@ class ClinRefDatabase:
     # ── Suggestions ────────────────────────────────────────────────────
 
     @property
-    def qf(self) -> sqlite3.Connection:
-        return self._get_conn("_qf_conn", "utdqf.sqlite")
-
-    @property
     def unidex(self) -> sqlite3.Connection:
         return self._get_conn("_unidex_conn", "unidex.en.sqlite")
 
     def get_suggestions(self, query: str, limit: int = 30) -> list[str]:
-        """Get search query suggestions from unidex (primary) or qf (fallback)."""
+        """Get search query suggestions from unidex."""
         clean = query.strip().lower()
         if not clean:
             return []
@@ -466,12 +478,11 @@ class ClinRefDatabase:
             return []
 
     def _query_suggestions(self, prefix: str, limit: int) -> list[str]:
-        """Query unidex (primary) or qf (fallback) for suggestions matching a prefix."""
+        """Query unidex for suggestions matching a prefix."""
         p_len = len(prefix)
         if p_len == 0:
             return []
 
-        # Try unidex first (matches app behavior)
         try:
             if p_len == 1:
                 rows = self.unidex.execute(
@@ -494,25 +505,9 @@ class ClinRefDatabase:
                     (f"{prefix}%", limit),
                 ).fetchall()
 
-            if rows:
-                return list(dict.fromkeys(r["disp"] for r in rows if r["disp"]))
+            return list(dict.fromkeys(r["disp"] for r in rows if r["disp"]))
         except Exception:
-            pass  # Fall through to qf
-
-        # Fallback to qf
-        if p_len <= 3:
-            col = f"q{p_len}"
-            rows = self.qf.execute(
-                f"SELECT u, f FROM qf WHERE {col} = ? ORDER BY f DESC, q ASC LIMIT ?",
-                (prefix, limit),
-            ).fetchall()
-        else:
-            rows = self.qf.execute(
-                "SELECT u, f FROM qf WHERE q LIKE ? ORDER BY f DESC, q ASC LIMIT ?",
-                (f"{prefix}%", limit),
-            ).fetchall()
-
-        return list(dict.fromkeys(r["u"] for r in rows if r["u"]))
+            return []
 
 
 

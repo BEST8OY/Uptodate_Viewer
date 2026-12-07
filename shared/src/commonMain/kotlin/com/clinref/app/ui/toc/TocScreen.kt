@@ -97,15 +97,17 @@ fun TocScreen(
     val searchResults by searchViewModel.searchResults.collectAsStateWithLifecycle()
     val selectedAudience by searchViewModel.selectedAudience.collectAsStateWithLifecycle()
     val isSearchLoading by searchViewModel.isLoading.collectAsStateWithLifecycle()
+    val searchNotice by searchViewModel.searchNotice.collectAsStateWithLifecycle()
     val searchError by searchViewModel.error.collectAsStateWithLifecycle()
 
+    val initialSearchQuery = remember { searchViewModel.searchQueryState.value }
     val searchBarState = rememberContainedSearchBarState()
-    val textFieldState = rememberTextFieldState()
+    val textFieldState = rememberTextFieldState(initialText = initialSearchQuery)
     val scope = rememberCoroutineScope()
     val expanded = searchBarState.currentValue == SearchBarValue.Expanded
-    var hasSearched by rememberSaveable { mutableStateOf(false) }
+    var hasSearched by rememberSaveable { mutableStateOf(initialSearchQuery.isNotEmpty()) }
     var skipNextQuery by remember { mutableStateOf(false) }
-    var lastQuery by rememberSaveable { mutableStateOf("") }
+    var lastQuery by rememberSaveable { mutableStateOf(initialSearchQuery) }
 
     val isShowingResults = !expanded && hasSearched
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
@@ -289,7 +291,8 @@ fun TocScreen(
                     searchError = searchError,
                     onAudienceChanged = searchViewModel::onAudienceChanged,
                     onTopicSelected = onTopicSelected,
-                    onGraphicSelected = onGraphicSelected
+                    onGraphicSelected = onGraphicSelected,
+                    searchNotice = searchNotice
                 )
             } else if (!expanded) {
                 when {

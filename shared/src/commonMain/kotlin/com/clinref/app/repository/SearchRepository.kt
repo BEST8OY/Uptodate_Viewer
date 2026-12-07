@@ -37,12 +37,9 @@ class SearchRepository(
 
     private fun mapResults(raw: List<Map<String, String>>): List<SearchResult> =
         raw.map { map ->
-            val rawId = map["topic_id"] ?: ""
-            val title = map["title"] ?: ""
-            if (rawId.startsWith("Graphic-")) {
-                SearchResult.Graphic(title, rawId.removePrefix("Graphic-"))
-            } else {
-                SearchResult.Topic(title, rawId)
-            }
+            SearchResult.Topic(
+                title = map["title"] ?: "",
+                topicId = map["topic_id"] ?: ""
+            )
         }
 }

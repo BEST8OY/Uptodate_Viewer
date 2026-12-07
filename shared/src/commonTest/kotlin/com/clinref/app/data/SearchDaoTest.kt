@@ -186,4 +186,18 @@ class SearchDaoTest {
         val suggestions = searchDao.getSuggestions("abces")
         assertTrue("abscess" in suggestions)
     }
+
+    @Test
+    fun `findTopicsByTitleTokens does not leak adult topics when non-ALL audience filter is active`() {
+        // Topic 108 exists only in topic + topic_asset, with no query row for "rare syndrome"
+        insertTopic("108", "Rare adult syndrome management")
+
+        val allOutcome = searchDao.searchTopicsDetailed("rare syndrome", preference = "X")
+        assertEquals(SearchDao.SearchMatchType.MULTI_TOKEN, allOutcome.matchType)
+        assertEquals(listOf("108"), allOutcome.results.map { it["topic_id"] })
+
+        val patientOutcome = searchDao.searchTopicsDetailed("rare syndrome", preference = "I")
+        assertEquals(SearchDao.SearchMatchType.EMPTY, patientOutcome.matchType)
+        assertTrue(patientOutcome.results.isEmpty())
+    }
 }

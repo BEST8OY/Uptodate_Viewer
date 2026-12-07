@@ -36,8 +36,7 @@ class SearchDao(
         val NUMERIC_ID_REGEX = Regex("""\d+""")
     }
     fun getTopicTitle(topicId: String): String? {
-        val clean = topicId.trim()
-        val numericId = NUMERIC_ID_REGEX.find(clean)?.value ?: clean.removePrefix("topic-").removePrefix("Topic-")
+        val numericId = extractNumericId(topicId)
 
         return try {
             val db = dbManager.getUnidexDb()
@@ -180,38 +179,33 @@ class SearchDao(
         val trimmed = query.trim().lowercase()
         if (trimmed.isEmpty()) return emptyList()
 
-        val unidexAvailable = try {
+        try {
             dbManager.getUnidexDb()
-            true
         } catch (_: Exception) {
-            false
+            return emptyList()
         }
 
         // 1. Try full query prefix first
-        val fullResults = if (unidexAvailable) {
-            getUnidexSuggestions(trimmed)
-        } else {
-            getQfSuggestions(trimmed)
-        }
+        val fullResults = getUnidexSuggestions(trimmed)
         if (fullResults.isNotEmpty()) return fullResults
 
         // 2. Apply replac rules (misspellings / stopwords) and gap-tolerant multi-token suggestions
-        val rules = if (unidexAvailable) getReplacRules() else ReplacRules()
+        val rules = getReplacRules()
         val rawTokens = trimmed.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
         val fixedTokens = rawTokens.map { rules.misspellings[it] ?: it }
         val fixedFull = fixedTokens.joinToString(" ")
-        if (unidexAvailable && fixedFull.isNotEmpty() && fixedFull != trimmed) {
+        if (fixedFull.isNotEmpty() && fixedFull != trimmed) {
             val fixedResults = getUnidexSuggestions(fixedFull)
             if (fixedResults.isNotEmpty()) return fixedResults
         }
 
         val tokens = fixedTokens.filter { it.isNotBlank() && it !in rules.stopwords }
-        if (unidexAvailable && tokens.size >= 2) {
+        if (tokens.size >= 2) {
             val multiTokenSuggestions = findQueriesContainingTokens(tokens.take(3), includeHidden = false)
             if (multiTokenSuggestions.isNotEmpty()) return multiTokenSuggestions
         }
 
-        if (tokens.isNotEmpty() && unidexAvailable) {
+        if (tokens.isNotEmpty()) {
             val weightedTokens = getTokensByClinicalWeight(tokens)
             for ((token, weight) in weightedTokens) {
                 if (weight > 0) {
@@ -225,11 +219,7 @@ class SearchDao(
         val words = fixedTokens
         for (i in words.size - 1 downTo 1) {
             val prefix = words.subList(0, i).joinToString(" ")
-            val prefixResults = if (unidexAvailable) {
-                getUnidexSuggestions(prefix)
-            } else {
-                getQfSuggestions(prefix)
-            }
+            val prefixResults = getUnidexSuggestions(prefix)
             if (prefixResults.isNotEmpty()) return prefixResults
         }
 
@@ -261,32 +251,6 @@ class SearchDao(
         ) { stmt -> stmt.getText(0) }
     }
 
-    private fun getQfSuggestions(query: String): List<String> {
-        val db = dbManager.getQfDb()
-        val queryLen = query.length
-
-        val whereClause = when (queryLen) {
-            1 -> "q1 = ?"
-            2 -> "q2 = ?"
-            3 -> "q3 = ?"
-            else -> "q LIKE ?"
-        }
-        val param = if (queryLen <= 3) query else "$query%"
-
-        val sql = """
-            SELECT q as _id, u as word
-            FROM qf
-            WHERE $whereClause
-            ORDER BY f DESC, q ASC
-            LIMIT 30
-        """
-
-        return db.useQuery(
-            sql,
-            bind = { it.bindText(1, param) }
-        ) { stmt -> stmt.getText(1) }
-    }
-
     fun searchTopics(query: String, preference: String = "X"): List<Map<String, String>> =
         searchTopicsDetailed(query, preference).results
 
@@ -297,16 +261,13 @@ class SearchDao(
         }
 
         // 1. Direct exact match (never perturb working exact keys like "a1c")
-        val primaryResults = searchUnidex(clean, preference)
-        if (primaryResults.isNotEmpty()) {
-            val filtered = primaryResults.filter { hasTopicAsset(it["topic_id"] ?: "") }
-            if (filtered.isNotEmpty()) {
-                return SearchQueryOutcome(
-                    results = filtered,
-                    matchType = SearchMatchType.EXACT,
-                    effectiveQuery = clean
-                )
-            }
+        val primaryFiltered = searchUnidexValid(clean, preference)
+        if (primaryFiltered.isNotEmpty()) {
+            return SearchQueryOutcome(
+                results = primaryFiltered,
+                matchType = SearchMatchType.EXACT,
+                effectiveQuery = clean
+            )
         }
 
         // 2. Replac normalization cascade: misspellings (M), stopwords (S), synonyms (=), fillers (F)
@@ -329,16 +290,13 @@ class SearchDao(
         normalizedCandidates.remove(clean)
 
         for (candidate in normalizedCandidates) {
-            val normResults = searchUnidex(candidate, preference)
-            if (normResults.isNotEmpty()) {
-                val filtered = normResults.filter { hasTopicAsset(it["topic_id"] ?: "") }
-                if (filtered.isNotEmpty()) {
-                    return SearchQueryOutcome(
-                        results = filtered,
-                        matchType = SearchMatchType.NORMALIZED,
-                        effectiveQuery = candidate
-                    )
-                }
+            val filtered = searchUnidexValid(candidate, preference)
+            if (filtered.isNotEmpty()) {
+                return SearchQueryOutcome(
+                    results = filtered,
+                    matchType = SearchMatchType.NORMALIZED,
+                    effectiveQuery = candidate
+                )
             }
         }
 
@@ -354,18 +312,15 @@ class SearchDao(
                     findQueriesContainingTokens(significantTokens, includeHidden = true)
                 ).distinct()
             for (cq in allTokenQueries) {
-                val results = searchUnidex(cq, preference)
-                if (results.isNotEmpty()) {
-                    val filtered = results.filter { hasTopicAsset(it["topic_id"] ?: "") }
-                    if (filtered.isNotEmpty()) {
-                        val dropped = significantTokens.filter { tok -> !cq.contains(tok, ignoreCase = true) }
-                        return SearchQueryOutcome(
-                            results = filtered,
-                            matchType = SearchMatchType.MULTI_TOKEN,
-                            effectiveQuery = cq,
-                            droppedTokens = dropped
-                        )
-                    }
+                val filtered = searchUnidexValid(cq, preference)
+                if (filtered.isNotEmpty()) {
+                    val dropped = significantTokens.filter { tok -> !cq.contains(tok, ignoreCase = true) }
+                    return SearchQueryOutcome(
+                        results = filtered,
+                        matchType = SearchMatchType.MULTI_TOKEN,
+                        effectiveQuery = cq,
+                        droppedTokens = dropped
+                    )
                 }
             }
 
@@ -376,32 +331,30 @@ class SearchDao(
                 for (other in otherTokens) {
                     val pairQueries = findQueriesContainingTokens(listOf(anchor, other), includeHidden = false)
                     for (cq in pairQueries) {
-                        val results = searchUnidex(cq, preference)
-                        if (results.isNotEmpty()) {
-                            val filtered = results.filter { hasTopicAsset(it["topic_id"] ?: "") }
-                            if (filtered.isNotEmpty()) {
-                                val dropped = significantTokens.filter { tok -> !cq.contains(tok, ignoreCase = true) }
-                                return SearchQueryOutcome(
-                                    results = filtered,
-                                    matchType = SearchMatchType.MULTI_TOKEN,
-                                    effectiveQuery = cq,
-                                    droppedTokens = dropped
-                                )
-                            }
+                        val filtered = searchUnidexValid(cq, preference)
+                        if (filtered.isNotEmpty()) {
+                            val dropped = significantTokens.filter { tok -> !cq.contains(tok, ignoreCase = true) }
+                            return SearchQueryOutcome(
+                                results = filtered,
+                                matchType = SearchMatchType.MULTI_TOKEN,
+                                effectiveQuery = cq,
+                                droppedTokens = dropped
+                            )
                         }
                     }
                 }
             }
 
-            // 3c. Gap-tolerant match directly on topic titles (e.g. "Pleural fluid eosinophilia")
-            val titleHits = findTopicsByTitleTokens(significantTokens)
-                .filter { hasTopicAsset(it["topic_id"] ?: "") }
-            if (titleHits.isNotEmpty()) {
-                return SearchQueryOutcome(
-                    results = titleHits,
-                    matchType = SearchMatchType.MULTI_TOKEN,
-                    effectiveQuery = significantTokens.joinToString(" ")
-                )
+            // 3c. Gap-tolerant match directly on topic titles (only when Audience.ALL is active; topic table has no pref)
+            if (preference.equals("X", ignoreCase = true)) {
+                val titleHits = filterExistingTopicAssets(findTopicsByTitleTokens(significantTokens))
+                if (titleHits.isNotEmpty()) {
+                    return SearchQueryOutcome(
+                        results = titleHits,
+                        matchType = SearchMatchType.MULTI_TOKEN,
+                        effectiveQuery = significantTokens.joinToString(" ")
+                    )
+                }
             }
         }
 
@@ -415,17 +368,14 @@ class SearchDao(
                     .filter { it.length >= 2 && it != anchor }
                 val anchorQueries = findQueriesByAnchor(anchor)
                 for (candidateQuery in anchorQueries) {
-                    val results = searchUnidex(candidateQuery, preference)
-                    if (results.isNotEmpty()) {
-                        val filtered = results.filter { hasTopicAsset(it["topic_id"] ?: "") }
-                        if (filtered.isNotEmpty()) {
-                            return SearchQueryOutcome(
-                                results = filtered,
-                                matchType = SearchMatchType.ANCHOR_FALLBACK,
-                                effectiveQuery = candidateQuery,
-                                droppedTokens = droppedTokens
-                            )
-                        }
+                    val filtered = searchUnidexValid(candidateQuery, preference)
+                    if (filtered.isNotEmpty()) {
+                        return SearchQueryOutcome(
+                            results = filtered,
+                            matchType = SearchMatchType.ANCHOR_FALLBACK,
+                            effectiveQuery = candidateQuery,
+                            droppedTokens = droppedTokens
+                        )
                     }
                 }
             }
@@ -434,10 +384,13 @@ class SearchDao(
         return SearchQueryOutcome(matchType = SearchMatchType.EMPTY, effectiveQuery = clean)
     }
 
+    private fun searchUnidexValid(query: String, preference: String): List<Map<String, String>> =
+        filterExistingTopicAssets(searchUnidex(query, preference))
+
     private fun searchUnidex(query: String, preference: String): List<Map<String, String>> {
         val db = dbManager.getUnidexDb()
         val sql = """
-            SELECT q.qbtype, x.topic_hits as hits
+            SELECT x.topic_hits
             FROM query q, query_topic x
             WHERE q.disp = ? AND x.nqid = q.nqid AND x.pref = ?
         """
@@ -449,7 +402,7 @@ class SearchDao(
                 it.bindText(2, preference)
             }
         ) { stmt ->
-            if (stmt.isNull(1)) null else stmt.getBlob(1)
+            if (stmt.isNull(0)) null else stmt.getBlob(0)
         }
 
         return if (hitsBlob != null) {
@@ -498,18 +451,40 @@ class SearchDao(
         }
     }
 
-    private fun hasTopicAsset(topicId: String): Boolean {
-        if (topicId.isEmpty()) return false
-        val numericId = NUMERIC_ID_REGEX.find(topicId.trim())?.value ?: topicId.trim().removePrefix("topic-").removePrefix("Topic-")
-        return try {
+    private fun extractNumericId(topicId: String): String {
+        val trimmed = topicId.trim()
+        return NUMERIC_ID_REGEX.find(trimmed)?.value ?: trimmed.removePrefix("topic-").removePrefix("Topic-")
+    }
+
+    private fun filterExistingTopicAssets(rows: List<Map<String, String>>): List<Map<String, String>> {
+        if (rows.isEmpty()) return emptyList()
+        val numericIds = rows.mapNotNull { row ->
+            val rawId = row["topic_id"].orEmpty()
+            if (rawId.isEmpty()) null else extractNumericId(rawId).takeIf { it.isNotEmpty() }
+        }.distinct()
+        if (numericIds.isEmpty()) return emptyList()
+
+        val existingIds = HashSet<String>(numericIds.size)
+        try {
             val db = dbManager.getAssetsDb()
-            val exists = db.useQueryFirstOrNull(
-                "SELECT 1 FROM topic_asset WHERE id = ? LIMIT 1",
-                bind = { it.bindText(1, numericId) }
-            ) { true }
-            exists ?: false
+            for (chunk in numericIds.chunked(500)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.useQuery(
+                    "SELECT id FROM topic_asset WHERE id IN ($placeholders)",
+                    bind = { stmt ->
+                        chunk.forEachIndexed { idx, id -> stmt.bindText(idx + 1, id) }
+                    }
+                ) { stmt ->
+                    existingIds.add(stmt.getText(0))
+                }
+            }
         } catch (_: Exception) {
-            false
+            return emptyList()
+        }
+
+        return rows.filter { row ->
+            val rawId = row["topic_id"].orEmpty()
+            rawId.isNotEmpty() && extractNumericId(rawId) in existingIds
         }
     }
 }
