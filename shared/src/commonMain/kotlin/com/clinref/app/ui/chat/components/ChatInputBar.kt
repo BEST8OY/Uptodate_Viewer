@@ -75,6 +75,7 @@ import com.clinref.app.domain.ai.PatientProfile
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.BottomSafeInsetsExcludingIme
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
+import com.clinref.app.ui.adaptive.platformImeAnimationTarget
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 private const val MAX_CHARS = 4000
@@ -121,6 +122,23 @@ internal fun computeChatInputTargetWidth(
         .coerceAtMost(availableWidth)
 }
 
+/**
+ * Determines whether the chat input bar should expand to full width.
+ * Once the soft keyboard has been active ([wasSoftImeActive]), a zero target
+ * ([isImeTargetVisible] == false) shrinks the bar immediately in sync with the closing
+ * animation (and recovers cleanly if a predictive back gesture is canceled mid-swipe).
+ */
+internal fun shouldExpandChatInput(
+    isFocused: Boolean,
+    isImeTargetVisible: Boolean,
+    wasSoftImeActive: Boolean,
+    isTextNotBlank: Boolean,
+    isEditing: Boolean
+): Boolean {
+    val hidingSoftIme = wasSoftImeActive && !isImeTargetVisible
+    return (isFocused && !hidingSoftIme) || isImeTargetVisible || isTextNotBlank || isEditing
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ChatInputBar(
@@ -140,19 +158,34 @@ fun ChatInputBar(
     val focusManager = LocalFocusManager.current
 
     val imeInsets = WindowInsets.ime
-    var isImeVisible by remember { mutableStateOf(false) }
+    val imeTargetInsets = platformImeAnimationTarget()
+    var isImeTargetVisible by remember { mutableStateOf(false) }
+    var wasSoftImeActive by remember { mutableStateOf(false) }
     var isFocused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(imeInsets, density) {
-        var wasVisible = false
-        snapshotFlow { imeInsets.getBottom(density) > 0 }
+    LaunchedEffect(imeInsets, imeTargetInsets, density) {
+        var wasImeVisible = false
+        snapshotFlow {
+            Triple(
+                imeInsets.getBottom(density) > 0,
+                imeTargetInsets.getBottom(density) > 0,
+                isFocused
+            )
+        }
             .distinctUntilChanged()
-            .collect { visible ->
-                isImeVisible = visible
-                if (wasVisible && !visible && isFocused) {
+            .collect { (imeVisible, targetVisible, focused) ->
+                isImeTargetVisible = targetVisible
+                if (imeVisible || targetVisible) {
+                    wasSoftImeActive = true
+                } else if (!focused) {
+                    wasSoftImeActive = false
+                }
+                // Clear focus only after the IME actually reaches 0 so canceling
+                // a mid-swipe predictive back gesture preserves focus and text cursor.
+                if (wasImeVisible && !imeVisible && focused) {
                     focusManager.clearFocus()
                 }
-                wasVisible = visible
+                wasImeVisible = imeVisible
             }
     }
 
@@ -160,7 +193,13 @@ fun ChatInputBar(
     val maxInputLines = if (adaptiveInfo.isCompactHeight) COMPACT_MAX_INPUT_LINES else MAX_INPUT_LINES
     val textCharSequence = state.text
     val isTextNotBlank = textCharSequence.isNotBlank()
-    val isExpanded = isFocused || isImeVisible || isTextNotBlank || isEditing
+    val isExpanded = shouldExpandChatInput(
+        isFocused = isFocused,
+        isImeTargetVisible = isImeTargetVisible,
+        wasSoftImeActive = wasSoftImeActive,
+        isTextNotBlank = isTextNotBlank,
+        isEditing = isEditing
+    )
 
     val targetWidth = computeChatInputTargetWidth(
         paneWidthDp = adaptiveInfo.widthDp,
