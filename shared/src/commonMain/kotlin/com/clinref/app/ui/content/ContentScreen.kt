@@ -104,6 +104,8 @@ fun ContentScreen(
     val searchFieldState = rememberTextFieldState()
     var searchResultCount by remember { mutableStateOf(0) }
     var searchResultIndex by remember { mutableStateOf(0) }
+    var findMatchPositions by remember { mutableStateOf<List<Float>>(emptyList()) }
+    var viewportMetrics by remember { mutableStateOf(ArticleViewportMetrics()) }
     val searchFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -127,10 +129,14 @@ fun ContentScreen(
         webView.onAction = viewModel::handleAction
         webView.onPositionChanged = viewModel::onPositionChanged
         webView.onScrollDelta = scrollState::onScrollDelta
+        webView.onViewportMetricsChanged = { viewportMetrics = it }
         webView.startResolver = viewModel::resolveStart
         webView.onFindResult = { count, activeOrdinal ->
             searchResultCount = count
             searchResultIndex = activeOrdinal
+        }
+        webView.onFindMatchPositions = { positions ->
+            findMatchPositions = positions
         }
     }
 
@@ -153,6 +159,7 @@ fun ContentScreen(
         showSearch = false
         searchFieldState.clearText()
         searchResultIndex = 0
+        findMatchPositions = emptyList()
         webView.clearFindMatches()
     }
 
@@ -188,6 +195,8 @@ fun ContentScreen(
 
     LaunchedEffect(document?.revision) {
         scrollState.reveal()
+        findMatchPositions = emptyList()
+        viewportMetrics = ArticleViewportMetrics()
     }
 
     LaunchedEffect(Unit) {
@@ -329,6 +338,19 @@ fun ContentScreen(
                     controller = webView,
                     modifier = Modifier.fillMaxSize()
                 )
+
+                if (!showOutline && !isLoading && error == null && document != null) {
+                    ArticleScrollbar(
+                        metrics = viewportMetrics,
+                        onScrollToFraction = { fraction -> webView.scrollToFraction(fraction) },
+                        findMatchPositions = findMatchPositions,
+                        activeMatchIndex = searchResultIndex,
+                        isSearching = showSearch,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .windowInsetsPadding(BottomSafeInsetsExcludingIme)
+                    )
+                }
 
                 if (!showOutline) {
                     error?.let { errorMsg ->

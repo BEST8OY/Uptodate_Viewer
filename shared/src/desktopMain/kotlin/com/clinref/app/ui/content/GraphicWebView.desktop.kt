@@ -1,5 +1,6 @@
 package com.clinref.app.ui.content
 
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -17,7 +18,9 @@ actual fun GraphicWebView(
 ) {
     val currentOnPageFinished = rememberUpdatedState(onPageFinished)
     val currentOnPageError = rememberUpdatedState(onPageError)
-    val swingColors = rememberSwingThemeColors()
+    val swingColors = rememberSwingThemeColors(
+        backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow
+    )
 
     val (editorPane, scrollPane) = remember {
         createHtmlEditorPane(

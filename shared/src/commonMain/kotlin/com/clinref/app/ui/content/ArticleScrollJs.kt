@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 
 /**
@@ -53,6 +54,84 @@ object ArticleScrollJs {
     /** Parses a position reported by the page; returns null for malformed payloads. */
     fun parsePosition(payload: String): ReadingPosition? =
         runCatching { json.decodeFromString<ReadingPosition>(payload) }.getOrNull()
+
+    /**
+     * Parses the normalized `[0f..1f]` vertical match fractions returned by
+     * `evaluateJavascript(findMatchPositionsJs(...))`.
+     */
+    fun parseMatchPositions(rawResult: String): List<Float> {
+        val trimmed = rawResult.trim()
+        if (trimmed.isEmpty() || trimmed == "null") return emptyList()
+        return runCatching {
+            val unboxed = when (val elem = json.parseToJsonElement(trimmed)) {
+                is JsonPrimitive -> if (elem.isString) json.parseToJsonElement(elem.content) else return emptyList()
+                else -> elem
+            }
+            json.decodeFromJsonElement<List<Float>>(unboxed)
+                .map { it.coerceIn(0f, 1f) }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Returns JavaScript that scans visible DOM text for case-insensitive occurrences of [query]
+     * and returns normalized `[0..1]` vertical scroll fractions (`centerY / scrollHeight`).
+     */
+    fun findMatchPositionsJs(query: String, maxTicks: Int = 400): String {
+        if (query.isEmpty() || maxTicks <= 0) return "(function(){return [];})()"
+        val encodedQuery = JsonPrimitive(query).toString()
+        return """
+            (function() {
+                var needle = ($encodedQuery).toLowerCase();
+                if (!needle || !document.body) return [];
+                var root = document.documentElement;
+                var totalH = Math.max(root ? root.scrollHeight : 0, document.body.scrollHeight || 0);
+                if (totalH <= 0) return [];
+                var scrollY = window.pageYOffset || (root ? root.scrollTop : 0) || document.body.scrollTop || 0;
+                var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+                var chunks = [];
+                var parts = [];
+                var offset = 0;
+                var node;
+                while ((node = walker.nextNode())) {
+                    var parent = node.parentElement;
+                    if (!parent) continue;
+                    var tag = parent.tagName;
+                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+                    var val = node.nodeValue;
+                    if (!val) continue;
+                    chunks.push({ n: node, s: offset, e: offset + val.length });
+                    parts.push(val);
+                    offset += val.length;
+                }
+                if (chunks.length === 0) return [];
+                var hay = parts.join('').toLowerCase();
+                var ticks = [];
+                var range = document.createRange();
+                var pos = 0;
+                var cIdx = 0;
+                var step = needle.length;
+                while (ticks.length < $maxTicks) {
+                    var idx = hay.indexOf(needle, pos);
+                    if (idx < 0) break;
+                    while (cIdx < chunks.length && chunks[cIdx].e <= idx) cIdx++;
+                    if (cIdx >= chunks.length) break;
+                    var c = chunks[cIdx];
+                    var local = idx - c.s;
+                    range.setStart(c.n, local);
+                    range.setEnd(c.n, Math.min(c.n.length, local + 1));
+                    var r = range.getBoundingClientRect();
+                    if (r && (r.width > 0 || r.height > 0)) {
+                        var frac = (r.top + scrollY + r.height * 0.5) / totalH;
+                        if (frac < 0) frac = 0;
+                        if (frac > 1) frac = 1;
+                        ticks.push(Math.round(frac * 10000) / 10000);
+                    }
+                    pos = idx + step;
+                }
+                return ticks;
+            })();
+        """.trimIndent()
+    }
 
     internal fun startJson(start: StartTarget): JsonObject = buildJsonObject {
         when (start) {

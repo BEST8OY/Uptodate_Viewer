@@ -185,7 +185,7 @@ private fun GraphicBodyContent(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.surface),
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow),
                         contentAlignment = Alignment.Center,
                     ) {
                         ContainedLoadingIndicator(modifier = Modifier.size(48.dp))

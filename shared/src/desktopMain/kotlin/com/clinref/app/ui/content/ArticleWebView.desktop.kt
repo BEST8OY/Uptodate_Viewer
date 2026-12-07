@@ -14,6 +14,7 @@ import java.awt.Point
 import java.awt.geom.Point2D
 import javax.swing.Timer
 import javax.swing.text.DefaultHighlighter
+import kotlin.math.roundToInt
 
 private const val POSITION_DEBOUNCE_MS = 250
 private const val LAYOUT_SETTLE_MS = 60L
@@ -56,6 +57,7 @@ actual fun HtmlContentWebView(
     val (editorPane, scrollPane) = remember {
         createHtmlEditorPane(
             colors = swingColors,
+            showVerticalScrollbar = false,
             onHyperlink = { pane, desc ->
                 when {
                     desc.startsWith("appaction://") -> {
@@ -93,6 +95,17 @@ actual fun HtmlContentWebView(
     fun clampedY(y: Int): Int {
         val viewport = scrollPane.viewport
         return y.coerceIn(0, (editorPane.height - viewport.height).coerceAtLeast(0))
+    }
+
+    fun reportViewportMetrics() {
+        val viewport = scrollPane.viewport
+        controller.onViewportMetricsChanged?.invoke(
+            ArticleViewportMetrics(
+                scrollY = viewport.viewPosition.y.coerceAtLeast(0).toFloat(),
+                viewportHeight = viewport.height.coerceAtLeast(0).toFloat(),
+                contentHeight = editorPane.height.coerceAtLeast(0).toFloat()
+            )
+        )
     }
 
     fun reportPosition(doc: ArticleDocument? = currentDocument.value) {
@@ -155,6 +168,7 @@ actual fun HtmlContentWebView(
                 contentHeight != restoreState.lastContentHeight
             val dy = y - restoreState.lastScrollY
             restoreState.syncGeometry(y, viewportHeight, contentHeight)
+            reportViewportMetrics()
 
             if (!restoreState.restoring && restoreState.applied && !restoreState.programmaticScroll) {
                 debounce.restart()
@@ -242,6 +256,16 @@ actual fun HtmlContentWebView(
                     findState.matchRanges = matches
                     findState.activeIndex = if (matches.isNotEmpty()) 0 else -1
                     updateHighlights()
+                    val contentH = editorPane.height.toFloat().coerceAtLeast(1f)
+                    val tickPositions = matches.take(400).mapNotNull { range ->
+                        try {
+                            val rect = editorPane.modelToView2D(range.first)?.bounds
+                            rect?.let { (it.centerY.toFloat() / contentH).coerceIn(0f, 1f) }
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    controller.onFindMatchPositions?.invoke(tickPositions)
                     controller.onFindResult?.invoke(matches.size, 0)
                 }
             },
@@ -250,6 +274,7 @@ actual fun HtmlContentWebView(
                     findState.matchRanges = emptyList()
                     findState.activeIndex = -1
                     editorPane.highlighter.removeAllHighlights()
+                    controller.onFindMatchPositions?.invoke(emptyList())
                     controller.onFindResult?.invoke(0, 0)
                 }
             },
@@ -270,6 +295,25 @@ actual fun HtmlContentWebView(
                 runOnEdt {
                     debounce.stop()
                     reportPosition()
+                }
+            },
+            scrollToFraction = { fraction ->
+                runOnEdt {
+                    restoreState.programmaticScroll = true
+                    try {
+                        val maxY = (editorPane.height - scrollPane.viewport.height).coerceAtLeast(0)
+                        val targetY = (fraction.coerceIn(0f, 1f) * maxY).roundToInt()
+                        scrollPane.viewport.viewPosition = Point(scrollPane.viewport.viewPosition.x, targetY)
+                        debounce.restart()
+                    } finally {
+                        restoreState.syncGeometry(
+                            scrollPane.viewport.viewPosition.y,
+                            scrollPane.viewport.height,
+                            editorPane.height
+                        )
+                        restoreState.programmaticScroll = false
+                        reportViewportMetrics()
+                    }
                 }
             }
         )
@@ -293,6 +337,7 @@ actual fun HtmlContentWebView(
         runOnEdt {
             editorPane.highlighter.removeAllHighlights()
         }
+        controller.onFindMatchPositions?.invoke(emptyList())
         controller.onFindResult?.invoke(0, 0)
         restoreState.restoring = true
         restoreState.applied = false
@@ -310,6 +355,7 @@ actual fun HtmlContentWebView(
                         scrollPane.viewport.height,
                         editorPane.height
                     )
+                    reportViewportMetrics()
                 }
             }
             restoreState.applied = true

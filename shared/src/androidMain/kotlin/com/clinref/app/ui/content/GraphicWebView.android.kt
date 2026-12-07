@@ -31,7 +31,7 @@ actual fun GraphicWebView(
     val context = LocalContext.current
     val currentOnPageFinished by rememberUpdatedState(onPageFinished)
     val currentOnPageError by rememberUpdatedState(onPageError)
-    val backgroundColor = MaterialTheme.colorScheme.background.toArgb()
+    val backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.toArgb()
     var loadedHtml by remember(graphicId) { mutableStateOf<String?>(null) }
 
     AndroidView(

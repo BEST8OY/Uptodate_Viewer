@@ -69,6 +69,7 @@ class CssBuilder(private val colors: ThemeColors) {
     color-scheme: ${if (colors.isDark) "dark" else "light"};
     --bg: ${colors.bg};
     --surface: ${colors.surface};
+    --surface-container-low: ${colors.surfaceContainerLow};
     --text: ${colors.text};
     --text-secondary: ${colors.textSecondary};
     --text-tertiary: ${colors.textTertiary};
@@ -1306,6 +1307,7 @@ ${sharedTableStyles()}
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 ${sharedBaseDefaults(fontSize = "15px")}
+body { background: var(--surface-container-low); }
 """.trimIndent()
 
     private fun graphicLayout(bottomInsetDp: Int): String = """

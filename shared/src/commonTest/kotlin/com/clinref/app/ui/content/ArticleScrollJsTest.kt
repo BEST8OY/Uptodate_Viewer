@@ -78,4 +78,23 @@ class ArticleScrollJsTest {
         assertTrue(injected.startsWith("<script>window.__clinrefStart="))
         assertTrue(injected.contains("window.__clinrefRev=\"rev2\""))
     }
+
+    @Test
+    fun `parseMatchPositions handles json array, stringified array, null, and clamping`() {
+        assertEquals(listOf(0.12f, 0.55f, 1.0f), ArticleScrollJs.parseMatchPositions("[0.12, 0.55, 1.2]"))
+        assertEquals(listOf(0.0f, 0.75f), ArticleScrollJs.parseMatchPositions("\"[ -0.1, 0.75 ]\""))
+        assertTrue(ArticleScrollJs.parseMatchPositions("null").isEmpty())
+        assertTrue(ArticleScrollJs.parseMatchPositions("").isEmpty())
+        assertTrue(ArticleScrollJs.parseMatchPositions("invalid").isEmpty())
+    }
+
+    @Test
+    fun `findMatchPositionsJs escapes query and returns empty script for blank query`() {
+        val emptyJs = ArticleScrollJs.findMatchPositionsJs("")
+        assertTrue(emptyJs.contains("return [];"))
+
+        val queryJs = ArticleScrollJs.findMatchPositionsJs("aspirin \"low\" dose", maxTicks = 250)
+        assertTrue(queryJs.contains("aspirin \\\"low\\\" dose"))
+        assertTrue(queryJs.contains("ticks.length < 250"))
+    }
 }

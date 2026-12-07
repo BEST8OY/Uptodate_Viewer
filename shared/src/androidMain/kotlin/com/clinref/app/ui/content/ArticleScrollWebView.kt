@@ -5,6 +5,7 @@ import android.util.AttributeSet
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.webkit.WebView
+import kotlin.math.roundToInt
 
 /**
  * [WebView] that emits user-initiated vertical scroll updates via [onScrollDelta].
@@ -24,9 +25,30 @@ internal class ArticleScrollWebView @JvmOverloads constructor(
 ) : WebView(context, attrs, defStyleAttr) {
 
     var onScrollDelta: ((ArticleScrollDelta) -> Unit)? = null
+    var onViewportMetricsChanged: ((ArticleViewportMetrics) -> Unit)? = null
 
     private var userScrollArmed = false
     private var isPinching = false
+
+    fun currentViewportMetrics(): ArticleViewportMetrics {
+        val viewport = computeVerticalScrollExtent().coerceAtLeast(0)
+        val content = computeVerticalScrollRange().coerceAtLeast(viewport)
+        val y = scrollY.coerceIn(0, (content - viewport).coerceAtLeast(0))
+        return ArticleViewportMetrics(
+            scrollY = y.toFloat(),
+            viewportHeight = viewport.toFloat(),
+            contentHeight = content.toFloat()
+        )
+    }
+
+    /** Scrolls immediately to [fraction] of the vertical range without triggering chrome hysteresis. */
+    fun scrollToFraction(fraction: Float) {
+        suppressProgrammaticScroll()
+        val maxY = (computeVerticalScrollRange() - computeVerticalScrollExtent()).coerceAtLeast(0)
+        val targetY = (fraction.coerceIn(0f, 1f) * maxY).roundToInt()
+        scrollTo(scrollX, targetY)
+        onViewportMetricsChanged?.invoke(currentViewportMetrics())
+    }
 
     /** Disarms scroll reporting until the next genuine single-pointer, wheel, or key scroll input. */
     fun suppressProgrammaticScroll() {
@@ -72,10 +94,12 @@ internal class ArticleScrollWebView @JvmOverloads constructor(
             suppressProgrammaticScroll()
         }
         super.onSizeChanged(w, h, oldw, oldh)
+        post { onViewportMetricsChanged?.invoke(currentViewportMetrics()) }
     }
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
+        onViewportMetricsChanged?.invoke(currentViewportMetrics())
         if (!userScrollArmed || isPinching) return
         val dy = t - oldt
         if (dy == 0) return

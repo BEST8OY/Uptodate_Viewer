@@ -17,6 +17,7 @@ import javax.swing.JMenuItem
 import javax.swing.JPopupMenu
 import javax.swing.JScrollPane
 import javax.swing.KeyStroke
+import javax.swing.ScrollPaneConstants
 import javax.swing.SwingUtilities
 import javax.swing.text.DefaultCaret
 import javax.swing.text.html.HTMLEditorKit
@@ -46,13 +47,14 @@ internal data class SwingThemeColors(
 )
 
 @Composable
-internal fun rememberSwingThemeColors(): SwingThemeColors {
-    val bgColor = MaterialTheme.colorScheme.background
+internal fun rememberSwingThemeColors(
+    backgroundColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.background
+): SwingThemeColors {
     val primaryColor = MaterialTheme.colorScheme.primary
     val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
-    return remember(bgColor, primaryColor, onPrimaryColor) {
+    return remember(backgroundColor, primaryColor, onPrimaryColor) {
         SwingThemeColors(
-            background = Color(bgColor.toArgb()),
+            background = Color(backgroundColor.toArgb()),
             selection = Color(primaryColor.toArgb()),
             selectedText = Color(onPrimaryColor.toArgb())
         )
@@ -85,6 +87,7 @@ internal data class SwingHtmlComponents(
 
 internal fun createHtmlEditorPane(
     colors: SwingThemeColors,
+    showVerticalScrollbar: Boolean = true,
     onHyperlink: (pane: JEditorPane, description: String) -> Unit = { _, _ -> }
 ): SwingHtmlComponents {
     val pane = JEditorPane().apply {
@@ -140,6 +143,9 @@ internal fun createHtmlEditorPane(
         border = null
         background = colors.background
         viewport.background = colors.background
+        if (!showVerticalScrollbar) {
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER
+        }
     }
     return SwingHtmlComponents(pane, sp)
 }

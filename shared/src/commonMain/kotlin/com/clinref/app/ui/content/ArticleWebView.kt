@@ -37,12 +37,16 @@ class ArticleWebViewController {
 
     var onAction: ((String) -> Unit)? = null
     var onFindResult: ((count: Int, activeMatchOrdinal: Int) -> Unit)? = null
+    var onFindMatchPositions: ((positions: List<Float>) -> Unit)? = null
 
     /** Reports the reader's position (already debounced by the renderer) for the shown document. */
     var onPositionChanged: ((ReadingPosition) -> Unit)? = null
 
     /** Reports user-initiated vertical scroll updates for floating chrome visibility. */
     var onScrollDelta: ((ArticleScrollDelta) -> Unit)? = null
+
+    /** Reports live viewport geometry (including programmatic scrolls and layout resizes). */
+    var onViewportMetricsChanged: ((ArticleViewportMetrics) -> Unit)? = null
 
     /**
      * Supplies where a renderer should start when it (re)loads a document. Falls back to
@@ -51,6 +55,7 @@ class ArticleWebViewController {
     var startResolver: ((ArticleDocument) -> StartTarget)? = null
 
     private var platformScrollToSection: ((String) -> Unit)? = null
+    private var platformScrollToFraction: ((Float) -> Unit)? = null
     private var platformFindAll: ((String) -> Unit)? = null
     private var platformClearFindMatches: (() -> Unit)? = null
     private var platformFindNext: ((Boolean) -> Unit)? = null
@@ -61,9 +66,11 @@ class ArticleWebViewController {
         findAll: (String) -> Unit,
         clearFindMatches: () -> Unit,
         findNext: (Boolean) -> Unit,
-        flushPosition: () -> Unit = {}
+        flushPosition: () -> Unit = {},
+        scrollToFraction: (Float) -> Unit = {}
     ) {
         this.platformScrollToSection = scrollToSection
+        this.platformScrollToFraction = scrollToFraction
         this.platformFindAll = findAll
         this.platformClearFindMatches = clearFindMatches
         this.platformFindNext = findNext
@@ -72,6 +79,7 @@ class ArticleWebViewController {
 
     fun unbindPlatform() {
         this.platformScrollToSection = null
+        this.platformScrollToFraction = null
         this.platformFindAll = null
         this.platformClearFindMatches = null
         this.platformFindNext = null
@@ -92,6 +100,10 @@ class ArticleWebViewController {
 
     fun scrollToSection(sectionId: String) {
         platformScrollToSection?.invoke(sectionId)
+    }
+
+    fun scrollToFraction(fraction: Float) {
+        platformScrollToFraction?.invoke(fraction.coerceIn(0f, 1f))
     }
 
     /** Forces the renderer to report its current position now (e.g. before the app is stopped). */

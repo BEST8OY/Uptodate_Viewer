@@ -71,6 +71,10 @@ class CssBuilderTableTest {
 
         // Red alert
         assertTrue(css.contains(".red,"), "Graphic CSS should include red alert")
+
+        // Sheet surface alignment
+        assertTrue(css.contains("--surface-container-low:"), "Graphic CSS should declare --surface-container-low")
+        assertTrue(css.contains("body { background: var(--surface-container-low); }"), "Graphic popup body should assimilate to sheet surfaceContainerLow")
     }
 
     @Test

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -99,6 +100,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import com.clinref.app.domain.ai.TopicRef
 import com.clinref.app.ui.adaptive.CenteredReadableContainer
+import com.clinref.app.ui.adaptive.HorizontalSafeInsets
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.adaptive.ProvidePaneAdaptiveInfo
 import com.clinref.app.ui.adaptive.TopAndHorizontalSafeInsets
@@ -283,21 +285,26 @@ fun ChatScreen(
 
     // 6. Zero-recomposition IME visibility observation via snapshotFlow
     val imeInsets = WindowInsets.ime
+    var isImeVisible by remember { mutableStateOf(false) }
     LaunchedEffect(imeInsets, density) {
         var previousHeight = 0
         snapshotFlow { imeInsets.getBottom(density) }
             .distinctUntilChanged()
             .collect { height ->
+                isImeVisible = height > 0
                 val closing = height == 0 && previousHeight > 0
                 if (closing) {
                     focusManager.clearFocus()
-                    if (editingUserMessageId != null) {
-                        editingUserMessageId = null
-                        textFieldState.clearText()
-                    }
                 }
                 previousHeight = height
             }
+    }
+
+    val dismissEditMode: () -> Unit = {
+        editingUserMessageId = null
+        textFieldState.clearText()
+        focusManager.clearFocus()
+        keyboardController?.hide()
     }
 
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
@@ -361,11 +368,10 @@ fun ChatScreen(
         }
     }
 
-    BackHandler(enabled = editingUserMessageId != null) {
-        editingUserMessageId = null
-        textFieldState.clearText()
-        focusManager.clearFocus()
-        keyboardController?.hide()
+    // Only intercept system Back to cancel edit mode once the soft keyboard is already closed,
+    // so Back while typing closes the keyboard without discarding the edit session.
+    BackHandler(enabled = editingUserMessageId != null && !isImeVisible) {
+        dismissEditMode()
     }
 
     Box(
@@ -383,10 +389,7 @@ fun ChatScreen(
                             true
                         }
                         editingUserMessageId != null -> {
-                            editingUserMessageId = null
-                            textFieldState.clearText()
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
+                            dismissEditMode()
                             true
                         }
                         else -> false
@@ -605,82 +608,6 @@ fun ChatScreen(
                         }
                     }
                 }
-
-            // Edit-mode scrim
-            EditModeScrim(
-                visible = editingUserMessageId != null,
-                onDismiss = {
-                    editingUserMessageId = null
-                    textFieldState.clearText()
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                }
-            )
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier.padding(bottom = 4.dp)
-                )
-
-                // Remains visible during generation whenever the clinician has scrolled up
-                ScrollToBottomFAB(
-                    visible = scrollController.showScrollToBottomFab && editingUserMessageId == null,
-                    onClick = {
-                        coroutineScope.launch {
-                            scrollController.scrollToBottom(animated = true)
-                        }
-                    },
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-
-                ChatInputBar(
-                    state = textFieldState,
-                    onSendMessage = { text ->
-                        val trimmed = text.trim()
-                        if (trimmed.isBlank()) return@ChatInputBar
-                        val editId = editingUserMessageId
-                        val accepted = if (editId != null) {
-                            viewModel.submitEditedMessage(editId, trimmed).also { ok ->
-                                if (ok) {
-                                    editingUserMessageId = null
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                }
-                            }
-                        } else {
-                            viewModel.sendMessage(trimmed).also { ok ->
-                                if (ok) {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                }
-                            }
-                        }
-                        if (accepted) {
-                            textFieldState.clearText()
-                        } else {
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar(
-                                    message = "AI generation is currently in progress. Please wait for it to finish.",
-                                    withDismissAction = true
-                                )
-                            }
-                        }
-                    },
-                    onCancel = { viewModel.cancelGeneration() },
-                    isGenerating = isGenerating,
-                    patientProfile = patientProfile,
-                    focusRequester = inputFocusRequester,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onSizeChanged { chatInputHeightPx = it.height }
-                    )
-                }
             }
         }
     }
@@ -703,6 +630,100 @@ fun ChatScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Full-screen scrim covering TopAppBar, chat list, and any supporting pane while editing
+        EditModeScrim(
+            visible = editingUserMessageId != null,
+            onDismiss = dismissEditMode
+        )
+
+        // Floating input bar, scroll FAB, and snackbar aligned over the chat pane above EditModeScrim
+        Row(modifier = Modifier.fillMaxSize()) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(if (isSupportingPaneActive) 0.48f else 1f)
+                    .fillMaxHeight()
+                    .windowInsetsPadding(
+                        if (isSupportingPaneActive) WindowInsets.safeDrawing.only(WindowInsetsSides.Start)
+                        else HorizontalSafeInsets
+                    )
+                    .then(if (!isOverlayActive || isSupportingPaneActive) Modifier.imePadding() else Modifier)
+            ) {
+                ProvidePaneAdaptiveInfo(paneWidthDp = maxWidth, paneHeightDp = maxHeight) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+
+                        // Remains visible during generation whenever the clinician has scrolled up
+                        ScrollToBottomFAB(
+                            visible = scrollController.showScrollToBottomFab && editingUserMessageId == null,
+                            onClick = {
+                                coroutineScope.launch {
+                                    scrollController.scrollToBottom(animated = true)
+                                }
+                            },
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+
+                        ChatInputBar(
+                            state = textFieldState,
+                            onSendMessage = { text ->
+                                val trimmed = text.trim()
+                                if (trimmed.isBlank()) return@ChatInputBar
+                                val editId = editingUserMessageId
+                                val accepted = if (editId != null) {
+                                    viewModel.submitEditedMessage(editId, trimmed).also { ok ->
+                                        if (ok) {
+                                            editingUserMessageId = null
+                                            focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                        }
+                                    }
+                                } else {
+                                    viewModel.sendMessage(trimmed).also { ok ->
+                                        if (ok) {
+                                            focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                        }
+                                    }
+                                }
+                                if (accepted) {
+                                    textFieldState.clearText()
+                                } else {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            message = "AI generation is currently in progress. Please wait for it to finish.",
+                                            withDismissAction = true
+                                        )
+                                    }
+                                }
+                            },
+                            onCancel = { viewModel.cancelGeneration() },
+                            isGenerating = isGenerating,
+                            isEditing = editingUserMessageId != null,
+                            patientProfile = patientProfile,
+                            focusRequester = inputFocusRequester,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onSizeChanged { chatInputHeightPx = it.height }
+                        )
+                        }
+                    }
+                }
+            }
+
+            if (isSupportingPaneActive) {
+                Spacer(modifier = Modifier.weight(0.52f))
             }
         }
 
