@@ -15,7 +15,7 @@ class ChatInputBarTest {
         val phoneExpanded = computeChatInputTargetWidth(paneWidthDp = 360.dp, horizontalMarginDp = 16.dp, isExpanded = true)
         assertEquals(328.dp, phoneExpanded)
         assertTrue("Phone idle width ($phoneIdle) must be narrower than expanded ($phoneExpanded)", phoneIdle < phoneExpanded)
-        assertTrue("Phone idle width ($phoneIdle) must stay usable", phoneIdle >= 248.dp)
+        assertTrue("Phone idle width ($phoneIdle) must stay usable", phoneIdle >= 272.dp)
 
         // Expanded tablet / desktop (1200dp, 24dp margin -> capped at MaxReadableContentWidth 840dp)
         val desktopIdle = computeChatInputTargetWidth(paneWidthDp = 1200.dp, horizontalMarginDp = 24.dp, isExpanded = false)

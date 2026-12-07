@@ -1,7 +1,7 @@
 package com.clinref.app.ui.chat.components
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
@@ -72,7 +71,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
 import com.clinref.app.domain.ai.PatientProfile
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.BottomSafeInsetsExcludingIme
@@ -83,33 +81,24 @@ private const val MAX_CHARS = 4000
 private const val MAX_INPUT_LINES = 8
 private const val COMPACT_MAX_INPUT_LINES = 3
 
-// Material 3 Component & Target Tokens
-private val BUTTON_INTERACTIVE_TARGET_SIZE = 48.dp // Expanded touch target (48.dp)
-private val IDLE_BUTTON_SIZE = 40.dp                 // Compact idle pill button
-private val ACTION_ICON_SIZE = 20.dp                 // Proportional action icon size
-private val ACTION_ROW_SPACING = 8.dp                // M3 PaddingSmall
+// Material 3 Component & Target Tokens (Accessibility compliant touch targets >= 48.dp)
+private val BUTTON_INTERACTIVE_TARGET_SIZE = 48.dp // Accessibility compliant touch target (48.dp)
+private val ACTION_ICON_SIZE = 20.dp               // Proportional action icon size
+private val ACTION_ROW_SPACING = 8.dp              // M3 PaddingSmall
 
 // Material 3 Container Spacing Tokens
-private val CONTENT_VERTICAL_PADDING = 8.dp          // Expanded: 8.dp + 48.dp + 8.dp = 64.dp
-private val IDLE_CONTENT_VERTICAL_PADDING = 4.dp     // Idle: 4.dp + 40.dp + 4.dp = 48.dp pill
-private val CONTENT_START_PADDING = 24.dp            // Expanded M3 Grid Spacing
-private val IDLE_CONTENT_START_PADDING = 18.dp       // Idle compact pill start inset
-private val CONTENT_END_PADDING = 12.dp              // Expanded end inset
-private val IDLE_CONTENT_END_PADDING = 6.dp          // Idle compact pill end inset
+private val CONTENT_VERTICAL_PADDING = 8.dp        // 8.dp vertical padding + 48.dp touch target = 64.dp height
+private val CONTENT_START_PADDING = 24.dp          // M3 Grid Spacing (Large inset)
+private val CONTENT_END_PADDING = 12.dp            // M3 Grid Spacing
 
-private val TEXT_BOX_VERTICAL_PADDING = 8.dp         // Centered text offset (expanded)
-private val IDLE_TEXT_BOX_VERTICAL_PADDING = 4.dp    // Centered text offset (idle)
+private val TEXT_BOX_VERTICAL_PADDING = 8.dp       // Centered text offset
 private val MAX_TEXT_BOX_HEIGHT = 200.dp
 private val COMPACT_MAX_TEXT_BOX_HEIGHT = 96.dp
 
-private val OUTER_TOP_PADDING = 12.dp
-private val IDLE_OUTER_TOP_PADDING = 8.dp
-private val OUTER_BOTTOM_PADDING = 16.dp
-private val IDLE_OUTER_BOTTOM_PADDING = 12.dp
+private val OUTER_TOP_PADDING = 12.dp              // M3 Grid Spacing
+private val OUTER_BOTTOM_PADDING = 16.dp           // M3 Screen Edge Margin (PaddingMedium)
 
-private val EXPANDED_CORNER_RADIUS = 28.dp
-private val IDLE_CORNER_RADIUS = 24.dp
-private val IDLE_MIN_WIDTH = 248.dp
+private val IDLE_MIN_WIDTH = 272.dp
 private val IDLE_MAX_WIDTH = 340.dp
 private const val IDLE_WIDTH_FRACTION = 0.78f
 
@@ -173,34 +162,18 @@ fun ChatInputBar(
     val isTextNotBlank = textCharSequence.isNotBlank()
     val isExpanded = isFocused || isImeVisible || isTextNotBlank || isEditing
 
-    val expandProgress by animateFloatAsState(
-        targetValue = if (isExpanded) 1f else 0f,
+    val targetWidth = computeChatInputTargetWidth(
+        paneWidthDp = adaptiveInfo.widthDp,
+        horizontalMarginDp = adaptiveInfo.horizontalMargin,
+        isExpanded = isExpanded
+    )
+    val animatedMaxWidth by animateDpAsState(
+        targetValue = targetWidth,
         animationSpec = motionScheme.defaultSpatialSpec(),
-        label = "ChatInputExpand"
+        label = "ChatInputWidth"
     )
-    val clampedProgress = expandProgress.coerceIn(0f, 1f)
-    val idleWidth = computeChatInputTargetWidth(
-        paneWidthDp = adaptiveInfo.widthDp,
-        horizontalMarginDp = adaptiveInfo.horizontalMargin,
-        isExpanded = false
-    )
-    val expandedWidth = computeChatInputTargetWidth(
-        paneWidthDp = adaptiveInfo.widthDp,
-        horizontalMarginDp = adaptiveInfo.horizontalMargin,
-        isExpanded = true
-    )
-    val animatedMaxWidth = lerp(idleWidth, expandedWidth, expandProgress).coerceAtLeast(IDLE_MIN_WIDTH)
-    val animatedCornerRadius = lerp(IDLE_CORNER_RADIUS, EXPANDED_CORNER_RADIUS, clampedProgress)
-    val animatedContentVerticalPadding = lerp(IDLE_CONTENT_VERTICAL_PADDING, CONTENT_VERTICAL_PADDING, clampedProgress)
-    val animatedContentStartPadding = lerp(IDLE_CONTENT_START_PADDING, CONTENT_START_PADDING, clampedProgress)
-    val animatedContentEndPadding = lerp(IDLE_CONTENT_END_PADDING, CONTENT_END_PADDING, clampedProgress)
-    val animatedTextBoxVerticalPadding = lerp(IDLE_TEXT_BOX_VERTICAL_PADDING, TEXT_BOX_VERTICAL_PADDING, clampedProgress)
-    val animatedMinHeight = lerp(IDLE_BUTTON_SIZE, BUTTON_INTERACTIVE_TARGET_SIZE, clampedProgress)
-    val animatedOuterTopPadding = lerp(IDLE_OUTER_TOP_PADDING, OUTER_TOP_PADDING, clampedProgress)
-    val animatedOuterBottomPadding = lerp(IDLE_OUTER_BOTTOM_PADDING, OUTER_BOTTOM_PADDING, clampedProgress)
-    val animatedButtonSize = lerp(IDLE_BUTTON_SIZE, BUTTON_INTERACTIVE_TARGET_SIZE, clampedProgress)
 
-    val containerShape = RoundedCornerShape(animatedCornerRadius)
+    val containerShape = MaterialTheme.shapes.extraLarge
     val surfaceColor = MaterialTheme.colorScheme.surface
     val gradientBrush = remember(surfaceColor) {
         Brush.verticalGradient(
@@ -218,7 +191,7 @@ fun ChatInputBar(
             .background(brush = gradientBrush)
             .windowInsetsPadding(BottomSafeInsetsExcludingIme)
             .padding(horizontal = adaptiveInfo.horizontalMargin)
-            .padding(top = animatedOuterTopPadding, bottom = animatedOuterBottomPadding),
+            .padding(top = OUTER_TOP_PADDING, bottom = OUTER_BOTTOM_PADDING),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -242,10 +215,10 @@ fun ChatInputBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(
-                        start = animatedContentStartPadding,
-                        end = animatedContentEndPadding,
-                        top = animatedContentVerticalPadding,
-                        bottom = animatedContentVerticalPadding
+                        start = CONTENT_START_PADDING,
+                        end = CONTENT_END_PADDING,
+                        top = CONTENT_VERTICAL_PADDING,
+                        bottom = CONTENT_VERTICAL_PADDING
                     )
             ) {
                 patientProfile?.let { profile ->
@@ -303,8 +276,8 @@ fun ChatInputBar(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = animatedMinHeight, max = maxTextBoxHeight)
-                            .padding(vertical = animatedTextBoxVerticalPadding),
+                            .heightIn(min = BUTTON_INTERACTIVE_TARGET_SIZE, max = maxTextBoxHeight)
+                            .padding(vertical = TEXT_BOX_VERTICAL_PADDING),
                         contentAlignment = Alignment.CenterStart
                     ) {
                         BasicTextField(
@@ -357,7 +330,6 @@ fun ChatInputBar(
                     ActionButtons(
                         isGenerating = isGenerating,
                         isTextNotBlank = isTextNotBlank,
-                        buttonSize = animatedButtonSize,
                         onSendMessage = { if (isTextNotBlank) onSendMessage(textCharSequence.toString()) },
                         onCancel = onCancel,
                         onVoiceInput = onVoiceInput
@@ -373,7 +345,6 @@ fun ChatInputBar(
 private fun ActionButtons(
     isGenerating: Boolean,
     isTextNotBlank: Boolean,
-    buttonSize: Dp,
     onSendMessage: () -> Unit,
     onCancel: () -> Unit,
     onVoiceInput: (() -> Unit)? = null
@@ -388,7 +359,7 @@ private fun ActionButtons(
             IconButton(
                 onClick = onVoiceInput,
                 modifier = Modifier
-                    .size(buttonSize)
+                    .size(BUTTON_INTERACTIVE_TARGET_SIZE)
                     .pointerHoverIcon(PointerIcon.Hand)
             ) {
                 Icon(
@@ -412,7 +383,7 @@ private fun ActionButtons(
                 FilledIconButton(
                     onClick = onCancel,
                     modifier = Modifier
-                        .size(buttonSize)
+                        .size(BUTTON_INTERACTIVE_TARGET_SIZE)
                         .pointerHoverIcon(PointerIcon.Hand),
                     shape = CircleShape,
                     colors = IconButtonDefaults.filledIconButtonColors(
@@ -431,7 +402,7 @@ private fun ActionButtons(
                 FilledIconButton(
                     onClick = onSendMessage,
                     modifier = Modifier
-                        .size(buttonSize)
+                        .size(BUTTON_INTERACTIVE_TARGET_SIZE)
                         .pointerHoverIcon(if (isTextNotBlank) PointerIcon.Hand else PointerIcon.Default),
                     shape = CircleShape,
                     colors = IconButtonDefaults.filledIconButtonColors(
