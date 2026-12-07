@@ -2,6 +2,7 @@ package com.clinref.app.ui.navigation
 
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -16,19 +17,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.NavMetadataKey
 import androidx.navigation3.runtime.get
 import androidx.navigation3.scene.Scene
+import com.clinref.app.ui.common.nonBouncyExitSpring
+import com.clinref.app.ui.common.nonBouncyFastExitSpring
 import kotlin.math.roundToInt
 
 @Immutable
 internal class NavMotion(
     val spatialSpec: FiniteAnimationSpec<IntOffset>,
+    val sizeSpatialSpec: FiniteAnimationSpec<IntSize>,
     val floatSpatialSpec: FiniteAnimationSpec<Float>,
     val effectsSpec: FiniteAnimationSpec<Float>,
     val fastEffectsSpec: FiniteAnimationSpec<Float>,
     val exitSpatialSpec: FiniteAnimationSpec<IntOffset>,
+    val exitSizeSpatialSpec: FiniteAnimationSpec<IntSize>,
     val exitFloatSpatialSpec: FiniteAnimationSpec<Float>
 )
 
@@ -37,12 +43,14 @@ internal fun rememberNavMotion(): NavMotion {
     val motionScheme = MaterialTheme.motionScheme
     return remember(motionScheme) {
         NavMotion(
-            spatialSpec = motionScheme.defaultSpatialSpec(),
-            floatSpatialSpec = motionScheme.defaultSpatialSpec(),
+            spatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
+            sizeSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
+            floatSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
             effectsSpec = motionScheme.defaultEffectsSpec(),
             fastEffectsSpec = motionScheme.fastEffectsSpec(),
-            exitSpatialSpec = motionScheme.fastSpatialSpec(),
-            exitFloatSpatialSpec = motionScheme.fastSpatialSpec()
+            exitSpatialSpec = nonBouncyFastExitSpring(),
+            exitSizeSpatialSpec = nonBouncyFastExitSpring(),
+            exitFloatSpatialSpec = nonBouncyFastExitSpring()
         )
     }
 }

@@ -24,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -77,6 +78,42 @@ internal fun calculateEffectiveBottomBarHeightDp(
     if (measuredBottomBarHeightDp > 0.dp) measuredBottomBarHeightDp else (80.dp + navBarBottomDp)
 } else {
     0.dp
+}
+
+internal fun resolveForwardTransition(
+    initialKey: NavKey?,
+    targetKey: NavKey?,
+    motion: NavMotion
+): ContentTransform = when {
+    initialKey is TopLevelRoute && targetKey is TopLevelRoute ->
+        peerLateralTransition(initialKey, targetKey, motion)
+    targetKey is AiSettingsRoute ->
+        auxiliaryModalLiftTransition(motion)
+    else ->
+        hierarchicalForwardTransition(motion)
+}
+
+internal fun resolvePopTransition(
+    initialKey: NavKey?,
+    targetKey: NavKey?,
+    motion: NavMotion,
+    swipeEdge: Int? = null
+): ContentTransform = when {
+    initialKey is TopLevelRoute && targetKey is TopLevelRoute ->
+        peerLateralTransition(initialKey, targetKey, motion)
+    initialKey is AiSettingsRoute ->
+        auxiliaryModalRecedeTransition(motion)
+    swipeEdge != null -> {
+        val slideSign = if (swipeEdge == NavigationEvent.EDGE_RIGHT) -1 else 1
+        hierarchicalPopTransition(
+            motion = motion,
+            initialScale = 0.94f,
+            targetScale = 0.90f,
+            slideSign = slideSign
+        )
+    }
+    else ->
+        hierarchicalPopTransition(motion)
 }
 
 @Composable
@@ -216,50 +253,32 @@ fun NavGraph(
 
     val forwardTransition: AnimatedContentTransitionScope<Scene<NavKey>>.() -> ContentTransform = remember(motion) {
         {
-            val initialKey = initialState.routeKey()
-            val targetKey = targetState.routeKey()
-
-            when {
-                initialKey is TopLevelRoute && targetKey is TopLevelRoute ->
-                    peerLateralTransition(initialKey, targetKey, motion)
-                targetKey is AiSettingsRoute ->
-                    auxiliaryModalLiftTransition(motion)
-                else ->
-                    hierarchicalForwardTransition(motion)
-            }
+            resolveForwardTransition(
+                initialKey = initialState.routeKey(),
+                targetKey = targetState.routeKey(),
+                motion = motion
+            )
         }
     }
 
     val popTransition: AnimatedContentTransitionScope<Scene<NavKey>>.() -> ContentTransform = remember(motion) {
         {
-            val initialKey = initialState.routeKey()
-
-            when {
-                initialKey is AiSettingsRoute ->
-                    auxiliaryModalRecedeTransition(motion)
-                else ->
-                    hierarchicalPopTransition(motion)
-            }
+            resolvePopTransition(
+                initialKey = initialState.routeKey(),
+                targetKey = targetState.routeKey(),
+                motion = motion
+            )
         }
     }
 
     val predictivePopTransition: AnimatedContentTransitionScope<Scene<NavKey>>.(Int) -> ContentTransform = remember(motion) {
         { swipeEdge ->
-            val initialKey = initialState.routeKey()
-
-            when {
-                initialKey is AiSettingsRoute ->
-                    auxiliaryModalRecedeTransition(motion)
-                else -> {
-                    val slideSign = if (swipeEdge == NavigationEvent.EDGE_RIGHT) -1 else 1
-                    hierarchicalPopTransition(
-                        motion = motion,
-                        initialScale = 0.94f,
-                        targetScale = 0.90f,
-                        slideSign = slideSign
-                    )
-                }
-            }
+            resolvePopTransition(
+                initialKey = initialState.routeKey(),
+                targetKey = targetState.routeKey(),
+                motion = motion,
+                swipeEdge = swipeEdge
+            )
         }
     }
 
@@ -326,6 +345,7 @@ fun NavGraph(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .clipToBounds()
                         .consumeWindowInsets(
                             if (navRailVisible) WindowInsets.safeDrawing.only(WindowInsetsSides.Start)
                             else WindowInsets(0, 0, 0, 0)

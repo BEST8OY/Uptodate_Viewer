@@ -84,14 +84,13 @@ internal fun ClinRefNavRail(
     motion: NavMotion,
     modifier: Modifier = Modifier
 ) {
-    val motionScheme = MaterialTheme.motionScheme
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(motion.effectsSpec) +
-            expandHorizontally(motionScheme.defaultSpatialSpec(), expandFrom = Alignment.Start) +
+            expandHorizontally(motion.sizeSpatialSpec, expandFrom = Alignment.Start) +
             slideInHorizontally(motion.spatialSpec) { -it },
         exit = fadeOut(motion.fastEffectsSpec) +
-            shrinkHorizontally(motionScheme.fastSpatialSpec(), shrinkTowards = Alignment.Start) +
+            shrinkHorizontally(motion.exitSizeSpatialSpec, shrinkTowards = Alignment.Start) +
             slideOutHorizontally(motion.exitSpatialSpec) { -it },
         modifier = modifier
     ) {

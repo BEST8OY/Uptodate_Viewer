@@ -1,7 +1,11 @@
 package com.clinref.app.ui.navigation
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
+import com.clinref.app.ui.common.nonBouncyExitSpring
+import com.clinref.app.ui.common.nonBouncyFastExitSpring
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -313,5 +317,34 @@ class NavigationStateTest {
         assertTrue(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = false, isOnSubRoute = true))
         assertTrue(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = true, isOnSubRoute = false))
         assertFalse(shouldShowNavigationRail(useNavigationRail = true, isWindowCompactHeight = true, isOnSubRoute = true))
+    }
+
+    @Test
+    fun `returning from AI tab to History or TOC uses peer lateral transition in pop and forward paths`() {
+        val spatial = nonBouncyExitSpring<androidx.compose.ui.unit.IntOffset>(stiffness = Spring.StiffnessMediumLow)
+        val exitSpatial = nonBouncyFastExitSpring<androidx.compose.ui.unit.IntOffset>()
+        val motion = NavMotion(
+            spatialSpec = spatial,
+            sizeSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
+            floatSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
+            effectsSpec = tween(150),
+            fastEffectsSpec = tween(75),
+            exitSpatialSpec = exitSpatial,
+            exitSizeSpatialSpec = nonBouncyFastExitSpring(),
+            exitFloatSpatialSpec = nonBouncyFastExitSpring()
+        )
+
+        assertEquals(Spring.DampingRatioNoBouncy, spatial.dampingRatio)
+        assertEquals(Spring.DampingRatioNoBouncy, exitSpatial.dampingRatio)
+
+        val popAiToHistory = resolvePopTransition(AiRoute, HistoryRoute, motion)
+        val predictiveAiToToc = resolvePopTransition(AiRoute, TocRoute, motion, swipeEdge = 0)
+        val subRoutePop = resolvePopTransition(ContentRoute("topic-1"), TocRoute, motion)
+
+        assertTrue(popAiToHistory.targetContentEnter.toString().contains("Scale - null"))
+        assertTrue(popAiToHistory.initialContentExit.toString().contains("Scale - null"))
+        assertTrue(predictiveAiToToc.targetContentEnter.toString().contains("Scale - null"))
+        assertTrue(predictiveAiToToc.initialContentExit.toString().contains("Scale - null"))
+        assertTrue(subRoutePop.targetContentEnter.toString().contains("Scale - ScaleConfig"))
     }
 }
