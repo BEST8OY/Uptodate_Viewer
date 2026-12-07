@@ -24,6 +24,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.maxLengthReject
+import androidx.compose.foundation.text.input.then
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -61,7 +66,7 @@ import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -174,20 +179,17 @@ fun AiSettingsContent(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
 
-    var maxTokensText by rememberSaveable(configuration.provider) {
-        mutableStateOf(configuration.maxTokens.toString())
-    }
-    var lastSyncedMaxTokens by rememberSaveable(configuration.provider) {
-        mutableIntStateOf(configuration.maxTokens)
-    }
-
-    LaunchedEffect(configuration.maxTokens) {
-        if (configuration.maxTokens != lastSyncedMaxTokens) {
-            lastSyncedMaxTokens = configuration.maxTokens
-            maxTokensText = configuration.maxTokens.toString()
-        }
-    }
-
+    val maxTokensState = rememberSyncedTextFieldState(
+        value = configuration.maxTokens.toString(),
+        onValueChange = { text ->
+            val parsed = text.toIntOrNull()
+            if (parsed != null && parsed in 256..131_072) {
+                onUpdateMaxTokens(parsed)
+            }
+        },
+        resetKey = configuration.provider
+    )
+    val maxTokensText = maxTokensState.text.toString()
     val parsedTokens = maxTokensText.toIntOrNull()
     val isTokensOutOfRange = maxTokensText.isNotEmpty() && (parsedTokens == null || parsedTokens !in 256..131_072)
     val isSaveEnabled = !isSaving && !isTokensOutOfRange && maxTokensText.isNotEmpty()
@@ -306,9 +308,14 @@ fun AiSettingsContent(
                             configuration.provider == AiProvider.OPENROUTER ||
                             configuration.provider == AiProvider.MISTRAL
                         ) {
-                            OutlinedTextField(
+                            val baseUrlState = rememberSyncedTextFieldState(
                                 value = configuration.baseUrl,
                                 onValueChange = onUpdateBaseUrl,
+                                resetKey = configuration.provider
+                            )
+                            OutlinedTextField(
+                                state = baseUrlState,
+                                lineLimits = TextFieldLineLimits.SingleLine,
                                 label = { Text("Base Gateway URL") },
                                 placeholder = {
                                     Text(
@@ -437,17 +444,21 @@ fun AiSettingsContent(
                         }
 
                         // Token Limits
-                        OutlinedTextField(
-                            value = maxTokensText,
-                            onValueChange = { raw ->
-                                val digitsOnly = raw.filter(Char::isDigit).take(6)
-                                maxTokensText = digitsOnly
-                                val parsed = digitsOnly.toIntOrNull()
-                                if (parsed != null && parsed in 256..131_072) {
-                                    lastSyncedMaxTokens = parsed
-                                    onUpdateMaxTokens(parsed)
+                        val digitsMax6Transformation = remember {
+                            InputTransformation.maxLengthReject(6).then {
+                                val chars = asCharSequence()
+                                for (i in 0 until chars.length) {
+                                    if (!chars[i].isDigit()) {
+                                        revertAllChanges()
+                                        break
+                                    }
                                 }
-                            },
+                            }
+                        }
+                        OutlinedTextField(
+                            state = maxTokensState,
+                            lineLimits = TextFieldLineLimits.SingleLine,
+                            inputTransformation = digitsMax6Transformation,
                             isError = isTokensOutOfRange,
                             supportingText = if (isTokensOutOfRange) {
                                 { Text("Enter a value between 256 and 131,072") }
@@ -940,6 +951,44 @@ private fun ProviderCard(
 }
 
 @Composable
+private fun rememberSyncedTextFieldState(
+    value: String,
+    onValueChange: (String) -> Unit,
+    resetKey: Any? = Unit
+): TextFieldState {
+    val state = key(resetKey) { rememberTextFieldState(value) }
+    val latestValue by rememberUpdatedState(value)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+
+    var lastDispatchedText by remember(state) { mutableStateOf(state.text.toString()) }
+    var lastSyncedExternalValue by remember(state) { mutableStateOf(value) }
+
+    LaunchedEffect(state, value) {
+        if (value != lastSyncedExternalValue && value != lastDispatchedText) {
+            lastSyncedExternalValue = value
+            if (state.text.toString() != value) {
+                lastDispatchedText = value
+                state.setTextAndPlaceCursorAtEnd(value)
+            }
+        } else {
+            lastSyncedExternalValue = value
+        }
+    }
+
+    LaunchedEffect(state) {
+        snapshotFlow { state.text.toString() }
+            .collect { newText ->
+                if (newText != latestValue) {
+                    lastDispatchedText = newText
+                    latestOnValueChange(newText)
+                }
+            }
+    }
+
+    return state
+}
+
+@Composable
 private fun ApiKeyField(
     value: String,
     onValueChange: (String) -> Unit,
@@ -948,24 +997,10 @@ private fun ApiKeyField(
     onToggleVisibility: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val state = rememberTextFieldState(value)
-    val currentValue by rememberUpdatedState(value)
-    val currentOnValueChange by rememberUpdatedState(onValueChange)
-
-    LaunchedEffect(value) {
-        if (state.text.toString() != value) {
-            state.setTextAndPlaceCursorAtEnd(value)
-        }
-    }
-
-    LaunchedEffect(state) {
-        snapshotFlow { state.text.toString() }
-            .collect { newText ->
-                if (newText != currentValue) {
-                    currentOnValueChange(newText)
-                }
-            }
-    }
+    val state = rememberSyncedTextFieldState(
+        value = value,
+        onValueChange = onValueChange
+    )
 
     OutlinedSecureTextField(
         state = state,

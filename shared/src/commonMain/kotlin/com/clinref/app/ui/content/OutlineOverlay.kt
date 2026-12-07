@@ -1,5 +1,10 @@
 package com.clinref.app.ui.content
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +23,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.MenuBook
@@ -34,6 +43,7 @@ import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -42,11 +52,13 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,17 +71,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.common.ClinRefAdaptiveSheet
 import com.clinref.app.ui.common.ClinRefEmptyState
+import com.clinref.app.ui.common.nonBouncyExitSpring
 
 private enum class OverviewTab(val fullLabel: String, val compactLabel: String) {
     OUTLINE("Outline", "Outline"),
@@ -79,7 +94,7 @@ private enum class OverviewTab(val fullLabel: String, val compactLabel: String) 
     fun label(isCompact: Boolean): String = if (isCompact) compactLabel else fullLabel
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun OutlineOverlay(
     outlineSections: List<OutlineSection>,
@@ -120,7 +135,9 @@ internal fun OutlineOverlay(
     }
 
     var selectedTab by rememberSaveable(outlineSections) { mutableStateOf(defaultTab) }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val searchFieldState = rememberTextFieldState()
+    val searchQuery by remember(searchFieldState) { derivedStateOf { searchFieldState.text.toString() } }
+    val focusManager = LocalFocusManager.current
     var selectedGraphicSubtype by rememberSaveable(outlineSections) { mutableStateOf<String?>(null) }
 
     val graphicSubtypes = remember(allGraphics) {
@@ -172,9 +189,11 @@ internal fun OutlineOverlay(
                 .weight(1f)
         ) {
             // Instant Search Field
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
+            val motionScheme = MaterialTheme.motionScheme
+            TextField(
+                state = searchFieldState,
+                lineLimits = TextFieldLineLimits.SingleLine,
+                textStyle = MaterialTheme.typography.bodyMedium,
                 placeholder = {
                     Text(
                         text = when (selectedTab) {
@@ -182,7 +201,9 @@ internal fun OutlineOverlay(
                             OverviewTab.GRAPHICS -> "Filter tables, figures, algorithms..."
                             OverviewTab.RELATED -> "Filter related topics..."
                         },
-                        style = MaterialTheme.typography.bodyMedium
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 },
                 leadingIcon = {
@@ -193,8 +214,12 @@ internal fun OutlineOverlay(
                     )
                 },
                 trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
+                    AnimatedVisibility(
+                        visible = searchFieldState.text.isNotEmpty(),
+                        enter = fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.defaultSpatialSpec()),
+                        exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(nonBouncyExitSpring())
+                    ) {
+                        IconButton(onClick = { searchFieldState.clearText() }) {
                             Icon(
                                 imageVector = Icons.Default.Clear,
                                 contentDescription = "Clear search",
@@ -203,14 +228,10 @@ internal fun OutlineOverlay(
                         }
                     }
                 },
-                singleLine = true,
-                shape = CircleShape,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    focusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                    unfocusedBorderColor = Color.Transparent
-                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                onKeyboardAction = { focusManager.clearFocus() },
+                shape = SearchBarDefaults.inputFieldShape,
+                colors = TextFieldDefaults.tonalColors(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = sheetHorizontalMargin, vertical = 6.dp)
@@ -237,7 +258,7 @@ internal fun OutlineOverlay(
                     Surface(
                         onClick = {
                             selectedTab = tab
-                            searchQuery = ""
+                            searchFieldState.clearText()
                         },
                         modifier = Modifier
                             .weight(1f)

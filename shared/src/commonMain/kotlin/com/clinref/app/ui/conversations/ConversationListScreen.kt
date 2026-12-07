@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -120,7 +121,9 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -1316,7 +1319,15 @@ private fun RenameSessionDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
+    val focusManager = LocalFocusManager.current
     val textFieldState = rememberTextFieldState(initialTitle)
+    val submitRename = {
+        val text = textFieldState.text.toString().trim()
+        if (text.isNotBlank()) {
+            focusManager.clearFocus()
+            onConfirm(text)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1333,17 +1344,14 @@ private fun RenameSessionDialog(
                 state = textFieldState,
                 label = { Text("Consultation Title") },
                 lineLimits = TextFieldLineLimits.SingleLine,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                onKeyboardAction = { submitRename() },
                 modifier = Modifier.fillMaxWidth()
             )
         },
         confirmButton = {
             Button(
-                onClick = {
-                    val text = textFieldState.text.toString().trim()
-                    if (text.isNotBlank()) {
-                        onConfirm(text)
-                    }
-                },
+                onClick = submitRename,
                 enabled = textFieldState.text.isNotBlank()
             ) {
                 Text("Save")

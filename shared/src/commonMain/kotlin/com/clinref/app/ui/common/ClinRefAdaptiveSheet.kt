@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -197,12 +198,16 @@ fun ClinRefAdaptiveSheet(
             sheetState = sheetState,
             sheetMaxWidth = maxWidth,
             containerColor = containerColor,
-            contentWindowInsets = { TopSafeInsets },
+            // Apply TopSafeInsets outside ModalBottomSheet's draggableAnchors instead of inside
+            // contentWindowInsets; otherwise M3's SheetWindowInsets shrinks top padding mid-drag
+            // and shifts the Expanded anchor on tall sheets (snap-back jerks / stuck drag target).
+            // Bottom and horizontal safe insets are already handled via bottomInset + inner Column.
+            contentWindowInsets = { WindowInsets(0) },
             dragHandle = if (showDragHandle) {
                 { BottomSheetDefaults.DragHandle() }
             } else null,
             sheetGesturesEnabled = sheetGesturesEnabled,
-            modifier = modifier
+            modifier = modifier.windowInsetsPadding(TopSafeInsets)
         ) {
             Column(
                 modifier = Modifier
