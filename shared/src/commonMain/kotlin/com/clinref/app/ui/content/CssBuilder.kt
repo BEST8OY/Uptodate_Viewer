@@ -52,6 +52,7 @@ class CssBuilder(private val colors: ThemeColors) {
             graphicReset(),
             graphicLayout(safeBottomInset),
             graphicTableSpecifics(),
+            sharedInlineOverrides(),
             sharedTableStyles(),
             graphicNavigation(),
             graphicResponsive(safeBottomInset),
@@ -90,7 +91,83 @@ class CssBuilder(private val colors: ThemeColors) {
 }
 """.trimIndent()
 
-    // ── Shared table/typography styles (used by both entry points) ──
+    // ── Shared partials (used by both document & graphic entry points) ──
+
+    private fun selectionStyles(): String = """
+::selection { background: var(--selection); color: var(--on-primary); }
+::-moz-selection { background: var(--selection); color: var(--on-primary); }
+*::selection { background: var(--selection); color: var(--on-primary); }
+*::-moz-selection { background: var(--selection); color: var(--on-primary); }
+""".trimIndent()
+
+    private fun sharedBaseDefaults(fontSize: String): String = """
+body {
+    margin: 0;
+    padding: 0;
+    overflow-x: clip;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: $fontSize;
+    line-height: 1.6;
+    color: var(--text);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+${selectionStyles()}
+
+a {
+    color: var(--primary);
+    text-decoration: none;
+    transition: color 0.15s;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+a:hover { text-decoration: underline; }
+.nounderline, .nounderline:hover { text-decoration: none; }
+
+img { max-width: 100%; height: auto !important; }
+.figure img, .cntnt img {
+    display: block;
+    margin: 0 auto;
+    background: #ffffff;
+    padding: 6px;
+    border-radius: 6px;
+}
+
+/* Long references and raw URLs */
+.breakAll {
+    word-break: break-all;
+    overflow-wrap: anywhere;
+}
+""".trimIndent()
+
+    /**
+     * Neutralizes legacy inline HTML colors and backgrounds that lose contrast in dark mode.
+     * Emitted before [sharedTableStyles] so semantic `.subtitle*` and `.highlight_*` rules win.
+     * Intentionally leaves `<span>` backgrounds untouched so legend color swatches stay intact.
+     */
+    private fun sharedInlineOverrides(): String = buildString {
+        appendLine("/* Inline Style Contrast Guards */")
+        appendLine("""[style*="color: green" i], [style*="color:green" i] { color: var(--clinical-green) !important; }""")
+        if (colors.isDark) {
+            appendLine(
+                """
+[style*="color: black" i], [style*="color:black" i], [style*="color: #000" i], [style*="color:#000" i] {
+    color: var(--text) !important;
+}
+td[bgcolor], th[bgcolor], tr[bgcolor] td, tr[bgcolor] th,
+td[style*="background-color" i], th[style*="background-color" i],
+tr[style*="background-color" i], tr[style*="background-color" i] td, tr[style*="background-color" i] th {
+    background-color: var(--surface) !important;
+    color: var(--text) !important;
+}
+""".trimIndent()
+            )
+        }
+    }.trimEnd()
 
     private fun sharedTableStyles(): String = """
 /* Shared Table & Typography Styles */
@@ -136,7 +213,8 @@ class CssBuilder(private val colors: ThemeColors) {
     padding: 8px 12px;
 }
 
-.subtitle3, .subtitle3_left, .subtitle3_left_align, .subtitle3_single {
+.subtitle3, .subtitle3_left, .subtitle3_left_align, .subtitle3_single,
+.subtitle3_left_white, .subtitle3_left_align_white {
     background: var(--surface) !important;
     color: var(--heading) !important;
     font-weight: 600;
@@ -145,10 +223,12 @@ class CssBuilder(private val colors: ThemeColors) {
     border-top: 1px solid var(--border-emphasis);
     border-bottom: 1px solid var(--border-emphasis);
 }
-.subtitle3_left, .subtitle3_left_align, .subtitle3_single { text-align: left; }
+.subtitle3_left, .subtitle3_left_align, .subtitle3_single,
+.subtitle3_left_white, .subtitle3_left_align_white { text-align: left; }
 .subtitle3 { text-align: center; }
 
 .centered, td.centered, th.centered { text-align: center !important; }
+.align_right, td.align_right, th.align_right { text-align: right !important; }
 .align_middle, td.align_middle { vertical-align: middle !important; }
 .align_top, td.align_top { vertical-align: top !important; }
 .align_bottom, td.align_bottom { vertical-align: bottom !important; }
@@ -166,6 +246,7 @@ class CssBuilder(private val colors: ThemeColors) {
 .border_right_thick, td.border_right_thick { border-right: 2px solid var(--border-emphasis) !important; }
 .border_left_thick, td.border_left_thick { border-left: 2px solid var(--border-emphasis) !important; }
 .border_bottom_white, tr.border_bottom_white td, td.border_bottom_white { border-bottom: 1px solid var(--border) !important; }
+.border_right_white, tr.border_right_white td, td.border_right_white { border-right: 1px solid var(--border) !important; }
 
 /* Table Container (side-by-side sub-tables) */
 table.container {
@@ -210,6 +291,10 @@ td.container {
     background: ${hexToRgba(colors.caution, 0.15f)} !important;
     color: var(--text) !important;
 }
+.highlight_darkorange_text, tr.highlight_darkorange_text td, td.highlight_darkorange_text {
+    background: ${hexToRgba(colors.caution, 0.24f)} !important;
+    color: var(--text) !important;
+}
 .highlight_green_text, tr.highlight_green_text td, td.highlight_green_text,
 .highlight_lght_green_text, tr.highlight_lght_green_text td, td.highlight_lght_green_text {
     background: ${hexToRgba(colors.primary, 0.12f)} !important;
@@ -231,7 +316,7 @@ td.container {
 .sublist2_start { border-top: 1px solid var(--border) !important; }
 .sublist3 { padding-left: 56px !important; color: var(--text-tertiary); }
 
-.sublist_other_start, .sublist_other {
+.sublist_other_start, .sublist_other, .sublist_other_centered {
     border-top: none !important;
     color: var(--text-secondary);
     font-size: 0.9em;
@@ -241,14 +326,17 @@ td.container {
     color: var(--text);
     font-size: 1em;
 }
+.sublist_other_centered { text-align: center !important; }
 
 .nowrap_whitespace, [class*="nowrap_whitespace"], [class*="nowrap-whitespace"] { white-space: nowrap; }
 .extra_spacing, .extra_spacing_top { margin-top: 12px; }
 
 /* Text accents & icons */
+.heading { color: var(--heading); }
 .red, span.red, p.red { color: var(--danger) !important; font-weight: 600; }
 .blue, span.blue, p.blue { color: var(--primary) !important; }
 .green, span.green, p.green { color: var(--clinical-green) !important; font-weight: 600; }
+.orange, span.orange, p.orange { color: var(--caution) !important; font-weight: 600; }
 .arrow, span.arrow { display: inline-block; font-weight: bold; color: var(--primary); }
 .lozenge, span.lozenge { display: inline-block; vertical-align: middle; font-size: 0.9em; }
 
@@ -295,13 +383,6 @@ td.container {
 }
 """.trimIndent()
 
-    private fun selectionStyles(): String = """
-::selection { background: var(--selection); color: var(--on-primary); }
-::-moz-selection { background: var(--selection); color: var(--on-primary); }
-*::selection { background: var(--selection); color: var(--on-primary); }
-*::-moz-selection { background: var(--selection); color: var(--on-primary); }
-""".trimIndent()
-
     // ── Reset & Base ─────────────────────────────────────────────────
 
     fun resetAndBase(): String = """
@@ -314,38 +395,15 @@ html {
     user-select: text;
 }
 
-body {
-    margin: 0;
-    padding: 0;
-    overflow-x: clip;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    font-size: 1rem;
-    line-height: 1.6;
-    color: var(--text);
-    background: var(--bg);
-    -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
-    -webkit-user-select: text;
-    user-select: text;
-}
+${sharedBaseDefaults(fontSize = "1rem")}
 
 ul, ol { padding-left: 24px; margin: 10px 0; }
 li { margin: 4px 0; }
-
-${selectionStyles()}
 
 strong, b { font-weight: 600; }
 i, em { font-style: italic; }
 sup { font-size: 0.7em; vertical-align: super; }
 sub { font-size: 0.7em; vertical-align: sub; }
-img { max-width: 100%; height: auto !important; }
-.figure img, .cntnt img {
-    display: block;
-    margin: 0 auto;
-    background: #ffffff;
-    padding: 6px;
-    border-radius: 6px;
-}
 
 a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
     outline: 2px solid var(--primary);
@@ -454,8 +512,11 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     margin: 8px 0;
 }
 #topicText { margin-top: 12px; }
-#topicText p { margin: 14px 0; text-align: left; word-break: break-word; overflow-wrap: anywhere; }
-#topicText li, .utdCallout .collapseContent, #disclaimer, #disclaimerContent { word-break: break-word; overflow-wrap: anywhere; }
+#topicText p { margin: 14px 0; text-align: left; }
+#topicText p, #topicText li, .utdCallout .collapseContent, #disclaimer, #disclaimerContent {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
 """.trimIndent()
 
     // ── Headings ─────────────────────────────────────────────────────
@@ -523,21 +584,14 @@ h6.h6 {
     color: var(--text-tertiary);
     margin: 14px 0 6px;
 }
+
+.headingEndMark { color: var(--text-tertiary); }
 """.trimIndent()
 
     // ── Links ────────────────────────────────────────────────────────
 
     fun links(): String = """
-/* Links */
-a {
-    color: var(--primary);
-    text-decoration: none;
-    transition: color 0.15s;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-}
-a:hover { text-decoration: underline; }
-
+/* Link Variants */
 .medical, .medical_review, .abstract_t, .external, .contributor { color: var(--primary); }
 .abstract_t { font-weight: 500; }
 
@@ -586,15 +640,7 @@ a:hover { text-decoration: underline; }
 
     fun contributors(): String = """
 /* Contributors Block */
-#topicContributors {
-    margin: 16px 0;
-    padding: 16px 20px;
-    background: var(--surface);
-    border-radius: 8px;
-    border: 1px solid var(--border);
-}
-
-#topicDisclosures {
+#topicContributors, #topicDisclosures {
     margin: 16px 0;
     padding: 16px 20px;
     background: var(--surface);
@@ -749,6 +795,8 @@ th {
     line-height: 1.5;
 }
 
+${sharedInlineOverrides()}
+
 ${sharedTableStyles()}
 
 .graphic tbody tr:nth-child(even) td:not([class*="subtitle"]) {
@@ -791,6 +839,8 @@ ${sharedTableStyles()}
     font-size: 0.85rem;
     line-height: 1.5;
     scroll-margin-top: 80px;
+    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
 #reference li::before {
@@ -803,6 +853,11 @@ ${sharedTableStyles()}
     font-weight: 500;
 }
 
+.reference {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+
 #topicVersionRevision {
     margin-top: 40px;
     padding-top: 16px;
@@ -810,20 +865,6 @@ ${sharedTableStyles()}
     font-size: 0.78rem;
     color: var(--text-tertiary);
     border-top: 1px solid var(--border);
-}
-
-/* Long references with raw URLs */
-.breakAll {
-    word-break: break-all;
-    overflow-wrap: anywhere;
-}
-.reference {
-    word-break: break-word;
-    overflow-wrap: anywhere;
-}
-#reference li {
-    word-break: break-word;
-    overflow-wrap: anywhere;
 }
 """.trimIndent()
 
@@ -856,6 +897,12 @@ ${sharedTableStyles()}
 }
 
 #lexiTitleImg { display: none; }
+
+.drugCopyWithLogoWeb {
+    font-size: 0.78rem;
+    color: var(--text-tertiary);
+    margin-top: 4px;
+}
 
 .lexiAdditionalInfoAndAbbr {
     font-size: 0.85rem;
@@ -957,6 +1004,9 @@ ${sharedTableStyles()}
 .drugBrandNames ul { list-style: none; padding: 0; margin: 8px 0; }
 .drugBrandNames li { padding: 8px 0; border-bottom: 1px solid var(--border); }
 .drugBrandNames li:last-child { border-bottom: none; }
+.drugBrandNames .countryCode { font-weight: 600; color: var(--text-secondary); }
+.drugBrandNames .country { font-weight: 600; color: var(--heading); }
+.drugBrandNames .drugName { color: var(--text); }
 
 .block.coi .drugH1 {
     color: var(--danger);
@@ -1255,27 +1305,7 @@ ${sharedTableStyles()}
 /* Graphic Viewer Reset */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
-body {
-    overflow-x: clip;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    font-size: 15px;
-    line-height: 1.6;
-    color: var(--text);
-    background: var(--bg);
-    -webkit-font-smoothing: antialiased;
-    -webkit-user-select: text;
-    user-select: text;
-}
-
-${selectionStyles()}
-
-a {
-    color: var(--primary);
-    text-decoration: none;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-}
-a:hover { text-decoration: underline; }
+${sharedBaseDefaults(fontSize = "15px")}
 """.trimIndent()
 
     private fun graphicLayout(bottomInsetDp: Int): String = """
@@ -1293,6 +1323,10 @@ a:hover { text-decoration: underline; }
 .cntnt img, .graphic_view img {
     max-width: 100% !important;
     height: auto !important;
+}
+
+.cntnt div[style*="width"], .figure div[style*="width"] {
+    max-width: 100% !important;
 }
 
 .ttl {
@@ -1316,12 +1350,7 @@ a:hover { text-decoration: underline; }
 }
 
 .cntnt img {
-    display: block;
-    margin: 0 auto;
-    background: #ffffff;
-    padding: 6px;
     border: 1px solid var(--border);
-    border-radius: 6px;
 }
 """.trimIndent()
 
@@ -1412,14 +1441,16 @@ a:hover { text-decoration: underline; }
 .graphic_reference ol { margin: 8px 0 0 20px; padding: 0; }
 .graphic_reference li { margin: 4px 0; }
 
-.graphic_lgnd, .graphic_footnotes, .graphic_reference {
+.graphic_lgnd, .graphic_footnotes, .graphic_reference, .contractual {
     word-break: break-word;
     overflow-wrap: anywhere;
 }
 
-.breakAll {
-    word-break: break-all;
-    overflow-wrap: anywhere;
+.contractual {
+    font-size: 0.78rem;
+    color: var(--text-tertiary);
+    margin-top: 8px;
+    line-height: 1.5;
 }
 
 #graphicVersion {
@@ -1432,6 +1463,14 @@ a:hover { text-decoration: underline; }
 """.trimIndent()
 
     // ── Responsive ───────────────────────────────────────────────────
+
+    private fun sharedCompactIndents(): String = """
+    .indent1 { padding-left: 16px !important; }
+    .indent2 { padding-left: 28px !important; }
+    .indent3 { padding-left: 40px !important; }
+    .indent4 { padding-left: 52px !important; }
+    .indent5 { padding-left: 64px !important; }
+    """.trimIndent()
 
     private fun responsive(): String = """
 /* Responsive */
@@ -1451,13 +1490,20 @@ a:hover { text-decoration: underline; }
     .graphic table, .figure table, .cntnt table { font-size: 0.8rem; }
     .graphic td, .figure td, .cntnt td { padding: 7px 9px; }
 
-    .grade { font-size: 0.7rem; padding: 1px 6px; }
-    .graphic, .graphic_table, .graphic_figure { font-size: 0.75rem; padding: 2px 8px; }
+    .bulletIndent1 { padding-left: 20px; }
+    .bulletIndent2 { padding-left: 36px; }
+    .bulletIndent3 { padding-left: 52px; }
+    .bulletIndent2 .glyph { left: 16px; }
+    .bulletIndent3 .glyph { left: 32px; }
+    #reference li { padding-left: 26px; }
+${sharedCompactIndents()}
 
-    #topicContributors { padding: 12px 14px; }
+    .utdCallout { padding: 12px 14px; }
+    #topicContributors, #topicDisclosures, #disclaimer, #disclaimerContent { padding: 12px 14px; }
     .meta-links-row { font-size: 0.85rem; }
 
-    #calc_main input[type="number"], #calc_main input[type="text"] { font-size: 0.95rem; }
+    .grade { font-size: 0.7rem; padding: 1px 6px; }
+    .graphic, .graphic_table, .graphic_figure { font-size: 0.75rem; padding: 2px 8px; }
 
     /* Calculator Compact Layout */
     .medCalcFontTitleBox { font-size: 1.15rem; padding: 10px 0; line-height: 1.35; }
@@ -1507,6 +1553,7 @@ a:hover { text-decoration: underline; }
         width: auto !important;
         min-width: 96px;
         max-width: 100%;
+        font-size: 0.95rem;
     }
     #calc_main .medCalcFontSelect {
         width: auto !important;
@@ -1544,6 +1591,7 @@ a:hover { text-decoration: underline; }
     .graphic_view { padding: 16px 16px ${16 + bottomInsetDp}px; }
     .cntnt table { font-size: 0.8rem; }
     .cntnt td, .cntnt th { padding: 7px 9px; }
+${sharedCompactIndents()}
 }
 """.trimIndent()
 

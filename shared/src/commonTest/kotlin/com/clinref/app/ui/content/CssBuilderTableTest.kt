@@ -1,6 +1,8 @@
 package com.clinref.app.ui.content
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CssBuilderTableTest {
@@ -109,7 +111,7 @@ class CssBuilderTableTest {
 
         assertTrue(graphicCss.contains("overflow-x: clip;"), "Graphic body should clip root horizontal overflow")
         assertTrue(graphicCss.contains("overflow-wrap: anywhere;"), "Graphic CSS should wrap long unbroken URLs")
-        assertTrue(graphicCss.contains(".graphic_lgnd, .graphic_footnotes, .graphic_reference {"), "Graphic CSS should wrap legend/footnote/reference URLs")
+        assertTrue(graphicCss.contains(".graphic_lgnd, .graphic_footnotes, .graphic_reference, .contractual {"), "Graphic CSS should wrap legend/footnote/reference/contractual URLs")
         assertTrue(graphicCss.contains(".breakAll {"), "Graphic CSS should include .breakAll rule")
     }
 
@@ -128,5 +130,47 @@ class CssBuilderTableTest {
         assertTrue(css.contains(".medCalcFontFormuli { white-space: pre-wrap;"), "Compact CSS should wrap calculator equations")
         assertTrue(css.contains("#calc_main .medCalcFontSelect {"), "Compact CSS should override inline select widths inside #calc_main")
         assertTrue(css.contains("#mc3k td, #mc3k th, .tableb1p4c td, .tableb1p4c th {"), "Compact CSS should tighten calculator table cell padding")
+    }
+
+    @Test
+    fun css_coversDatabaseClassesAndDarkModeInlineContrast() {
+        val lightDoc = CssBuilder(ThemeColors.light()).buildDocumentCss()
+        val darkDoc = CssBuilder(ThemeColors.dark()).buildDocumentCss()
+        val darkGraphic = CssBuilder(ThemeColors.dark()).buildGraphicPopupCss()
+
+        // Newly covered database classes
+        for (selector in listOf(
+            ".nounderline,", ".headingEndMark {", ".drugCopyWithLogoWeb {",
+            ".drugBrandNames .countryCode {", ".border_right_white,",
+            ".align_right,", ".orange,", ".highlight_darkorange_text,",
+            ".subtitle3_left_white,", ".sublist_other_centered {", ".heading {"
+        )) {
+            assertTrue(lightDoc.contains(selector), "Document CSS should cover $selector")
+        }
+        assertTrue(darkGraphic.contains(".contractual {"), "Graphic CSS should style .contractual")
+        assertTrue(darkGraphic.contains(".border_right_white,"), "Graphic CSS should style .border_right_white")
+
+        // Dark-mode inline style guards (must NOT appear in light mode, except universal green link contrast)
+        assertFalse(lightDoc.contains("""[style*="color: black" i]"""), "Light CSS should not override black inline text")
+        assertTrue(darkDoc.contains("""[style*="color: black" i]"""), "Dark CSS should override black inline text")
+        assertTrue(darkGraphic.contains("""td[style*="background-color" i]"""), "Dark graphic CSS should override inline td backgrounds")
+        assertFalse(darkGraphic.contains("""span[style*="background-color" i]"""), "Dark graphic CSS must preserve span legend swatches")
+    }
+
+    @Test
+    fun css_hasBalancedBracesAndDefinedCustomProperties() {
+        for (css in listOf(
+            CssBuilder(ThemeColors.light()).buildDocumentCss(),
+            CssBuilder(ThemeColors.dark()).buildDocumentCss(),
+            CssBuilder(ThemeColors.light()).buildGraphicPopupCss(),
+            CssBuilder(ThemeColors.dark()).buildGraphicPopupCss(bottomInsetDp = 32)
+        )) {
+            assertEquals(css.count { it == '{' }, css.count { it == '}' }, "Braces must be balanced")
+
+            val declaredVars = Regex("""(--[a-z0-9-]+)\s*:""").findAll(css).map { it.groupValues[1] }.toSet()
+            val referencedVars = Regex("""var\(\s*(--[a-z0-9-]+)""").findAll(css).map { it.groupValues[1] }.toSet()
+            val missingVars = referencedVars - declaredVars
+            assertTrue(missingVars.isEmpty(), "All referenced CSS variables must be declared, missing: $missingVars")
+        }
     }
 }
