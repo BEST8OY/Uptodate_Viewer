@@ -291,7 +291,6 @@ internal fun ContentFloatingToolbar(
                         ) {
                             FloatingToolbarDefaults.StandardFloatingActionButton(
                                 onClick = onSearchClick,
-                                shape = CircleShape,
                                 modifier = Modifier
                                     .testTag("toolbar_search_fab")
                                     .pointerHoverIcon(PointerIcon.Hand)
