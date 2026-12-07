@@ -23,9 +23,11 @@ from langgraph.graph.message import add_messages
 from decision_gates import (
     DecisionConfig,
     RankedItem,
+    build_prefetched_digest,
     inject_overview_rerank_into_json,
     inject_rerank_into_tool_json,
     inject_search_rerank_into_json,
+    is_summary_and_recommendations_title,
     rank_overview_items,
     rank_search_candidates,
 )
@@ -49,6 +51,7 @@ from router import (
 from system_prompt import (
     CANONICAL_ABSTENTION,
     NOTHING_RETRIEVED_PLACEHOLDER,
+    RETRIEVAL_RERANK_SYSTEM_PROMPT,
     RETRIEVAL_SYSTEM_PROMPT,
     SYNTHESIS_SYSTEM_PROMPT,
     build_evidence_gate_pause_prompt,
@@ -56,6 +59,8 @@ from system_prompt import (
     evidence_summary_from,
     format_synthesis_prompt,
 )
+
+MAX_RERANK_RETRIEVAL_ROUNDS = 7
 
 GRAPHIC_PREFIX_RE = re.compile(r"(?i)^(?:graphic[-_]?(?:table[-_]?)?|table[-_]?)")
 
@@ -185,6 +190,10 @@ def create_clinical_agent(
 
     tool_map = _build_tool_map(tools)
     effective_premature_retries = max_premature_retries
+    rerank_active = decision_client is not None and dec_cfg.enable_retrieval_rerank
+    effective_max_tool_rounds = (
+        MAX_RERANK_RETRIEVAL_ROUNDS if (rerank_active and max_tool_retries == 10) else max_tool_retries
+    )
 
     # ── Stage 0: Small-Talk Gating ─────────────────────────────────────
 
@@ -202,8 +211,14 @@ def create_clinical_agent(
 
     def node_evidence_gathering(state: AgentState) -> dict:
         """Stage 1: Evidence Gathering using llm_with_tools."""
+        messages = list(state["messages"])
+        if rerank_active and messages and isinstance(messages[0], SystemMessage):
+            sys_content = str(messages[0].content or "")
+            if sys_content.startswith(RETRIEVAL_SYSTEM_PROMPT):
+                updated_sys = RETRIEVAL_RERANK_SYSTEM_PROMPT + sys_content[len(RETRIEVAL_SYSTEM_PROMPT):]
+                messages[0] = SystemMessage(content=updated_sys)
         config = {"callbacks": callbacks} if callbacks else {}
-        response = llm_with_tools.invoke(state["messages"], config=config)
+        response = llm_with_tools.invoke(messages, config=config)
         return {"messages": [response]}
 
     def route_after_evidence_gathering(state: AgentState) -> str:
@@ -270,7 +285,21 @@ def create_clinical_agent(
         else:
             success = True
             try:
-                raw = tool.invoke(args)
+                raw = None
+                if rerank_active and _tool_key(name) == "searchtopics":
+                    import tools as _tools_mod
+                    if (
+                        getattr(tool, "func", None) is getattr(_tools_mod.search_topics, "func", None)
+                        and _tools_mod._db is not None
+                    ):
+                        q_val = str(
+                            args.get("query") or args.get("search_query") or args.get("q")
+                            or args.get("keyword") or args.get("query_text")
+                            or args.get("queryText") or args.get("searchQuery") or ""
+                        ).strip()
+                        raw = _tools_mod.search_topics_pool(q_val, limit=_tools_mod.RERANK_SEARCH_POOL_SIZE)
+                if raw is None:
+                    raw = tool.invoke(args)
                 if hasattr(raw, "model_dump_json"):
                     result_content = raw.model_dump_json()
                 elif isinstance(raw, str):
@@ -342,6 +371,8 @@ def create_clinical_agent(
                         tc.graphic_titles[clean_gid] = str(g_title)
 
             topic_type = str(raw_dict.get("topicType") or raw_dict.get("topic_type") or "")
+            if topic_id and topic_type.lower() == "drug":
+                tc.outline_sections.setdefault(topic_id, {})
             if topic_type == "calc" and success:
                 full_md = str(raw_dict.get("markdown") or "")
                 if not tc.has_fetched_section(topic_id, "FULL"):
@@ -432,6 +463,216 @@ def create_clinical_agent(
 
         return raw, result_content, success, False
 
+    def _build_prefetched_preview(
+        sections_md: str,
+        tables_md: str,
+        needs_drug_monograph: bool,
+    ) -> Optional[str]:
+        if needs_drug_monograph:
+            source = sections_md if sections_md.strip() else tables_md
+            clipped = source[:2500].strip()
+            return clipped or None
+        return build_prefetched_digest(sections_md, tables_md)
+
+    def _try_allocate_prefetch(topic_id: str, telemetry: dict[str, Any]) -> bool:
+        prefetched_ids: list[str] = telemetry.setdefault("prefetched_topic_ids", [])
+        if topic_id in prefetched_ids:
+            return True
+        if len(prefetched_ids) >= dec_cfg.max_prefetched_topics_per_turn:
+            return False
+        prefetched_ids.append(topic_id)
+        return True
+
+    def _release_prefetch(topic_id: str, telemetry: dict[str, Any]) -> None:
+        prefetched_ids: list[str] = telemetry.setdefault("prefetched_topic_ids", [])
+        if topic_id in prefetched_ids:
+            prefetched_ids.remove(topic_id)
+
+    def _rerank_and_prefetch_overview(
+        topic_id: str,
+        raw_dict: dict[str, Any],
+        result_content: str,
+        tc: TurnContext,
+        user_question: str,
+        telemetry: dict[str, Any],
+        *,
+        search_requires_table_data: bool,
+        already_chained_ids: Optional[set[str]] = None,
+        fallback_drug_needed: bool = False,
+        fallback_title: str = "",
+        fallback_type: str = "",
+    ) -> dict[str, Any]:
+        topic_title = str(raw_dict.get("title") or raw_dict.get("topic_title") or fallback_title).strip()
+        topic_type = str(raw_dict.get("topicType") or raw_dict.get("topic_type") or fallback_type).strip()
+        actual_type = topic_type.lower()
+        is_calc = actual_type == "calc"
+        is_drug = actual_type == "drug"
+
+        inspected_ids: list[str] = telemetry.setdefault("inspected_topic_ids", [])
+        if topic_id and topic_id not in inspected_ids:
+            inspected_ids.append(topic_id)
+        if is_drug:
+            drug_ids: list[str] = telemetry.setdefault("drug_topic_ids", [])
+            if topic_id not in drug_ids:
+                drug_ids.append(topic_id)
+
+        sections_raw = raw_dict.get("sections") or raw_dict.get("outline") or []
+        graphics_raw = raw_dict.get("graphics") or []
+        related_raw = raw_dict.get("relatedTopics") or raw_dict.get("related_topics") or []
+
+        sections = [
+            {
+                "id": str(_to_dict(s).get("id") or "").strip(),
+                "title": str(_to_dict(s).get("title") or "").strip(),
+                "level": int(_to_dict(s).get("level") or 1),
+                "parentId": _to_dict(s).get("parentId") or _to_dict(s).get("parent_id"),
+            }
+            for s in sections_raw
+        ]
+        graphics = [
+            {
+                "id": str(_to_dict(g).get("id") or "").strip(),
+                "title": str(_to_dict(g).get("title") or "").strip(),
+                "isTable": bool(_to_dict(g).get("isTable", True)),
+            }
+            for g in graphics_raw
+        ]
+        related = [
+            {
+                "id": str(_to_dict(r).get("id") or "").strip(),
+                "title": str(_to_dict(r).get("title") or "").strip(),
+            }
+            for r in related_raw
+        ]
+
+        sr_id = (
+            next((s["id"] for s in sections if is_summary_and_recommendations_title(s["title"])), None)
+            if (not is_calc and not is_drug)
+            else None
+        )
+        summary_content: Optional[str] = None
+        if sr_id and not tc.has_fetched_section(topic_id, sr_id):
+            sec_tool_entry = _find_tool_by_key("gettopicsectionstext")
+            if sec_tool_entry is not None:
+                try:
+                    sr_raw = sec_tool_entry[1].invoke({"topic_id": topic_id, "section_ids": [sr_id]})
+                    sr_dict = _to_dict(sr_raw)
+                    if not sr_dict.get("error"):
+                        summary_content = str(sr_dict.get("markdown") or "").strip() or None
+                except Exception:
+                    summary_content = None
+
+        ov_rerank = rank_overview_items(
+            decision_client,
+            user_question,
+            topic_id=topic_id,
+            topic_title=topic_title,
+            topic_type=actual_type,
+            sections=sections,
+            graphics=graphics,
+            related_topics=related,
+            patient_profile=tc.patient_profile,
+            config=dec_cfg,
+            search_requires_table_data=search_requires_table_data,
+            summary_content=summary_content,
+        )
+
+        excluded_related = set(already_chained_ids or set()) | set(inspected_ids) | set(tc.outline_sections.keys())
+        uninspected_related = next(
+            (r for r in ov_rerank.related_topic_scores if r.id != topic_id and r.id not in excluded_related),
+            None,
+        )
+        best_sec_score = ov_rerank.section_scores[0].score if ov_rerank.section_scores else 0.0
+        related_needed = (
+            uninspected_related is not None
+            and uninspected_related.score >= 2.6
+            and (uninspected_related.score > best_sec_score or uninspected_related.score >= 2.8)
+        )
+        if related_needed and search_requires_table_data and uninspected_related is not None:
+            tbl_ids: list[str] = telemetry.setdefault("table_data_topic_ids", [])
+            if uninspected_related.id not in tbl_ids:
+                tbl_ids.append(uninspected_related.id)
+
+        prefetched_sec_md = ""
+        prefetched_tbl_md: list[str] = []
+        allow_prefetch = ov_rerank.ok and dec_cfg.auto_prefetch and not is_calc and _try_allocate_prefetch(topic_id, telemetry)
+
+        if allow_prefetch:
+            if ov_rerank.recommended_section_ids:
+                sec_tool_entry = _find_tool_by_key("gettopicsectionstext")
+                if sec_tool_entry is not None:
+                    sec_name, _ = sec_tool_entry
+                    sec_raw, _, sec_ok, _ = _run_and_record_tool(
+                        sec_name,
+                        {"topic_id": topic_id, "section_ids": ov_rerank.recommended_section_ids},
+                        tc,
+                    )
+                    if sec_ok and sec_raw is not None:
+                        prefetched_sec_md = str(
+                            getattr(sec_raw, "markdown", (sec_raw.get("markdown", "") if isinstance(sec_raw, dict) else ""))
+                        )
+
+            if ov_rerank.recommended_graphic_ids:
+                gfx_tool_entry = _find_tool_by_key("getgraphiccontent")
+                if gfx_tool_entry is not None:
+                    gfx_name, _ = gfx_tool_entry
+                    for gid in ov_rerank.recommended_graphic_ids:
+                        gfx_raw, _, gfx_ok, _ = _run_and_record_tool(
+                            gfx_name,
+                            {"graphic_id": gid},
+                            tc,
+                        )
+                        if gfx_ok and gfx_raw is not None:
+                            t_md = str(getattr(gfx_raw, "markdown", (gfx_raw.get("markdown", "") if isinstance(gfx_raw, dict) else "")))
+                            if t_md:
+                                prefetched_tbl_md.append(t_md)
+
+            if not (prefetched_sec_md or prefetched_tbl_md):
+                _release_prefetch(topic_id, telemetry)
+
+        did_prefetch = bool(prefetched_sec_md or prefetched_tbl_md or is_calc)
+        tables_joined = "\n\n".join(prefetched_tbl_md)
+        effective_drug_needed = (
+            False
+            if is_drug
+            else (ov_rerank.needs_drug_monograph if ov_rerank.ok else fallback_drug_needed)
+        )
+        preview_excerpt = (
+            _build_prefetched_preview(prefetched_sec_md, tables_joined, effective_drug_needed)
+            if did_prefetch
+            else None
+        )
+
+        updated_ov = inject_overview_rerank_into_json(
+            result_content,
+            ov_rerank,
+            auto_prefetched=did_prefetch,
+            prefetched_sections_chars=len(prefetched_sec_md),
+            prefetched_tables_chars=len(tables_joined),
+            prune_low_scoring_sections=True,
+            prefetched_preview=preview_excerpt,
+            needs_related_topic=related_needed,
+        )
+        for call_rec in reversed(tc.tool_calls):
+            if _tool_key(call_rec.tool_name) == "gettopicoverview" and str(call_rec.arguments.get("topic_id", call_rec.arguments.get("topicId", ""))) == topic_id:
+                call_rec.result = updated_ov
+                break
+
+        return {
+            "topic_id": topic_id,
+            "is_drug": is_drug,
+            "is_calc": is_calc,
+            "did_prefetch": did_prefetch,
+            "needs_drug": effective_drug_needed,
+            "satisfied_drug": is_drug and did_prefetch,
+            "needs_related": related_needed,
+            "dominant_related": uninspected_related if related_needed else None,
+            "sections_md": prefetched_sec_md,
+            "tables_md": tables_joined,
+            "updated_json": updated_ov,
+            "rerank": ov_rerank,
+        }
+
     def _apply_decision_rerank(
         name: str,
         args: dict[str, Any],
@@ -449,13 +690,44 @@ def create_clinical_agent(
         raw_dict = _to_dict(raw)
 
         if t_key == "searchtopics":
+            import tools as _tools_mod
+            search_call_idx = len(tc.tool_calls) - 1
+            search_res_idx = len(tc.tool_results) - 1
+            raw_results = list(raw_dict.get("results") or [])
+            refine_with = list(raw_dict.get("refine_with") or [])
+            match_type = str(raw_dict.get("matchType") or raw_dict.get("match_type") or "").strip()
+            query_str = str(args.get("query") or args.get("search_query") or "").strip()
+
+            # Expand candidate pool using curated refine_with suggestions for broad or anchor_fallback queries
+            if refine_with and (match_type == "anchor_fallback" or len(query_str.split()) <= 3):
+                seen_ids = {
+                    str(_to_dict(item).get("id") or "").strip()
+                    for item in raw_results
+                    if str(_to_dict(item).get("id") or "").strip()
+                }
+                for sugg in refine_with[:5]:
+                    if len(raw_results) >= 35:
+                        break
+                    try:
+                        sugg_resp = _tools_mod.search_topics_pool(str(sugg), limit=6)
+                        sugg_items = [_to_dict(x) for x in (getattr(sugg_resp, "results", None) or [])]
+                        for item in sugg_items:
+                            iid = str(item.get("id") or "").strip()
+                            if iid and iid not in seen_ids:
+                                seen_ids.add(iid)
+                                raw_results.append(item)
+                                if len(raw_results) >= 35:
+                                    break
+                    except Exception:
+                        continue
+
             cand_dicts = [
                 {
                     "id": str(_to_dict(item).get("id") or "").strip(),
                     "title": str(_to_dict(item).get("title") or "").strip(),
                     "type": str(_to_dict(item).get("type") or "medical").strip(),
                 }
-                for item in (raw_dict.get("results") or [])
+                for item in raw_results
             ]
             if not cand_dicts:
                 return result_content
@@ -464,12 +736,51 @@ def create_clinical_agent(
                 decision_client,
                 user_question,
                 cand_dicts,
-                query=str(args.get("query") or args.get("search_query") or "").strip(),
+                query=query_str,
                 patient_profile=tc.patient_profile,
                 config=dec_cfg,
             )
             if not rerank.ok and not rerank.ranked_topics:
+                # Truncate back to default 8 on fail-open
+                try:
+                    data = json.loads(result_content)
+                    if isinstance(data, dict) and isinstance(data.get("results"), list) and len(data["results"]) > _tools_mod.DEFAULT_SEARCH_RESULTS:
+                        data["results"] = data["results"][:_tools_mod.DEFAULT_SEARCH_RESULTS]
+                        trimmed = json.dumps(data, ensure_ascii=False)
+                        if search_call_idx >= 0:
+                            tc.tool_calls[search_call_idx].result = trimmed
+                        if search_res_idx >= 0:
+                            tc.tool_results[search_res_idx] = trimmed
+                        return trimmed
+                except Exception:
+                    pass
                 return result_content
+
+            if rerank.requires_table_data:
+                tbl_ids: list[str] = telemetry.setdefault("table_data_topic_ids", [])
+                for c in cand_dicts:
+                    if c["id"] and c["id"] not in tbl_ids:
+                        tbl_ids.append(c["id"])
+
+            # Reorder results by rerank score descending and slice back to top 8
+            try:
+                data = json.loads(result_content)
+                if isinstance(data, dict) and isinstance(data.get("results"), list):
+                    pool_items = list(data["results"])
+                    seen_pool_ids = {str(_to_dict(r).get("id") or "").strip() for r in pool_items}
+                    for item in raw_results:
+                        iid = str(_to_dict(item).get("id") or "").strip()
+                        if iid and iid not in seen_pool_ids:
+                            seen_pool_ids.add(iid)
+                            pool_items.append(item)
+                    by_id = {str(_to_dict(r).get("id") or "").strip(): r for r in pool_items}
+                    ordered = [by_id[r.id] for r in rerank.ranked_topics if r.id in by_id]
+                    ordered_ids = {str(_to_dict(r).get("id") or "").strip() for r in ordered}
+                    remainder = [r for r in pool_items if str(_to_dict(r).get("id") or "").strip() not in ordered_ids]
+                    data["results"] = (ordered + remainder)[: _tools_mod.DEFAULT_SEARCH_RESULTS]
+                    result_content = json.dumps(data, ensure_ascii=False)
+            except Exception:
+                pass
 
             top1 = rerank.top_topics[0] if rerank.top_topics else None
             top2 = rerank.top_topics[1] if len(rerank.top_topics) > 1 else None
@@ -496,21 +807,24 @@ def create_clinical_agent(
 
             if candidates_to_chain and dec_cfg.auto_prefetch:
                 chained_ids = [c.id for c in candidates_to_chain]
+                chained_set = set(chained_ids)
                 any_drug_satisfied = False
                 any_needs_drug = False
                 any_needs_related = False
+                dominant_related_id = None
                 dominant_related_summary = None
                 all_prefetched = True
-                previews = []
+                prefetched_ids: list[str] = []
+                sec_previews: list[str] = []
+                tbl_previews: list[str] = []
 
                 for cand in candidates_to_chain:
                     cand_id = cand.id
                     cand_type = getattr(cand, "kind", "medical")
-                    is_cand_drug = cand_type == "drug"
 
-                    # 1. Fetch overview
                     ov_tool_entry = _find_tool_by_key("gettopicoverview")
                     if ov_tool_entry is None:
+                        all_prefetched = False
                         continue
                     ov_name, _ = ov_tool_entry
                     ov_raw, ov_json, ov_ok, _ = _run_and_record_tool(ov_name, {"topic_id": cand_id}, tc)
@@ -518,143 +832,51 @@ def create_clinical_agent(
                         all_prefetched = False
                         continue
 
-                    ov_dict = _to_dict(ov_raw)
-                    actual_type = str(ov_dict.get("topicType") or ov_dict.get("topic_type") or cand_type).lower()
-                    is_calc = actual_type == "calc"
-                    is_drug = actual_type == "drug" or is_cand_drug
-
-                    sections_raw = ov_dict.get("sections") or ov_dict.get("outline") or []
-                    graphics_raw = ov_dict.get("graphics") or []
-                    related_raw = ov_dict.get("relatedTopics") or ov_dict.get("related_topics") or []
-
-                    sections = [
-                        {
-                            "id": str(_to_dict(s).get("id") or "").strip(),
-                            "title": str(_to_dict(s).get("title") or "").strip(),
-                            "level": int(_to_dict(s).get("level") or 1),
-                            "parentId": _to_dict(s).get("parentId") or _to_dict(s).get("parent_id"),
-                        }
-                        for s in sections_raw
-                    ]
-                    graphics = [
-                        {
-                            "id": str(_to_dict(g).get("id") or "").strip(),
-                            "title": str(_to_dict(g).get("title") or "").strip(),
-                            "isTable": bool(_to_dict(g).get("isTable", True)),
-                        }
-                        for g in graphics_raw
-                    ]
-                    related = [
-                        {
-                            "id": str(_to_dict(r).get("id") or "").strip(),
-                            "title": str(_to_dict(r).get("title") or "").strip(),
-                        }
-                        for r in related_raw
-                    ]
-
-                    # 2. Rerank overview
-                    ov_rerank = rank_overview_items(
-                        decision_client,
-                        user_question,
-                        topic_id=cand_id,
-                        topic_title=str(ov_dict.get("title") or cand.title),
-                        topic_type=actual_type,
-                        sections=sections,
-                        graphics=graphics,
-                        related_topics=related,
-                        patient_profile=tc.patient_profile,
-                        config=dec_cfg,
-                    )
-
-                    # Option A related topic gating
-                    uninspected_related = next(
-                        (r for r in ov_rerank.related_topic_scores
-                         if r.id != cand_id and r.id not in chained_ids and r.id not in tc.outline_sections),
-                        None
-                    )
-                    best_sec_score = ov_rerank.section_scores[0].score if ov_rerank.section_scores else 0.0
-                    cand_related_needed = (
-                        uninspected_related is not None
-                        and uninspected_related.score >= 2.6
-                        and (uninspected_related.score > best_sec_score or uninspected_related.score >= 2.8)
-                    )
-                    if cand_related_needed:
-                        any_needs_related = True
-                        if dominant_related_summary is None and uninspected_related is not None:
-                            dominant_related_summary = f"{uninspected_related.id} ({uninspected_related.title})"
-
-                    # 3. Prefetch sections & tables
-                    cand_sections_md = ""
-                    cand_tables_md: list[str] = []
-
-                    if ov_rerank.ok and not is_calc:
-                        if ov_rerank.recommended_section_ids:
-                            sec_tool_entry = _find_tool_by_key("gettopicsectionstext")
-                            if sec_tool_entry is not None:
-                                sec_name, _ = sec_tool_entry
-                                sec_raw, _, sec_ok, _ = _run_and_record_tool(
-                                    sec_name,
-                                    {"topic_id": cand_id, "section_ids": ov_rerank.recommended_section_ids},
-                                    tc,
-                                )
-                                if sec_ok and sec_raw is not None:
-                                    cand_sections_md = str(
-                                        getattr(sec_raw, "markdown", (sec_raw.get("markdown", "") if isinstance(sec_raw, dict) else ""))
-                                    )
-
-                        if ov_rerank.recommended_graphic_ids:
-                            gfx_tool_entry = _find_tool_by_key("getgraphiccontent")
-                            if gfx_tool_entry is not None:
-                                gfx_name, _ = gfx_tool_entry
-                                for gid in ov_rerank.recommended_graphic_ids:
-                                    gfx_raw, _, gfx_ok, _ = _run_and_record_tool(
-                                        gfx_name,
-                                        {"graphic_id": gid},
-                                        tc,
-                                    )
-                                    if gfx_ok and gfx_raw is not None:
-                                        t_md = str(getattr(gfx_raw, "markdown", (gfx_raw.get("markdown", "") if isinstance(gfx_raw, dict) else "")))
-                                        if t_md:
-                                            cand_tables_md.append(t_md)
-
-                    cand_prefetched = bool(cand_sections_md or cand_tables_md or is_calc)
-                    if not cand_prefetched:
-                        all_prefetched = False
-
-                    if is_drug and cand_prefetched:
-                        any_drug_satisfied = True
-                    if not is_drug and ov_rerank.needs_drug_monograph:
-                        any_needs_drug = True
-
-                    preview_source = cand_sections_md or ("\n\n".join(cand_tables_md))
-                    if preview_source.strip():
-                        previews.append(preview_source.strip())
-
-                    # Update overview call record with injected rerank
-                    ov_updated = inject_overview_rerank_into_json(
+                    proc = _rerank_and_prefetch_overview(
+                        cand_id,
+                        _to_dict(ov_raw),
                         ov_json,
-                        ov_rerank,
-                        auto_prefetched=cand_prefetched,
-                        prefetched_sections_chars=len(cand_sections_md),
-                        prefetched_tables_chars=len("\n\n".join(cand_tables_md)),
-                        prune_low_scoring_sections=True,
-                        needs_related_topic=cand_related_needed,
+                        tc,
+                        user_question,
+                        telemetry,
+                        search_requires_table_data=rerank.requires_table_data,
+                        already_chained_ids=chained_set,
+                        fallback_drug_needed=rerank.requires_drug_monograph,
+                        fallback_title=cand.title,
+                        fallback_type=cand_type,
                     )
-                    for call_rec in reversed(tc.tool_calls):
-                        if _tool_key(call_rec.tool_name) == "gettopicoverview" and str(call_rec.arguments.get("topic_id", call_rec.arguments.get("topicId", ""))) == cand_id:
-                            call_rec.result = ov_updated
-                            break
+                    if proc["did_prefetch"]:
+                        prefetched_ids.append(cand_id)
+                    else:
+                        all_prefetched = False
+                    if proc["satisfied_drug"]:
+                        any_drug_satisfied = True
+                    if proc["needs_drug"]:
+                        any_needs_drug = True
+                    if proc["needs_related"]:
+                        any_needs_related = True
+                        if dominant_related_summary is None and proc["dominant_related"] is not None:
+                            dom = proc["dominant_related"]
+                            dominant_related_id = dom.id
+                            dominant_related_summary = f"{dom.id} ({dom.title})"
+                    if proc["sections_md"].strip():
+                        sec_previews.append(proc["sections_md"].strip())
+                    if proc["tables_md"].strip():
+                        tbl_previews.append(proc["tables_md"].strip())
 
                 effective_drug_needed = False if any_drug_satisfied else any_needs_drug
-                combined_preview = None
-                if all_prefetched and effective_drug_needed and previews:
-                    combined_preview = "\n\n---\n\n".join(previews)[:2500].strip() or None
+                combined_preview = (
+                    _build_prefetched_preview("\n\n".join(sec_previews), "\n\n".join(tbl_previews), effective_drug_needed)
+                    if prefetched_ids
+                    else None
+                )
 
                 updated_search = inject_search_rerank_into_json(
                     result_content,
                     rerank,
                     auto_chained_topic_id=chained_ids[0] if chained_ids else None,
                     auto_chained_topic_ids=chained_ids,
+                    auto_prefetched_topic_ids=prefetched_ids,
                     auto_prefetched=all_prefetched,
                     needs_drug_monograph=effective_drug_needed,
                     needs_related_topic=any_needs_related,
@@ -665,12 +887,17 @@ def create_clinical_agent(
                 telemetry.setdefault("search_reranks", []).append({
                     "topTopics": [r.model_dump() for r in rerank.top_topics],
                     "autoChainedTopicIds": chained_ids,
+                    "autoPrefetchedTopicIds": prefetched_ids,
                     "autoPrefetched": all_prefetched,
                     "requiresDrugMonograph": effective_drug_needed,
+                    "satisfiedDrugMonograph": any_drug_satisfied,
                     "needsRelatedTopic": any_needs_related,
+                    "dominantRelatedTopicId": dominant_related_id,
                 })
-                tc.tool_calls[-1].result = updated_search
-                tc.tool_results[-1] = updated_search
+                if search_call_idx >= 0:
+                    tc.tool_calls[search_call_idx].result = updated_search
+                if search_res_idx >= 0:
+                    tc.tool_results[search_res_idx] = updated_search
                 return updated_search
 
             else:
@@ -682,123 +909,49 @@ def create_clinical_agent(
                 )
                 telemetry.setdefault("search_reranks", []).append({
                     "topTopics": [r.model_dump() for r in rerank.top_topics],
+                    "autoPrefetched": False,
                     "requiresDrugMonograph": rerank.requires_drug_monograph,
                     "requiresTableData": rerank.requires_table_data,
                 })
-                tc.tool_calls[-1].result = updated_search
-                tc.tool_results[-1] = updated_search
+                if search_call_idx >= 0:
+                    tc.tool_calls[search_call_idx].result = updated_search
+                if search_res_idx >= 0:
+                    tc.tool_results[search_res_idx] = updated_search
                 return updated_search
 
         elif t_key == "gettopicoverview":
             topic_id = str(
                 raw_dict.get("topicId") or raw_dict.get("topic_id") or args.get("topic_id", args.get("topicId", ""))
             ).strip()
-            topic_title = str(raw_dict.get("title") or raw_dict.get("topic_title") or "").strip()
-            topic_type = str(raw_dict.get("topicType") or raw_dict.get("topic_type") or "").strip()
-            sections_raw = raw_dict.get("sections") or raw_dict.get("outline") or []
-            graphics_raw = raw_dict.get("graphics") or []
-            related_raw = raw_dict.get("relatedTopics") or raw_dict.get("related_topics") or []
-
-            sections = [
-                {
-                    "id": str(_to_dict(s).get("id") or "").strip(),
-                    "title": str(_to_dict(s).get("title") or "").strip(),
-                    "level": int(_to_dict(s).get("level") or 1),
-                    "parentId": _to_dict(s).get("parentId") or _to_dict(s).get("parent_id"),
-                }
-                for s in sections_raw
-            ]
-            graphics = [
-                {
-                    "id": str(_to_dict(g).get("id") or "").strip(),
-                    "title": str(_to_dict(g).get("title") or "").strip(),
-                    "isTable": bool(_to_dict(g).get("isTable", True)),
-                }
-                for g in graphics_raw
-            ]
-            related = [
-                {
-                    "id": str(_to_dict(r).get("id") or "").strip(),
-                    "title": str(_to_dict(r).get("title") or "").strip(),
-                }
-                for r in related_raw
-            ]
-
-            rerank = rank_overview_items(
-                decision_client,
-                user_question,
-                topic_id=topic_id,
-                topic_title=topic_title,
-                topic_type=topic_type,
-                sections=sections,
-                graphics=graphics,
-                related_topics=related,
-                patient_profile=tc.patient_profile,
-                config=dec_cfg,
-            )
-
-            is_calc = (topic_type or "").lower() == "calc"
-            prefetched_sec_md = ""
-            prefetched_tbl_md: list[str] = []
-
-            if rerank.ok and dec_cfg.auto_prefetch and not is_calc:
-                if rerank.recommended_section_ids:
-                    sec_tool_entry = _find_tool_by_key("gettopicsectionstext")
-                    if sec_tool_entry is not None:
-                        sec_name, _ = sec_tool_entry
-                        sec_raw, _, sec_ok, _ = _run_and_record_tool(
-                            sec_name,
-                            {"topic_id": topic_id, "section_ids": rerank.recommended_section_ids},
-                            tc,
-                        )
-                        if sec_ok and sec_raw is not None:
-                            prefetched_sec_md = str(
-                                getattr(sec_raw, "markdown", (sec_raw.get("markdown", "") if isinstance(sec_raw, dict) else ""))
-                            )
-
-                if rerank.recommended_graphic_ids:
-                    gfx_tool_entry = _find_tool_by_key("getgraphiccontent")
-                    if gfx_tool_entry is not None:
-                        gfx_name, _ = gfx_tool_entry
-                        for gid in rerank.recommended_graphic_ids:
-                            gfx_raw, _, gfx_ok, _ = _run_and_record_tool(
-                                gfx_name,
-                                {"graphic_id": gid},
-                                tc,
-                            )
-                            if gfx_ok and gfx_raw is not None:
-                                t_md = str(getattr(gfx_raw, "markdown", (gfx_raw.get("markdown", "") if isinstance(gfx_raw, dict) else "")))
-                                if t_md:
-                                    prefetched_tbl_md.append(t_md)
-
-            did_prefetch = bool(prefetched_sec_md or prefetched_tbl_md or is_calc)
-            preview_source = prefetched_sec_md or ("\n\n".join(prefetched_tbl_md))
-            preview_excerpt = preview_source[:2500].strip() if (did_prefetch and rerank.needs_drug_monograph) else None
-
-            updated_ov = inject_overview_rerank_into_json(
+            proc = _rerank_and_prefetch_overview(
+                topic_id,
+                raw_dict,
                 result_content,
-                rerank,
-                auto_prefetched=did_prefetch,
-                prefetched_sections_chars=len(prefetched_sec_md),
-                prefetched_tables_chars=len("\n\n".join(prefetched_tbl_md)),
-                prune_low_scoring_sections=True,
-                prefetched_preview=preview_excerpt,
-                needs_related_topic=rerank.needs_related_topic,
+                tc,
+                user_question,
+                telemetry,
+                search_requires_table_data=topic_id in (telemetry.get("table_data_topic_ids") or []),
             )
-
+            ov_rerank = proc["rerank"]
+            dom = proc["dominant_related"]
             telemetry.setdefault("overview_reranks", []).append({
                 "topicId": topic_id,
-                "autoPrefetched": did_prefetch,
-                "recommendedSectionIds": rerank.recommended_section_ids,
-                "recommendedGraphicIds": rerank.recommended_graphic_ids,
-                "needsDrugMonograph": rerank.needs_drug_monograph,
-                "needsRelatedTopic": rerank.needs_related_topic,
+                "autoPrefetched": proc["did_prefetch"],
+                "recommendedSectionIds": ov_rerank.recommended_section_ids,
+                "recommendedGraphicIds": ov_rerank.recommended_graphic_ids,
+                "needsDrugMonograph": proc["needs_drug"],
+                "satisfiedDrugMonograph": proc["satisfied_drug"],
+                "needsRelatedTopic": proc["needs_related"],
+                "dominantRelatedTopicId": dom.id if dom is not None else None,
             })
-            for call_rec in reversed(tc.tool_calls):
-                if _tool_key(call_rec.tool_name) == "gettopicoverview":
-                    call_rec.result = updated_ov
-                    break
-            return updated_ov
+            return proc["updated_json"]
+
+        elif t_key == "gettopicsectionstext":
+            tid = str(
+                raw_dict.get("topicId") or raw_dict.get("topic_id") or args.get("topic_id", args.get("topicId", ""))
+            ).strip()
+            if tid in (telemetry.get("drug_topic_ids") or []) and str(raw_dict.get("markdown") or "").strip():
+                telemetry["satisfied_drug_in_round"] = True
 
         return result_content
 
@@ -808,6 +961,9 @@ def create_clinical_agent(
         tc = TurnContext(**state["turn_context"])
         new_messages: list[BaseMessage] = []
         telemetry = dict(state.get("decision_telemetry") or {})
+        telemetry.pop("satisfied_drug_in_round", None)
+        round_search_start = len(telemetry.get("search_reranks") or [])
+        round_overview_start = len(telemetry.get("overview_reranks") or [])
         user_question = state.get("user_question", "")
 
         if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
@@ -815,8 +971,34 @@ def create_clinical_agent(
 
         for tool_call in last_message.tool_calls:
             name = tool_call["name"]
-            args = tool_call["args"]
+            args = dict(tool_call["args"] or {})
             tool_call_id = tool_call.get("id", "")
+
+            if _tool_key(name) == "gettopicsectionstext":
+                tid = str(args.get("topic_id") or args.get("topicId") or "").strip()
+                raw_sids = args.get("section_ids") or args.get("sectionIds") or args.get("section_id") or args.get("sectionId") or []
+                if isinstance(raw_sids, str):
+                    raw_sids = [raw_sids]
+                raw_sids = [str(s).strip() for s in raw_sids if str(s).strip()]
+                has_full = any(s.upper() in {"FULL", "ALL"} for s in raw_sids)
+                is_drug = tid in (telemetry.get("drug_topic_ids") or []) or "drug information" in (tc.topic_titles.get(tid, "").lower())
+                sr_id = next(
+                    (sid for sid, stitle in (tc.outline_sections.get(tid) or {}).items() if is_summary_and_recommendations_title(stitle)),
+                    None,
+                )
+                if (
+                    raw_sids
+                    and not has_full
+                    and not is_drug
+                    and sr_id
+                    and sr_id not in raw_sids
+                    and not tc.has_fetched_section(tid, sr_id)
+                    and len(raw_sids) < 20
+                ):
+                    key = "sectionIds" if "sectionIds" in args else "section_ids"
+                    args.pop("section_id", None)
+                    args.pop("sectionId", None)
+                    args[key] = raw_sids + [sr_id]
 
             raw, result_content, success, from_cache = _run_and_record_tool(name, args, tc)
             if not from_cache and success:
@@ -827,6 +1009,31 @@ def create_clinical_agent(
             new_messages.append(
                 ToolMessage(content=result_content, tool_call_id=tool_call_id)
             )
+
+        # Update turn-level pending obligations across rounds
+        round_searches = (telemetry.get("search_reranks") or [])[round_search_start:]
+        round_overviews = (telemetry.get("overview_reranks") or [])[round_overview_start:]
+        round_items = round_searches + round_overviews
+
+        satisfied_drug = bool(telemetry.get("satisfied_drug_in_round")) or any(
+            it.get("satisfiedDrugMonograph") for it in round_items
+        )
+        if satisfied_drug:
+            telemetry["pending_drug_monograph"] = False
+        elif any(it.get("requiresDrugMonograph") or it.get("needsDrugMonograph") for it in round_items):
+            telemetry["pending_drug_monograph"] = True
+
+        inspected_set = set(telemetry.get("inspected_topic_ids") or [])
+        pending_related = [
+            rid for rid in (telemetry.get("pending_related_topic_ids") or [])
+            if rid not in inspected_set
+        ]
+        for it in round_items:
+            dom_id = it.get("dominantRelatedTopicId")
+            if it.get("needsRelatedTopic") and dom_id and dom_id not in inspected_set and dom_id not in pending_related:
+                pending_related.append(dom_id)
+        telemetry["pending_related_topic_ids"] = pending_related
+        telemetry["last_round_all_prefetched"] = bool(round_items) and all(bool(it.get("autoPrefetched")) for it in round_items)
 
         out: dict[str, Any] = {
             "messages": new_messages,
@@ -844,23 +1051,20 @@ def create_clinical_agent(
         can_short_circuit = decision_client is not None and dec_cfg.auto_prefetch
 
         telemetry = state.get("decision_telemetry") or {}
-        last_search = (telemetry.get("search_reranks") or [{}])[-1]
-        last_overview = (telemetry.get("overview_reranks") or [{}])[-1]
-
-        all_prefetched = bool(last_search.get("autoPrefetched") or last_overview.get("autoPrefetched"))
-        needs_mono = bool(last_search.get("requiresDrugMonograph") or last_overview.get("needsDrugMonograph"))
-        needs_related = bool(last_search.get("needsRelatedTopic") or last_overview.get("needsRelatedTopic"))
+        all_prefetched = bool(telemetry.get("last_round_all_prefetched"))
+        pending_mono = bool(telemetry.get("pending_drug_monograph"))
+        pending_related = bool(telemetry.get("pending_related_topic_ids"))
 
         if (
             can_short_circuit
             and all_prefetched
-            and not needs_mono
-            and not needs_related
+            and not pending_mono
+            and not pending_related
             and tc.has_evidence
         ):
             return "node_clinical_synthesis"
 
-        if state.get("tool_rounds", 0) >= max_tool_retries:
+        if state.get("tool_rounds", 0) >= effective_max_tool_rounds:
             return "validate_evidence"
 
         return "node_evidence_gathering"

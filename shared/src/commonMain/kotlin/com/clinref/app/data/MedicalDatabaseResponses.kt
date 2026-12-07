@@ -28,6 +28,10 @@ data class SearchTopicsResponse(
     val autoRefined: Boolean = false,
     @JsonNames("refined_query", "refinedQuery")
     val refinedQuery: String? = null,
+    @JsonNames("match_type", "matchType")
+    val matchType: String? = null,
+    @JsonNames("dropped_tokens", "droppedTokens")
+    val droppedTokens: List<String> = emptyList(),
     val error: String? = null
 )
 

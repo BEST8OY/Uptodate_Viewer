@@ -53,13 +53,13 @@ class SearchTopicsTool(
     argsType = typeToken<Args>(),
     resultType = typeToken<SearchTopicsResponse>(),
     name = "searchTopics",
-    description = "Search the UpToDate index by a single medical condition, syndrome, or drug name (1–3 words max, e.g., 'apixaban', 'acute gout', 'community acquired pneumonia'). " +
-        "Returns candidate {id, title} pairs and refine_with keywords. For multi-condition or multi-drug queries, invoke multiple searchTopics calls in parallel. " +
+    description = "Search the UpToDate index by a single medical condition, syndrome, or drug name with optional clinical intent (1–3 words max, e.g., 'apixaban', 'asthma exacerbation', 'hypertension pregnancy'). " +
+        "Returns candidate {id, title} pairs and curated 'refine_with' terms. For multi-condition or multi-drug queries, invoke separate searchTopics calls in parallel—never combine two distinct drugs or conditions in one query. " +
         "Never pass full sentences, patient ages, or lab values."
 ) {
     @Serializable
     data class Args(
-        @property:LLMDescription("Core clinical entity or generic drug name (1–3 words, e.g., 'metformin', 'atrial fibrillation'). Do not include boolean operators, patient demographics, or punctuation.")
+        @property:LLMDescription("Core clinical entity or generic drug name + optional intent (1–3 words, e.g., 'metformin', 'atrial fibrillation anticoagulation'). Do not combine unrelated entities, boolean operators, patient demographics, or punctuation.")
         @JsonNames("search_query", "searchQuery")
         val query: String
     )

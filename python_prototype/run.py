@@ -518,8 +518,10 @@ def run_interactive(
 ):
     """Run interactive chat loop."""
     patient_profile = collect_patient_profile()
+    rerank_active = (decision_mode or "off").strip().lower() != "off"
     system_prompt = build_system_prompt(
         patient_context=extract_patient_context(patient_profile),
+        rerank_active=rerank_active,
     )
     db, agent, token_tracker, dec_cfg = _create_runtime_session(
         provider,
@@ -601,8 +603,10 @@ def run_single_query(
     """Run a single query and print the result with streaming flow."""
     if patient_profile is None and sys.stdin.isatty():
         patient_profile = collect_patient_profile()
+    rerank_active = (decision_mode or "off").strip().lower() != "off"
     system_prompt = build_system_prompt(
         patient_context=extract_patient_context(patient_profile),
+        rerank_active=rerank_active,
     )
     db, agent, token_tracker, dec_cfg = _create_runtime_session(
         provider,

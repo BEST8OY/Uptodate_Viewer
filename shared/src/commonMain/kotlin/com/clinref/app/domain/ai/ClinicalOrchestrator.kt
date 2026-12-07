@@ -50,7 +50,51 @@ class ClinicalOrchestrator(
         const val MAX_RETRIEVAL_ROUNDS = 10
         const val MAX_RERANK_RETRIEVAL_ROUNDS = 7
         const val MAX_CHAT_HISTORY_TURNS = 100
+        private const val MAX_SUGGESTION_EXPANSIONS = 5
+        private const val SUGGESTION_EXPANSION_LIMIT = 6
+        private const val EXPANDED_RERANK_POOL_LIMIT = 35
         private val TOPIC_ID_NUM_REGEX = Regex("""\b\d+\b""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+    }
+
+    private fun fetchSearchPool(query: String, limit: Int) =
+        medicalDatabaseTools.searchTopics(query, limit).let { pooled ->
+            if (pooled.results.isEmpty() && pooled.error.isNullOrBlank() && pooled.message.isBlank()) {
+                medicalDatabaseTools.searchTopics(query)
+            } else {
+                pooled
+            }
+        }
+
+    private fun expandCandidatesWithSuggestions(
+        query: String,
+        resp: com.clinref.app.data.SearchTopicsResponse
+    ): List<com.clinref.app.data.SearchResultTopicItem> {
+        val wordCount = query.trim().split(WHITESPACE_REGEX).count { it.isNotBlank() }
+        val shouldExpand = resp.refine_with.isNotEmpty() &&
+            (resp.matchType == "anchor_fallback" || wordCount <= 3)
+        if (!shouldExpand) return resp.results
+
+        val merged = resp.results.toMutableList()
+        val seenIds = merged.mapTo(HashSet()) { it.id }
+        for (suggestion in resp.refine_with.take(MAX_SUGGESTION_EXPANSIONS)) {
+            if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+            val suggResp = try {
+                fetchSearchPool(suggestion, SUGGESTION_EXPANSION_LIMIT)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
+            if (!suggResp.error.isNullOrBlank()) continue
+            for (item in suggResp.results) {
+                if (item.id.isNotBlank() && seenIds.add(item.id)) {
+                    merged.add(item)
+                    if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+                }
+            }
+        }
+        return merged
     }
 
     data class ExecutionResult(
@@ -469,6 +513,7 @@ class ClinicalOrchestrator(
         val overviewCache = java.util.concurrent.ConcurrentHashMap<String, ToolExecutionOutcome>()
         val graphicCache = java.util.concurrent.ConcurrentHashMap<String, ToolExecutionOutcome>()
         val sectionCache = java.util.concurrent.ConcurrentHashMap<String, ToolExecutionOutcome>()
+        val summaryRecSectionByTopic = java.util.concurrent.ConcurrentHashMap<String, String>()
         val drugTopicIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         val tableDataTopicIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     }
@@ -487,10 +532,10 @@ class ClinicalOrchestrator(
     ): ToolExecutionOutcome {
         val canonicalName = AiJsonUtils.normalizeToolName(toolCall.tool)
         val argsStr = toolCall.args.ifBlank { toolCall.argsJson.toString() }
-        val cleanArgs = AiJsonUtils.extractJsonString(argsStr).ifBlank { argsStr }
+        var effectiveArgs = AiJsonUtils.extractJsonString(argsStr).ifBlank { argsStr }
 
-        accumulator.onToolCallStarting(callId, cleanArgs)
-        streamingManager.onToolCallStarting(canonicalName, cleanArgs, callId, turnId = turnId)
+        accumulator.onToolCallStarting(callId, effectiveArgs)
+        streamingManager.onToolCallStarting(canonicalName, effectiveArgs, callId, turnId = turnId)
 
         var deferredPrefetchCalls = emptyList<Triple<String, String, String>>() // toolName, argsJson, resultJson
         var didPrefetch = false
@@ -506,7 +551,7 @@ class ClinicalOrchestrator(
         val resultJson = try {
             when (canonicalName) {
                 "searchTopics" -> {
-                    val query = extractQueryArg(cleanArgs)
+                    val query = extractQueryArg(effectiveArgs)
                     val cached = cache.searchCache[query]
                     if (cached != null) {
                         hasError = cached.hasError
@@ -522,13 +567,7 @@ class ClinicalOrchestrator(
                     } else {
                         val rerankSearchActive = decisionClient != null && decisionConfig?.enableRetrievalRerank == true
                         val resp = if (rerankSearchActive) {
-                            medicalDatabaseTools.searchTopics(query, RERANK_SEARCH_POOL_SIZE).let { pooled ->
-                                if (pooled.results.isEmpty() && pooled.error.isNullOrBlank() && pooled.message.isBlank()) {
-                                    medicalDatabaseTools.searchTopics(query)
-                                } else {
-                                    pooled
-                                }
-                            }
+                            fetchSearchPool(query, RERANK_SEARCH_POOL_SIZE)
                         } else {
                             medicalDatabaseTools.searchTopics(query)
                         }
@@ -539,24 +578,25 @@ class ClinicalOrchestrator(
                             rerankSearchActive &&
                             resp.results.isNotEmpty()
                         ) {
+                            val candidatePool = expandCandidatesWithSuggestions(query, resp)
                             val rerank = DecisionGates.rankSearchCandidates(
                                 client = decisionClient,
                                 question = accumulator.question,
                                 patientProfileText = accumulator.getPatientProfile()?.toSystemBlock().orEmpty(),
                                 query = query,
-                                candidates = resp.results,
+                                candidates = candidatePool,
                                 config = decisionConfig
                             )
                             onDecisionTokens(rerank.usage.totalInputTokens)
                             if (rerank.requiresTableData) {
-                                resp.results.forEach { cache.tableDataTopicIds.add(it.id) }
+                                candidatePool.forEach { cache.tableDataTopicIds.add(it.id) }
                             }
 
                             val rerankedResults = if (rerank.ok && rerank.rankedTopics.isNotEmpty()) {
-                                val byId = resp.results.associateBy { it.id }
+                                val byId = candidatePool.associateBy { it.id }
                                 val ordered = rerank.rankedTopics.mapNotNull { byId[it.id] }
                                 val orderedIds = ordered.mapTo(HashSet()) { it.id }
-                                val remainder = resp.results.filter { it.id !in orderedIds }
+                                val remainder = candidatePool.filter { it.id !in orderedIds }
                                 (ordered + remainder).take(DEFAULT_SEARCH_RESULTS)
                             } else {
                                 resp.results.take(DEFAULT_SEARCH_RESULTS)
@@ -687,7 +727,7 @@ class ClinicalOrchestrator(
                     }
                 }
                 "getTopicOverview" -> {
-                    val topicId = extractTopicIdArg(cleanArgs)
+                    val topicId = extractTopicIdArg(effectiveArgs)
                     val cached = cache.overviewCache[topicId]
                     if (cached != null) {
                         hasError = cached.hasError
@@ -708,6 +748,11 @@ class ClinicalOrchestrator(
                             inspectedTopicIds = setOf(topicId)
                             if (resp.topicType.equals("drug", ignoreCase = true)) {
                                 cache.drugTopicIds.add(topicId)
+                            } else if (!resp.topicType.equals("calc", ignoreCase = true)) {
+                                resp.sections.firstOrNull { DecisionGates.isSummaryAndRecommendationsTitle(it.title) }
+                                    ?.id
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { srId -> cache.summaryRecSectionByTopic[topicId] = srId }
                             }
                         }
 
@@ -763,7 +808,21 @@ class ClinicalOrchestrator(
                     }
                 }
                 "getTopicSectionsText" -> {
-                    val (topicId, sectionIds) = extractSectionsArg(cleanArgs)
+                    val (topicId, rawSectionIds) = extractSectionsArg(effectiveArgs)
+                    val srId = cache.summaryRecSectionByTopic[topicId]
+                    val hasFullOrAll = rawSectionIds.any {
+                        it.equals("FULL", ignoreCase = true) || it.equals("ALL", ignoreCase = true)
+                    }
+                    val shouldAppendSummaryRec = rawSectionIds.isNotEmpty() &&
+                        !hasFullOrAll &&
+                        srId != null &&
+                        srId !in rawSectionIds &&
+                        !accumulator.hasFetchedSection(topicId, srId) &&
+                        rawSectionIds.size < com.clinref.app.data.MAX_SECTIONS_PER_CALL
+                    val sectionIds = if (shouldAppendSummaryRec) rawSectionIds + srId else rawSectionIds
+                    if (shouldAppendSummaryRec) {
+                        effectiveArgs = buildPrefetchSectionsArgs(topicId, sectionIds)
+                    }
                     val cacheKey = "$topicId:${sectionIds.sorted().joinToString(",")}"
                     val cached = cache.sectionCache[cacheKey]
                     if (cached != null) {
@@ -836,7 +895,7 @@ class ClinicalOrchestrator(
                     }
                 }
                 "getGraphicContent" -> {
-                    val graphicId = extractGraphicIdArg(cleanArgs)
+                    val graphicId = extractGraphicIdArg(effectiveArgs)
                     val cleanGid = AiJsonUtils.cleanGraphicId(graphicId)
                     val cached = cache.graphicCache[cleanGid]
                     if (cached != null) {
@@ -915,7 +974,7 @@ class ClinicalOrchestrator(
             """{"error":"Execution failed: ${e.message}"}"""
         }
 
-        accumulator.onToolCallCompleted(callId, canonicalName, resultJson, success = !hasError, toolArgs = cleanArgs)
+        accumulator.onToolCallCompleted(callId, canonicalName, resultJson, success = !hasError, toolArgs = effectiveArgs)
         streamingManager.onToolCallCompleted(canonicalName, resultJson, callId, turnId = turnId)
 
         // Record prefetched sections/tables AFTER getTopicOverview so topic/section/graphic metadata is indexed first.
@@ -940,7 +999,7 @@ class ClinicalOrchestrator(
         streamingManager.onWaitingForLlm(turnId = turnId)
 
         if (canonicalName == "getTopicSectionsText" && !hasError && isEvidenceProducer) {
-            val tid = extractSectionsArg(cleanArgs).first
+            val tid = extractSectionsArg(effectiveArgs).first
             if (tid in cache.drugTopicIds) {
                 satisfiedDrugMonograph = true
             }
@@ -1114,13 +1173,34 @@ class ClinicalOrchestrator(
         if (isDrug) {
             cache.drugTopicIds.add(topicId)
         }
+        val srId = if (!isCalc && !isDrug) {
+            resp.sections.firstOrNull { DecisionGates.isSummaryAndRecommendationsTitle(it.title) }
+                ?.id
+                ?.takeIf { it.isNotBlank() }
+                ?.also { cache.summaryRecSectionByTopic[topicId] = it }
+        } else {
+            null
+        }
+        val prefetchedSrResp = if (srId != null && !accumulator.hasFetchedSection(topicId, srId)) {
+            try {
+                medicalDatabaseTools.getTopicSectionsText(topicId, listOf(srId))
+                    .takeIf { it.error.isNullOrBlank() && it.markdown.isNotBlank() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
         val rerank = DecisionGates.rankOverviewItems(
             client = decisionClient,
             question = accumulator.question,
             patientProfileText = accumulator.getPatientProfile()?.toSystemBlock().orEmpty(),
             overview = resp,
             config = decisionConfig,
-            searchRequiresTableData = searchRequiresTableData
+            searchRequiresTableData = searchRequiresTableData,
+            summaryContent = prefetchedSrResp?.markdown
         )
         onDecisionTokens(rerank.usage.totalInputTokens)
         rerank.rankedSections.forEach { sec ->
@@ -1151,7 +1231,9 @@ class ClinicalOrchestrator(
                 topicId = topicId,
                 rerank = rerank,
                 accumulator = accumulator,
-                cache = cache
+                cache = cache,
+                prefetchedSrId = srId,
+                prefetchedSrResp = prefetchedSrResp
             ).also { outcome ->
                 if (!outcome.didPrefetch) {
                     prefetchBudget?.release(topicId)
@@ -1215,7 +1297,9 @@ class ClinicalOrchestrator(
         topicId: String,
         rerank: OverviewRerankResult,
         accumulator: TurnContextAccumulator,
-        cache: TurnToolCache? = null
+        cache: TurnToolCache? = null,
+        prefetchedSrId: String? = null,
+        prefetchedSrResp: TopicSectionsResponse? = null
     ): AutoPrefetchOutcome {
         val recSecIds = rerank.recommendedSectionIds.filter { sid ->
             sid.isNotBlank() && !accumulator.hasFetchedSection(topicId, sid)
@@ -1235,7 +1319,30 @@ class ClinicalOrchestrator(
             val secDeferred = if (recSecIds.isNotEmpty()) {
                 async {
                     val args = buildPrefetchSectionsArgs(topicId, recSecIds)
-                    val resp = medicalDatabaseTools.getTopicSectionsText(topicId, recSecIds)
+                    val resp = if (prefetchedSrId != null && prefetchedSrResp != null && prefetchedSrId in recSecIds) {
+                        val remainingIds = recSecIds.filter { it != prefetchedSrId }
+                        if (remainingIds.isEmpty()) {
+                            prefetchedSrResp
+                        } else {
+                            val otherResp = medicalDatabaseTools.getTopicSectionsText(topicId, remainingIds)
+                            if (!otherResp.error.isNullOrBlank()) {
+                                otherResp
+                            } else {
+                                TopicSectionsResponse(
+                                    topicId = otherResp.topicId.ifBlank { prefetchedSrResp.topicId },
+                                    topicTitle = otherResp.topicTitle.ifBlank { prefetchedSrResp.topicTitle },
+                                    sectionTitles = otherResp.sectionTitles + prefetchedSrResp.sectionTitles,
+                                    markdown = listOf(otherResp.markdown, prefetchedSrResp.markdown)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString("\n\n"),
+                                    invalidSections = otherResp.invalidSections,
+                                    omittedSections = otherResp.omittedSections
+                                )
+                            }
+                        }
+                    } else {
+                        medicalDatabaseTools.getTopicSectionsText(topicId, recSecIds)
+                    }
                     val encoded = json.encodeToString(resp)
                     args to (resp to encoded)
                 }

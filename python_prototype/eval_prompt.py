@@ -355,7 +355,10 @@ def run_agentic_live(
         tracker = TokenTracker()
         print(f"[{i:2d}/{len(cases):2d}] {case['id']:<35} ... ", end="", flush=True)
 
-        system_prompt = build_system_prompt(patient_context=extract_patient_context(case.get("patient_profile")))
+        system_prompt = build_system_prompt(
+            patient_context=extract_patient_context(case.get("patient_profile")),
+            rerank_active=dec_cfg is not None,
+        )
         agent = create_clinical_agent(
             llm=llm,
             tools=tool_list,

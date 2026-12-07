@@ -134,6 +134,13 @@ object DecisionGates {
         return clean in BOILERPLATE_SECTION_TITLES
     }
 
+    fun isSummaryAndRecommendationsTitle(title: String): Boolean {
+        val normalized = title.trim().lowercase()
+            .replace("&", "and")
+            .replace(COLLAPSE_WS_REGEX, " ")
+        return normalized == "summary and recommendations" || normalized == "summary and recommendation"
+    }
+
     /**
      * Eliminates redundant parent/child section pairs from candidate section IDs.
      * When an ancestor or descendant is already chosen, skips duplicate coverage.
@@ -257,14 +264,9 @@ object DecisionGates {
             )
         }.sortedWith(compareByDescending<RankedItem> { it.score }.thenByDescending { it.confidence })
 
-        val aboveThreshold = ranked
+        val topTopics = ranked
             .filter { it.score >= config.topicScoreThreshold }
             .take(config.topKTopics)
-        val topTopics = if (aboveThreshold.isNotEmpty()) {
-            aboveThreshold
-        } else {
-            ranked.take(minOf(2, ranked.size))
-        }
 
         return SearchRerankResult(
             rankedTopics = ranked,
@@ -285,7 +287,8 @@ object DecisionGates {
         patientProfileText: String,
         overview: TopicOverviewResponse,
         config: DecisionConfig = DecisionConfig(),
-        searchRequiresTableData: Boolean = false
+        searchRequiresTableData: Boolean = false,
+        summaryContent: String? = null
     ): OverviewRerankResult {
         if (!config.enableRetrievalRerank) {
             return OverviewRerankResult(
@@ -338,8 +341,16 @@ object DecisionGates {
         val tableDigest = if (tableGraphicsToScore.isNotEmpty()) {
             "\n\nAvailable Tables:\n" + tableGraphicsToScore.joinToString("\n") { "- ${it.title}" }
         } else ""
+        val cleanSummary = summaryContent?.trim()
+            ?.let { raw ->
+                if (raw.startsWith("=== Section:")) raw.substringAfter("\n").trim() else raw
+            }
+            ?.takeIf { it.isNotBlank() }
+        val summaryDigest = if (cleanSummary != null) {
+            "\n\nSummary and Recommendations:\n$cleanSummary"
+        } else ""
 
-        val overviewDigest = "OPEN TOPIC:\n[${overview.topicId}] ${overview.title} (type=${overview.topicType.ifBlank { "topic" }})$h1Digest$tableDigest"
+        val overviewDigest = "OPEN TOPIC:\n[${overview.topicId}] ${overview.title} (type=${overview.topicType.ifBlank { "topic" }})$h1Digest$tableDigest$summaryDigest"
         val taskInstruction = "TASK: Score each item's relevance to answering QUESTION" +
             if (patientProfileText.isNotBlank()) " for PATIENT PROFILE." else "."
 
@@ -455,13 +466,28 @@ object DecisionGates {
         val deduplicatedPassing = filterSubsumedSections(sectionsPassing, overview.sections)
             .take(config.topKSections)
 
-        val recommendedSectionIds = if (deduplicatedPassing.isNotEmpty()) {
+        val baseRecommendedSectionIds = if (deduplicatedPassing.isNotEmpty()) {
             deduplicatedPassing
         } else if (isTopicRelevant >= 0.35 && rankedSections.firstOrNull()?.let { it.score >= 1.0 && it.confidence >= 0.50 } == true) {
             val fallbackCandidates = rankedSections.take(minOf(3, rankedSections.size)).map { it.id }
             filterSubsumedSections(fallbackCandidates, overview.sections)
         } else {
             emptyList()
+        }
+
+        val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50 && baseRecommendedSectionIds.isNotEmpty()) {
+            rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
+        } else {
+            null
+        }
+        val recommendedSectionIds = if (
+            summaryRecItem != null &&
+            summaryRecItem.id !in baseRecommendedSectionIds &&
+            (summaryRecItem.score >= 0.8 || rankedSections.any { it.score >= 1.0 })
+        ) {
+            filterSubsumedSections(baseRecommendedSectionIds + summaryRecItem.id, overview.sections)
+        } else {
+            baseRecommendedSectionIds
         }
 
         val effectiveTableThreshold = if (searchRequiresTableData) {
@@ -523,6 +549,8 @@ object DecisionGates {
         val hintParts = mutableListOf<String>()
         if (topSummary.isNotEmpty()) {
             hintParts.add("Decisions API top topics: $topSummary.")
+        } else if (rerank.rankedTopics.isNotEmpty()) {
+            hintParts.add("No search candidates passed relevance threshold; refine searchTopics or check relatedTopics.")
         }
 
         val chainedIds = when {

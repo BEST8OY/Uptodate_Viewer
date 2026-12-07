@@ -12,7 +12,7 @@ import re
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import zstandard
 
@@ -131,14 +131,37 @@ class ClinRefDatabase:
 
     # ── Search ──────────────────────────────────────────────────────────
 
-    def _get_stopwords(self) -> set[str]:
-        if not hasattr(self, "_stopwords_cache"):
+    def _get_replac_rules(self) -> dict[str, Any]:
+        if not hasattr(self, "_replac_cache"):
+            stopwords: set[str] = set()
+            misspellings: dict[str, str] = {}
+            synonyms: dict[str, str] = {}
+            fillers: set[str] = set()
             try:
-                rows = self.unidex.execute("SELECT inword FROM replac WHERE rtype = 'S'").fetchall()
-                self._stopwords_cache = {r["inword"].strip().lower() for r in rows if r["inword"]}
+                rows = self.unidex.execute("SELECT rtype, inword, replacmnt FROM replac").fetchall()
+                for r in rows:
+                    rtype = (r["rtype"] or "").strip()
+                    inword = (r["inword"] or "").strip().lower()
+                    repl = (r["replacmnt"] or "").strip().lower()
+                    if not inword:
+                        continue
+                    if rtype == "S":
+                        stopwords.add(inword)
+                    elif rtype == "F":
+                        fillers.add(inword)
+                    elif rtype == "M" and repl:
+                        misspellings[inword] = repl
+                    elif rtype == "=" and repl:
+                        synonyms[inword] = repl
             except Exception:
-                self._stopwords_cache = set()
-        return self._stopwords_cache
+                pass
+            self._replac_cache = {
+                "stopwords": stopwords,
+                "misspellings": misspellings,
+                "synonyms": synonyms,
+                "fillers": fillers,
+            }
+        return self._replac_cache
 
     def _rank_tokens_by_weight(self, tokens: list[str]) -> list[tuple[str, int]]:
         weighted = []
@@ -151,76 +174,187 @@ class ClinRefDatabase:
             weighted.append((t, w))
         return sorted(weighted, key=lambda x: x[1], reverse=True)
 
-    def _find_queries_by_tokens(self, anchor: str, modifier: str) -> list[str]:
+    @staticmethod
+    def _sanitize_like_token(token: str) -> str:
+        return token.replace("%", "").replace("_", "").strip()
+
+    def _find_queries_containing_tokens(self, tokens: list[str], *, include_hidden: bool = False) -> list[str]:
+        safe_tokens = list(dict.fromkeys(
+            st for st in (self._sanitize_like_token(t) for t in tokens) if len(st) >= 2
+        ))[:4]
+        if not safe_tokens:
+            return []
+        like_clauses = " AND ".join("disp LIKE ?" for _ in safe_tokens)
+        hide_clause = "" if include_hidden else "AND hide IS NULL "
+        params = [f"%{t}%" for t in safe_tokens]
         try:
             rows = self.unidex.execute(
-                "SELECT disp FROM query WHERE (disp LIKE ? OR disp LIKE ?) AND hide IS NULL ORDER BY weight DESC LIMIT 5",
-                (f"{anchor} {modifier}%", f"{modifier} {anchor}%"),
+                f"SELECT disp FROM query WHERE {like_clauses} {hide_clause}"
+                "ORDER BY hide IS NULL DESC, weight DESC, disp ASC LIMIT 8",
+                params,
             ).fetchall()
             return [r["disp"] for r in rows if r["disp"]]
         except Exception:
             return []
 
+    def _find_topics_by_title_tokens(self, tokens: list[str]) -> list[dict]:
+        safe_tokens = list(dict.fromkeys(
+            st for st in (self._sanitize_like_token(t) for t in tokens) if len(st) >= 3
+        ))[:4]
+        if len(safe_tokens) < 2:
+            return []
+        like_clauses = " AND ".join("title LIKE ?" for _ in safe_tokens)
+        params = [f"%{t}%" for t in safe_tokens]
+        try:
+            rows = self.unidex.execute(
+                f"SELECT topic_id, title FROM topic WHERE {like_clauses} LIMIT 20",
+                params,
+            ).fetchall()
+            return [
+                {"id": str(r["topic_id"]), "title": r["title"], "url": f"Topic-{r['topic_id']}"}
+                for r in rows
+                if r["topic_id"] and r["title"]
+            ]
+        except Exception:
+            return []
+
     def _find_queries_by_anchor(self, anchor: str) -> list[str]:
+        safe_anchor = self._sanitize_like_token(anchor)
+        if not safe_anchor:
+            return []
         try:
             rows = self.unidex.execute(
                 "SELECT disp FROM query WHERE disp LIKE ? AND hide IS NULL ORDER BY weight DESC LIMIT 5",
-                (f"{anchor}%",),
+                (f"{safe_anchor}%",),
             ).fetchall()
             return [r["disp"] for r in rows if r["disp"]]
         except Exception:
             return []
 
     def search_topics(self, query: str, limit: int = 10) -> list[dict]:
-        """Search topics using unidex with stopword sanitization and clinical weight anchoring."""
+        """Search topics using unidex with replac normalization, gap-tolerant multi-token, and weight anchoring."""
+        return self.search_topics_detailed(query, limit=limit)["results"]
+
+    def search_topics_detailed(self, query: str, limit: int = 10) -> dict[str, Any]:
+        """Search topics and return results plus match_type, effective_query, and dropped_tokens."""
         clean = query.strip().lower()
         if not clean:
-            return []
+            return {"results": [], "match_type": "empty", "effective_query": "", "dropped_tokens": []}
 
         with self._lock:
-            # 1. Direct exact match
+            # 1. Direct exact match (never perturb valid exact keys like "a1c")
             unidex_results = self._search_unidex(clean)
             if unidex_results:
                 valid = [r for r in unidex_results if r.get("title") and self.has_topic_asset(r["id"])]
                 if valid:
-                    return valid[:limit]
+                    return {
+                        "results": valid[:limit],
+                        "match_type": "exact",
+                        "effective_query": clean,
+                        "dropped_tokens": [],
+                    }
 
-            # 2. Stopword-sanitized exact match
-            stopwords = self._get_stopwords()
-            tokens = [w for w in clean.replace("-", " ").split() if w and w not in stopwords]
-            sanitized = " ".join(tokens)
-            if sanitized and sanitized != clean:
-                sanitized_results = self._search_unidex(sanitized)
-                if sanitized_results:
-                    valid = [r for r in sanitized_results if r.get("title") and self.has_topic_asset(r["id"])]
+            # 2. Replac normalization cascade (misspellings M, stopwords S, fillers F, synonyms =)
+            rules = self._get_replac_rules()
+            raw_tokens = [w for w in clean.replace("-", " ").split() if w]
+            fixed_tokens = [rules["misspellings"].get(t, t) for t in raw_tokens]
+            stopword_free = [t for t in fixed_tokens if t not in rules["stopwords"]]
+            filler_free = [t for t in stopword_free if t not in rules["fillers"]]
+
+            candidates: list[str] = []
+            seen_cand: set[str] = {clean, ""}
+            for cand in (
+                " ".join(fixed_tokens),
+                " ".join(stopword_free),
+                " ".join(filler_free),
+                rules["synonyms"].get(clean, ""),
+                rules["synonyms"].get(" ".join(stopword_free), ""),
+                " ".join(rules["synonyms"].get(t, t) for t in stopword_free),
+            ):
+                if cand not in seen_cand:
+                    seen_cand.add(cand)
+                    candidates.append(cand)
+
+            for cand in candidates:
+                norm_results = self._search_unidex(cand)
+                if norm_results:
+                    valid = [r for r in norm_results if r.get("title") and self.has_topic_asset(r["id"])]
                     if valid:
-                        return valid[:limit]
+                        return {
+                            "results": valid[:limit],
+                            "match_type": "normalized",
+                            "effective_query": cand,
+                            "dropped_tokens": [],
+                        }
 
-            # 3. Clinical weight-ranked token anchoring
-            if tokens:
+            # 3. Gap-tolerant multi-token matching BEFORE single-token anchor fallback
+            tokens = filler_free or stopword_free
+            if len(tokens) >= 2:
                 weighted = self._rank_tokens_by_weight(tokens)
-                if weighted and weighted[0][1] > 0:
+                sig_tokens = [t for t, _ in weighted if len(t) >= 2]
+
+                all_tok_queries = list(dict.fromkeys(
+                    self._find_queries_containing_tokens(sig_tokens, include_hidden=False)
+                    + self._find_queries_containing_tokens(sig_tokens, include_hidden=True)
+                ))
+                for cq in all_tok_queries:
+                    results = self._search_unidex(cq)
+                    if results:
+                        valid = [r for r in results if r.get("title") and self.has_topic_asset(r["id"])]
+                        if valid:
+                            dropped = [t for t in sig_tokens if t not in cq.lower()]
+                            return {
+                                "results": valid[:limit],
+                                "match_type": "multi_token",
+                                "effective_query": cq,
+                                "dropped_tokens": dropped,
+                            }
+
+                if len(weighted) >= 3 and weighted[0][1] > 0:
                     anchor = weighted[0][0]
                     other_tokens = [t for t, _ in weighted[1:] if len(t) > 2]
-
                     for other in other_tokens:
-                        candidate_queries = self._find_queries_by_tokens(anchor, other)
-                        for cq in candidate_queries:
+                        for cq in self._find_queries_containing_tokens([anchor, other], include_hidden=False):
                             results = self._search_unidex(cq)
                             if results:
                                 valid = [r for r in results if r.get("title") and self.has_topic_asset(r["id"])]
                                 if valid:
-                                    return valid[:limit]
+                                    dropped = [t for t in sig_tokens if t not in cq.lower()]
+                                    return {
+                                        "results": valid[:limit],
+                                        "match_type": "multi_token",
+                                        "effective_query": cq,
+                                        "dropped_tokens": dropped,
+                                    }
 
-                    anchor_queries = self._find_queries_by_anchor(anchor)
-                    for cq in anchor_queries:
+                title_hits = [r for r in self._find_topics_by_title_tokens(sig_tokens) if self.has_topic_asset(r["id"])]
+                if title_hits:
+                    return {
+                        "results": title_hits[:limit],
+                        "match_type": "multi_token",
+                        "effective_query": " ".join(sig_tokens),
+                        "dropped_tokens": [],
+                    }
+
+            # 4. Single-token clinical-weight anchor fallback (explicitly surfaces dropped_tokens)
+            if tokens:
+                weighted = self._rank_tokens_by_weight(tokens)
+                if weighted and weighted[0][1] > 0:
+                    anchor = weighted[0][0]
+                    dropped = [t for t, _ in weighted[1:] if len(t) >= 2 and t != anchor]
+                    for cq in self._find_queries_by_anchor(anchor):
                         results = self._search_unidex(cq)
                         if results:
                             valid = [r for r in results if r.get("title") and self.has_topic_asset(r["id"])]
                             if valid:
-                                return valid[:limit]
+                                return {
+                                    "results": valid[:limit],
+                                    "match_type": "anchor_fallback",
+                                    "effective_query": cq,
+                                    "dropped_tokens": dropped,
+                                }
 
-            return []
+            return {"results": [], "match_type": "empty", "effective_query": clean, "dropped_tokens": []}
 
     def _search_unidex(self, query: str) -> list[dict]:
         """Search unidex.en.sqlite for exact query → topic hits."""
@@ -297,9 +431,22 @@ class ClinRefDatabase:
             if results:
                 return results
 
-            # 2. Stopword sanitization & clinical weight ranking
-            stopwords = self._get_stopwords()
-            tokens = [w for w in clean.replace("-", " ").split() if w and w not in stopwords]
+            # 2. Misspelling correction + gap-tolerant multi-token suggestions
+            rules = self._get_replac_rules()
+            raw_tokens = [w for w in clean.replace("-", " ").split() if w]
+            fixed_tokens = [rules["misspellings"].get(t, t) for t in raw_tokens]
+            fixed_clean = " ".join(fixed_tokens)
+            if fixed_clean and fixed_clean != clean:
+                results = self._query_suggestions(fixed_clean, limit)
+                if results:
+                    return results
+
+            tokens = [w for w in fixed_tokens if w and w not in rules["stopwords"]]
+            if len(tokens) >= 2:
+                multi_sugg = self._find_queries_containing_tokens(tokens[:3], include_hidden=False)
+                if multi_sugg:
+                    return multi_sugg[:limit]
+
             if tokens:
                 weighted = self._rank_tokens_by_weight(tokens)
                 for token, weight in weighted:
@@ -309,7 +456,7 @@ class ClinRefDatabase:
                             return results
 
             # 3. Try progressively shorter word prefixes
-            words = clean.split()
+            words = fixed_tokens
             for i in range(len(words) - 1, 0, -1):
                 prefix = " ".join(words[:i])
                 results = self._query_suggestions(prefix, limit)

@@ -17,7 +17,11 @@ from langchain_core.messages import AIMessage
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from agent import create_clinical_agent, create_initial_state
+from agent import (
+    MAX_RERANK_RETRIEVAL_ROUNDS,
+    create_clinical_agent,
+    create_initial_state,
+)
 from database import ClinRefDatabase
 from decision_client import (
     DecisionClient,
@@ -29,15 +33,21 @@ from decision_client import (
 )
 from decision_gates import (
     DecisionConfig,
+    OverviewRerankResult,
+    RankedItem,
+    SearchRerankResult,
+    build_prefetched_digest,
+    inject_overview_rerank_into_json,
     inject_rerank_into_tool_json,
+    inject_search_rerank_into_json,
     rank_overview_items,
     rank_search_candidates,
 )
 import run as run_module
 from router import CANNED_SMALL_TALK_REPLY
-from system_prompt import build_system_prompt
+from system_prompt import RETRIEVAL_RERANK_SYSTEM_PROMPT, build_system_prompt
 from token_tracker import TokenTracker
-from tools import init_tools
+from tools import DEFAULT_SEARCH_RESULTS, init_tools
 
 
 DB_DIR = Path(__file__).parent.parent
@@ -333,17 +343,19 @@ class TestAgentEndToEndWithDecisions:
                     }
                     for k, q in qs.items():
                         if k.startswith("topic_"):
-                            ans[k] = _score(2.8 if f"ID {topic_id}" in q["instructions"] else 0.8)
+                            ans[k] = _score(2.1 if f"id={topic_id}" in q["instructions"].lower() else 0.8)
                     return _resp(ans, input_tokens=200)
 
                 # Phase 1: getTopicOverview rerank + auto-prefetch triggers on sec1
                 if any(k.startswith("sec_") for k in qs):
                     ans = {}
                     for k, q in qs.items():
-                        if k == "needs_drug_monograph":
+                        if k == "is_topic_relevant":
+                            ans[k] = _noul(0.95)
+                        elif k == "needs_drug_monograph":
                             ans[k] = _noul(0.2)
                         elif k.startswith("sec_"):
-                            ans[k] = _score(2.9 if f"ID {sec1}" in q["instructions"] else 0.5)
+                            ans[k] = _score(2.9 if k.startswith("sec_0_") else 0.5)
                         elif k.startswith("gfx_"):
                             ans[k] = _score(0.5)
                         elif k.startswith("rel_"):
@@ -712,4 +724,447 @@ def test_option_a_related_topic_gating():
     assert res.recommended_related_topic_ids == ["rel_high", "rel_borderline"]
     # Option A: rel_high has score 2.9 (>= 2.6 and >= 2.8), so needs_related_topic is True
     assert res.needs_related_topic is True
+
+
+def test_build_prefetched_digest_caps_and_regimen_preservation():
+    long_sec = "=== Section: Regimen ===\n" + ("Extra detail. " * 220)
+    digest = build_prefetched_digest(long_sec, None, max_chars=2000)
+    assert digest is not None and len(digest) <= 2005  # <= 2000 + ellipsis
+
+    long_tbl = "Table 1 | Dose | Interval\nApixaban | 5 mg | BID\n" + ("Row | val | note\n" * 60)
+    drug_digest = build_prefetched_digest(long_sec, long_tbl, max_chars=2500)
+    assert drug_digest is not None and len(drug_digest) <= 2505
+    assert "Table 1 | Dose | Interval" in drug_digest
+
+
+def test_inject_search_rerank_partial_prefetch_and_overview_suppression_pruning():
+    search_raw = json.dumps({
+        "topics": [
+            {"id": "T1", "title": "Primary"},
+            {"id": "T2", "title": "Secondary"},
+        ]
+    })
+    s_rerank = SearchRerankResult(
+        ok=True,
+        ranked_topics=[
+            RankedItem(id="T1", title="Primary", score=2.9, confidence=0.95, kind="topic"),
+            RankedItem(id="T2", title="Secondary", score=2.5, confidence=0.92, kind="topic"),
+        ],
+        top_topics=[
+            RankedItem(id="T1", title="Primary", score=2.9, confidence=0.95, kind="topic"),
+            RankedItem(id="T2", title="Secondary", score=2.5, confidence=0.92, kind="topic"),
+        ],
+        requires_table_data=True,
+    )
+    injected_search = json.loads(
+        inject_search_rerank_into_json(
+            search_raw,
+            s_rerank,
+            auto_chained_topic_ids=["T1", "T2"],
+            auto_prefetched=False,
+            auto_prefetched_topic_ids=["T1"],
+        )
+    )
+    assert "autoPrefetched" not in injected_search["decisionRerank"]
+    assert injected_search["decisionRerank"]["autoPrefetchedTopicIds"] == ["T1"]
+    assert "T1" in injected_search["decisionRerank"]["hint"]
+    assert "T2" in injected_search["decisionRerank"]["hint"]
+
+    sections = [{"id": f"S{i}", "title": f"Section {i}", "level": 1} for i in range(18)]
+    ov_raw = json.dumps({
+        "topicId": "T1",
+        "topicTitle": "Primary",
+        "sections": sections,
+        "relatedTopics": [{"id": "REL1", "title": "Adjacent Topic"}],
+    })
+    ov_rerank = OverviewRerankResult(
+        ok=True,
+        topic_id="T1",
+        topic_title="Primary",
+        section_scores=[RankedItem(id="S0", title="Section 0", score=2.8, confidence=0.9, kind="section")]
+        + [RankedItem(id=f"S{i}", title=f"Section {i}", score=0.4, confidence=0.9, kind="section") for i in range(1, 18)],
+        recommended_section_ids=["S0"],
+        recommended_related_topic_ids=["REL1"],
+        related_topic_scores=[RankedItem(id="REL1", title="Adjacent Topic", score=2.1, confidence=0.9, kind="related_topic")],
+        needs_related_topic=False,
+    )
+    injected_ov = json.loads(
+        inject_overview_rerank_into_json(
+            ov_raw,
+            ov_rerank,
+            auto_prefetched=False,
+        )
+    )
+    assert [s["id"] for s in injected_ov["sections"]] == ["S0"]
+    assert injected_ov["decisionRerank"]["needsRelatedTopic"] is False
+    assert injected_ov["decisionRerank"]["recommendedRelatedTopics"] == []
+    assert "Adjacent Topic" not in injected_ov["decisionRerank"]["hint"]
+
+
+def test_rank_overview_includes_many_h1s_tables_and_relaxes_table_threshold():
+    captured: list[Any] = []
+
+    def handler(call):
+        captured.append(call["input"])
+        ans: dict[str, Any] = {}
+        for k in call["questions"]:
+            if k.startswith("gfx_"):
+                ans[k] = _score(1.5, 0.9)
+            else:
+                ans[k] = _score(0.4, 0.9)
+        return _resp(ans)
+
+    client = DecisionClient(sdk_client=FakeSdkClient(handler))
+    # 20 H1 sections so H1 index 19 (S19) must still appear in input block
+    sections = [{"id": f"S{i}", "title": f"Heading {i}", "level": 1} for i in range(20)]
+    graphics = [{"id": "G1", "title": "Dosing Summary Table", "subtype": "graphic_table"}]
+
+    # Without search_requires_table_data, default threshold 1.7 filters out score 1.5
+    res_strict = rank_overview_items(
+        client,
+        "What is the dosing table?",
+        topic_id="T1",
+        topic_title="Topic",
+        topic_type="medical",
+        sections=sections,
+        graphics=graphics,
+        related_topics=[],
+        search_requires_table_data=False,
+    )
+    assert res_strict.recommended_graphic_ids == []
+
+    # With search_requires_table_data=True, threshold becomes 1.7 - 0.3 = 1.4 -> includes 1.5
+    res_relaxed = rank_overview_items(
+        client,
+        "What is the dosing table?",
+        topic_id="T1",
+        topic_title="Topic",
+        topic_type="medical",
+        sections=sections,
+        graphics=graphics,
+        related_topics=[],
+        search_requires_table_data=True,
+    )
+    assert res_relaxed.recommended_graphic_ids == ["G1"]
+    rendered_text = "\n".join(b["text"] for b in captured[0])
+    assert "Heading 19" in rendered_text
+    assert "Available Tables:" in rendered_text
+    assert "Dosing Summary Table" in rendered_text
+
+
+def test_agent_rerank_pool_25_to_8_prompt_pending_monograph_and_budget():
+    db = ClinRefDatabase(DB_DIR)
+    try:
+        tools = init_tools(db)
+        tool_by_name = {t.name: t for t in tools}
+        med_pool = db.search_topics("atrial fibrillation", limit=25)
+        drug_pool = db.search_topics("apixaban", limit=15)
+        med_topic = next(
+            t for t in med_pool
+            if t.get("id") and "atrial" in t["title"].lower()
+            and tool_by_name["getTopicOverview"].func(str(t["id"])).topicType != "drug"
+        )
+        drug_topic = next(
+            t for t in drug_pool
+            if t.get("id") and tool_by_name["getTopicOverview"].func(str(t["id"])).topicType == "drug"
+        )
+
+        med_id = str(med_topic["id"])
+        drug_id = str(drug_topic["id"])
+        reranked_tail_id = str(next(t["id"] for t in reversed(med_pool) if str(t["id"]) != med_id))
+
+        def sdk_handler(call):
+            qs = call["questions"]
+            if "requires_drug_monograph" in qs:
+                ans = {
+                    "requires_drug_monograph": _noul(0.90),
+                    "requires_table_data": _noul(0.85),
+                }
+                for k in qs:
+                    if k.startswith("topic_"):
+                        cand_id = k.rsplit("_", 1)[-1]
+                        if cand_id in (med_id, drug_id):
+                            ans[k] = _score(2.9, 0.95)
+                        elif cand_id == reranked_tail_id:
+                            # Below auto-chain threshold (1.5) yet above baseline (1.2) -> proves 25->8 promotion
+                            ans[k] = _score(1.45, 0.92)
+                        else:
+                            ans[k] = _score(1.1, 0.85)
+                return _resp(ans)
+
+            ans = {
+                "is_topic_relevant": _noul(0.95),
+                "needs_drug_monograph": _noul(0.85),
+            }
+            for k in qs:
+                if k in ans:
+                    continue
+                if k.startswith("sec_0_"):
+                    ans[k] = _score(2.9, 0.95)
+                else:
+                    ans[k] = _score(0.5, 0.85)
+            return _resp(ans)
+
+        dec_client = DecisionClient(sdk_client=FakeSdkClient(sdk_handler))
+        cfg = DecisionConfig(
+            enable_retrieval_rerank=True,
+            auto_prefetch=True,
+            max_prefetched_topics_per_turn=3,
+        )
+
+        # Round 1: search med topic (auto-prefetched=1/3, pending_drug_monograph stays True!)
+        # Round 2: LLM must still run because drug monograph is pending -> searches drug topic (auto-prefetched=2/3)
+        # Round 2 then short-circuits directly to Phase 2 synthesis!
+        phase1_llm = ScriptedChatLLM([
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "searchTopics", "args": {"query": "atrial fibrillation"}, "id": "c1"}],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "searchTopics", "args": {"query": "apixaban"}, "id": "c2"}],
+            ),
+            AIMessage(content="Evidence gathered."),
+        ])
+        phase2_llm = ScriptedChatLLM([
+            AIMessage(content="See retrieved atrial fibrillation and apixaban sections."),
+        ])
+        system_prompt = build_system_prompt(rerank_active=True)
+        assert RETRIEVAL_RERANK_SYSTEM_PROMPT in system_prompt
+
+        agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=phase1_llm,
+            llm_tool_free=phase2_llm,
+            decision_client=dec_client,
+            decision_config=cfg,
+        )
+        final = agent.invoke(create_initial_state("Atrial fibrillation apixaban dosing?", system_prompt))
+
+        assert MAX_RERANK_RETRIEVAL_ROUNDS == 7
+        assert phase1_llm.invocations[0][0].content == system_prompt
+        # Search result in Round 1 sliced back to top 8 despite pooling up to 25, promoting tail candidate
+        search_res_1 = json.loads(final["turn_context"]["tool_results"][0])
+        search_items_1 = search_res_1.get("topics") or search_res_1.get("results") or []
+        assert len(search_items_1) <= DEFAULT_SEARCH_RESULTS
+        assert any(str(t["id"]) == reranked_tail_id for t in search_items_1)
+        assert "decisionRerank" in search_res_1
+        # Both rounds ran (pending_drug_monograph prevented short-circuit after Round 1!)
+        assert len(phase1_llm.invocations) == 2
+        assert final["decision_telemetry"]["prefetched_topic_ids"] == [med_id, drug_id]
+        assert len(final["decision_telemetry"]["prefetched_topic_ids"]) <= 3
+    finally:
+        db.close()
+
+
+def test_agent_expands_search_pool_via_refine_with_suggestions():
+    """Broad searchTopics('asthma') expands rerank pool using curated refine_with suggestions."""
+    db = ClinRefDatabase()
+    try:
+        tools = init_tools(db)
+
+        def sdk_handler(req: dict) -> dict:
+            qs = req.get("questions", {})
+            blocks = req.get("input", [])
+            block_text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+
+            if "SEARCH CANDIDATES:" in block_text:
+                ans = {
+                    "requires_drug_monograph": _noul(0.15),
+                    "requires_table_data": _noul(0.25),
+                }
+                for k, q in qs.items():
+                    if k in ans:
+                        continue
+                    instr = q.get("instructions", "").lower()
+                    if "acute exacerbations of asthma in adults" in instr:
+                        ans[k] = _score(2.95, 0.96)
+                    else:
+                        ans[k] = _score(0.9, 0.85)
+                return _resp(ans)
+
+            ans = {
+                "is_topic_relevant": _noul(0.95),
+                "needs_drug_monograph": _noul(0.10),
+            }
+            for k in qs:
+                if k in ans:
+                    continue
+                if k.startswith("sec_0_"):
+                    ans[k] = _score(2.8, 0.92)
+                else:
+                    ans[k] = _score(0.5, 0.85)
+            return _resp(ans)
+
+        dec_client = DecisionClient(sdk_client=FakeSdkClient(sdk_handler))
+        cfg = DecisionConfig(enable_retrieval_rerank=True, auto_prefetch=True, top_k_sections=2, top_k_tables=1)
+
+        phase1_llm = ScriptedChatLLM([
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "searchTopics", "args": {"query": "asthma"}, "id": "c1"}],
+            ),
+            AIMessage(content="Evidence gathered."),
+        ])
+        phase2_llm = ScriptedChatLLM([
+            AIMessage(content="Manage acute asthma exacerbation with inhaled SABA and systemic corticosteroids."),
+        ])
+        system_prompt = build_system_prompt(rerank_active=True)
+
+        agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=phase1_llm,
+            llm_tool_free=phase2_llm,
+            decision_client=dec_client,
+            decision_config=cfg,
+        )
+        final = agent.invoke(create_initial_state("How should I treat an acute asthma exacerbation in an adult?", system_prompt))
+
+        search_res = json.loads(final["turn_context"]["tool_results"][0])
+        top_hits = search_res.get("results") or []
+        assert top_hits, "Expected reranked search results"
+        assert "acute exacerbations of asthma in adults" in top_hits[0]["title"].lower()
+        assert len(phase1_llm.invocations) == 1  # Auto-chained & prefetched in Round 1!
+    finally:
+        db.close()
+
+
+def test_rank_search_candidates_no_low_score_fallback_and_summary_recs_plus_one():
+    def search_handler(call):
+        ans = {
+            "requires_drug_monograph": _noul(0.1),
+            "requires_table_data": _noul(0.1),
+        }
+        for k in call["questions"]:
+            if k.startswith("topic_"):
+                ans[k] = _score(1.1)
+        return _resp(ans)
+
+    s_res = rank_search_candidates(
+        DecisionClient(sdk_client=FakeSdkClient(search_handler)),
+        "Unknown condition?",
+        [{"id": "1", "title": "Tangential Topic"}],
+    )
+    assert s_res.top_topics == []
+    assert "refine searchTopics" in s_res.hint
+
+    def ov_handler(call):
+        ans = {
+            "is_topic_relevant": _noul(0.92),
+            "needs_drug_monograph": _noul(0.10),
+        }
+        for k, q in call["questions"].items():
+            if k in ans:
+                continue
+            ans[k] = _score(1.2 if "summary and recommendations" in q["instructions"].lower() else 2.5)
+        return _resp(ans)
+
+    sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 11)]
+    sections.append({"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1})
+    ov_res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(ov_handler)),
+        "Treatment?",
+        topic_id="100",
+        topic_title="Disease X",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert len(ov_res.recommended_section_ids) == 9
+    assert ov_res.recommended_section_ids[-1] == "H_SR"
+
+
+def test_non_rerank_agent_auto_appends_summary_and_recommendations():
+    db = ClinRefDatabase(db_dir=DB_DIR)
+    try:
+        tools = init_tools(db)
+        # Topic 1461 = COPD exacerbations: Management (has H22 = SUMMARY AND RECOMMENDATIONS)
+        ov_tool = next(t for t in tools if t.name == "getTopicOverview")
+        ov = ov_tool.invoke({"topic_id": "1461"}).model_dump()
+        body_sec = next(s["id"] for s in ov["sections"] if "summary" not in s["title"].lower())
+        sr_sec = next(s["id"] for s in ov["sections"] if "summary and recommendations" in s["title"].lower())
+
+        phase1_llm = ScriptedChatLLM([
+            AIMessage(content="", tool_calls=[{"name": "getTopicOverview", "args": {"topic_id": "1461"}, "id": "c1"}]),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "getTopicSectionsText", "args": {"topic_id": "1461", "section_ids": [body_sec]}, "id": "c2"}],
+            ),
+            AIMessage(content="Evidence retrieved."),
+        ])
+        phase2_llm = ScriptedChatLLM([
+            AIMessage(content="**Treat COPD exacerbations with systemic glucocorticoids.**"),
+        ])
+        system_prompt = build_system_prompt(rerank_active=False)
+
+        agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=phase1_llm,
+            llm_tool_free=phase2_llm,
+        )
+        final = agent.invoke(create_initial_state("How do I treat a COPD exacerbation?", system_prompt))
+        fetched_ids = [s["section_id"] for s in final["turn_context"]["fetched_sections"]]
+        assert body_sec in fetched_ids
+        assert sr_sec in fetched_ids
+    finally:
+        db.close()
+
+
+def test_rerank_feeds_summary_section_content_to_decision_model():
+    db = ClinRefDatabase(db_dir=DB_DIR)
+    try:
+        tools = init_tools(db)
+        captured_inputs: list[str] = []
+
+        def sdk_handler(req: dict) -> dict:
+            qs = req.get("questions", {})
+            blocks = req.get("input", [])
+            block_text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+            if "OPEN TOPIC:" in block_text:
+                captured_inputs.append(block_text)
+            ans = {
+                "is_topic_relevant": _noul(0.95),
+                "needs_drug_monograph": _noul(0.10),
+            }
+            for k in qs:
+                if k in ans:
+                    continue
+                ans[k] = _score(2.8 if k.startswith("sec_0_") else 0.9)
+            return _resp(ans)
+
+        dec_client = DecisionClient(sdk_client=FakeSdkClient(sdk_handler))
+        cfg = DecisionConfig(enable_retrieval_rerank=True, auto_prefetch=True, top_k_sections=2, top_k_tables=1)
+
+        phase1_llm = ScriptedChatLLM([
+            AIMessage(content="", tool_calls=[{"name": "getTopicOverview", "args": {"topic_id": "1461"}, "id": "c1"}]),
+            AIMessage(content="Evidence retrieved."),
+        ])
+        phase2_llm = ScriptedChatLLM([
+            AIMessage(content="**Treat COPD exacerbations with systemic glucocorticoids.**"),
+        ])
+        system_prompt = build_system_prompt(rerank_active=True)
+
+        agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=phase1_llm,
+            llm_tool_free=phase2_llm,
+            decision_client=dec_client,
+            decision_config=cfg,
+        )
+        agent.invoke(create_initial_state("COPD exacerbation glucocorticoid dose?", system_prompt))
+
+        assert captured_inputs, "Expected Decision API call for getTopicOverview"
+        assert "Summary and Recommendations:\n" in captured_inputs[0]
+        assert "SUMMARY AND RECOMMENDATIONS" in captured_inputs[0]
+    finally:
+        db.close()
+
+
+
+
 

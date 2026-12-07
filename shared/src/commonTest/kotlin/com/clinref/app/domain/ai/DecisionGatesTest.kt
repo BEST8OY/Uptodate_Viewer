@@ -88,7 +88,7 @@ class DecisionGatesTest {
         assertEquals(listOf("Topic-2", "Topic-3"), res.topTopics.map { it.id })
         assertEquals(320, res.usage.totalInputTokens)
 
-        // Fallback to top 2 when no candidate passes a high threshold
+        // No candidate passes strict threshold -> topTopics stays empty (do not nudge Stage 1 with low-scoring topics)
         val strictRes = DecisionGates.rankSearchCandidates(
             client = client,
             question = "Dose?",
@@ -97,7 +97,8 @@ class DecisionGatesTest {
             candidates = candidates,
             config = DecisionConfig(topicScoreThreshold = 2.95)
         )
-        assertEquals(listOf("Topic-2", "Topic-3"), strictRes.topTopics.map { it.id })
+        assertTrue(strictRes.topTopics.isEmpty())
+        assertEquals(3, strictRes.rankedTopics.size)
     }
 
     @Test
@@ -541,5 +542,62 @@ class DecisionGatesTest {
             it.jsonObject["id"]?.jsonPrimitive?.contentOrNull
         }
         assertEquals(listOf("S1", "S2", "S3"), keptIds)
+    }
+
+    @Test
+    fun `rankOverviewItems pins Summary and Recommendations as +1 bonus slot and includes summaryContent in digest`() = runTest {
+        var capturedInput = ""
+        val transport = DecisionTransport { reqJson ->
+            val root = json.parseToJsonElement(reqJson).jsonObject
+            capturedInput = root["input"]!!.jsonArray.joinToString("\n") {
+                it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            }
+            val qs = root["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when (k) {
+                        "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.90); put("confidence", 0.9) })
+                        "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
+                        else -> {
+                            // 10 body sections pass >= 1.8 (capped at 8); Summary & Recommendations scores 1.2
+                            val score = if (k.contains("H_SR")) 1.2 else 2.5
+                            put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
+                        }
+                    }
+                }
+            }
+            json.encodeToString(
+                JsonObject.serializer(),
+                buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 100) })
+                }
+            )
+        }
+
+        val sections = (1..10).map { idx ->
+            OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1)
+        } + OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
+
+        val overview = TopicOverviewResponse(
+            topicId = "Med-1",
+            title = "Medical Topic",
+            topicType = "medical",
+            sections = sections
+        )
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "Management?",
+            patientProfileText = "",
+            overview = overview,
+            summaryContent = "=== Section: H_SR ===\nWe suggest systemic glucocorticoids (See 'Glucocorticoids' above)."
+        )
+
+        assertTrue(res.ok)
+        assertEquals(9, res.recommendedSectionIds.size)
+        assertEquals("H_SR", res.recommendedSectionIds.last())
+        assertTrue(capturedInput.contains("Summary and Recommendations:\nWe suggest systemic glucocorticoids (See 'Glucocorticoids' above)."))
+        assertFalse(capturedInput.contains("=== Section: H_SR ==="))
     }
 }

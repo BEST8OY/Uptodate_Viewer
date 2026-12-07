@@ -568,3 +568,31 @@ class TestGetTopicOverviewIntegration:
         assert data.error is not None
         assert "Topic not found: 99999999" in data.error
 
+    def test_gap_tolerant_multi_token_and_anchor_fallback_real_database(self, db):
+        import tools
+        tools.init_tools(db)
+
+        # "pleural eosinophilia" previously fell back to systemic eosinophilia;
+        # now gap-tolerant multi-token matching resolves Pleural fluid eosinophilia at rank #1.
+        pe_res = tools.search_topics.func(query="pleural eosinophilia")
+        assert pe_res.matchType == "multi_token"
+        assert "pleural fluid eosinophilia" in pe_res.results[0].title.lower()
+
+        # "warfarin ibuprofen" drops "warfarin" in anchor_fallback -> must surface droppedTokens + refine_with
+        wi_res = tools.search_topics.func(query="warfarin ibuprofen")
+        assert wi_res.matchType == "anchor_fallback"
+        assert "warfarin" in wi_res.droppedTokens
+        assert "Partial anchor match" in wi_res.message
+        assert any("warfarin" in s.lower() for s in wi_res.refine_with)
+
+        # Broad query "asthma" proactively exposes curated sub-intent refine_with terms
+        asthma_res = tools.search_topics.func(query="asthma")
+        assert asthma_res.matchType == "exact"
+        assert any("exacerbation" in s.lower() for s in asthma_res.refine_with)
+
+        # "a1c" exact key must beat replac '=' internal stem mapping ('aic')
+        a1c_detail = db.search_topics_detailed("a1c")
+        assert a1c_detail["match_type"] == "exact"
+        assert a1c_detail["effective_query"] == "a1c"
+
+

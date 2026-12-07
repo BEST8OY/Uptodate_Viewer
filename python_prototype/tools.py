@@ -26,6 +26,8 @@ _db: Optional[ClinRefDatabase] = None
 
 # Maximum sections returned per get_topic_sections_text call; extras land in omittedSections
 MAX_SECTIONS_PER_CALL = 20
+DEFAULT_SEARCH_RESULTS = 8
+RERANK_SEARCH_POOL_SIZE = 25
 
 
 def infer_topic_type(title: str) -> str:
@@ -63,6 +65,8 @@ class SearchTopicsResponse(BaseModel):
     message: str = ""
     autoRefined: bool = Field(default=False, alias="auto_refined")
     refinedQuery: Optional[str] = Field(default=None, alias="refined_query")
+    matchType: Optional[str] = Field(default=None, alias="match_type")
+    droppedTokens: List[str] = Field(default_factory=list, alias="dropped_tokens")
     error: Optional[str] = None
 
     @property
@@ -473,6 +477,122 @@ def _iter_related_topics(asset: dict):
             yield topic
 
 
+def _build_refine_suggestions(query: str, effective_query: str, dropped_tokens: list[str], limit: int) -> list[str]:
+    if _db is None:
+        return []
+    raw: list[str] = list(_db.get_suggestions(query, limit=20) or [])
+    for tok in dropped_tokens:
+        raw.extend((_db.get_suggestions(tok, limit=5) or [])[:5])
+    out: list[str] = []
+    seen: set[str] = set()
+    q_low = query.lower()
+    eff_low = (effective_query or "").lower()
+    for item in raw:
+        s = (item or "").strip()
+        s_low = s.lower()
+        if s and s_low != q_low and s_low != eff_low and s_low not in seen:
+            seen.add(s_low)
+            out.append(s)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -> SearchTopicsResponse:
+    if _db is None:
+        return SearchTopicsResponse(error="Database not initialized")
+    if not clean_query:
+        return SearchTopicsResponse(query="", results=[], refine_with=[], message="")
+
+    effective_limit = max(1, int(limit))
+    detailed = _db.search_topics_detailed(clean_query, limit=effective_limit) if hasattr(_db, "search_topics_detailed") else None
+    if isinstance(detailed, dict) and "results" in detailed and "match_type" in detailed:
+        results = detailed["results"]
+        match_type = detailed.get("match_type") or "exact"
+        effective_query = detailed.get("effective_query") or clean_query
+        dropped_tokens = list(detailed.get("dropped_tokens") or [])
+    else:
+        results = _db.search_topics(clean_query, limit=effective_limit)
+        match_type = "exact" if results else "empty"
+        effective_query = clean_query
+        dropped_tokens = []
+
+    if results:
+        formatted = [
+            SearchResultTopicItem(id=r["id"], title=r["title"], type=infer_topic_type(r["title"]))
+            for r in results
+        ][:effective_limit]
+
+        if match_type == "anchor_fallback":
+            anchor_suggestions = _build_refine_suggestions(clean_query, effective_query, dropped_tokens, limit=20)
+            dropped_note = f" (unmatched terms: {', '.join(dropped_tokens)})" if dropped_tokens else ""
+            return SearchTopicsResponse(
+                query=clean_query,
+                results=formatted,
+                refine_with=anchor_suggestions,
+                message=(
+                    f"Partial anchor match on '{effective_query}'{dropped_note}. "
+                    "Check 'refine_with' or run separate searchTopics calls for unmatched entities."
+                ),
+                matchType="anchor_fallback",
+                droppedTokens=dropped_tokens,
+            )
+
+        word_count = len(clean_query.split())
+        should_offer_proactive = (
+            word_count <= 2 or len(formatted) >= DEFAULT_SEARCH_RESULTS or match_type == "multi_token"
+        )
+        proactive_refines = (
+            _build_refine_suggestions(clean_query, effective_query, dropped_tokens, limit=8)
+            if should_offer_proactive
+            else []
+        )
+        return SearchTopicsResponse(
+            query=clean_query,
+            results=formatted,
+            refine_with=proactive_refines,
+            message="Success",
+            matchType=match_type,
+            droppedTokens=dropped_tokens,
+        )
+
+    # No direct hit: consult the typeahead vocabulary once, then retry its best terms.
+    suggestions = _db.get_suggestions(clean_query, limit=20)
+    for suggestion in suggestions[:5]:
+        retry_results = _db.search_topics(suggestion, limit=effective_limit)
+        if retry_results:
+            return SearchTopicsResponse(
+                query=suggestion,
+                results=[
+                    SearchResultTopicItem(id=r["id"], title=r["title"], type=infer_topic_type(r["title"]))
+                    for r in retry_results
+                ][:effective_limit],
+                refine_with=[s for s in suggestions if s != suggestion],
+                message=f"Auto-refined from '{clean_query}' to '{suggestion}'",
+                autoRefined=True,
+                refinedQuery=suggestion,
+                matchType="auto_refined",
+            )
+
+    message = (
+        f"No topic match and no suggestions available for '{clean_query}'."
+        if not suggestions
+        else f"No results for '{clean_query}'. Retry with one of the 'refine_with' terms."
+    )
+    return SearchTopicsResponse(
+        query=clean_query,
+        results=[],
+        refine_with=suggestions,
+        message=message,
+        matchType="empty",
+    )
+
+
+def search_topics_pool(query: str, limit: int = RERANK_SEARCH_POOL_SIZE) -> SearchTopicsResponse:
+    """Internal searchTopics helper returning up to `limit` candidates for Decision API reranking."""
+    return _search_topics_impl((query or "").strip(), limit=limit)
+
+
 @tool(args_schema=SearchTopicsArgs)
 def search_topics(
     query: str = "",
@@ -484,12 +604,12 @@ def search_topics(
     searchQuery: Optional[str] = None,
     **kwargs,
 ) -> SearchTopicsResponse:
-    """Search the UpToDate index by a single medical condition, syndrome, or drug name (1–3 words max, e.g., 'apixaban', 'acute gout', 'community acquired pneumonia').
+    """Search the UpToDate index by a single medical condition, syndrome, or drug name with optional clinical intent (1–3 words max, e.g., 'apixaban', 'asthma exacerbation', 'hypertension pregnancy').
 
-    Returns candidate {id, title} pairs and refine_with keywords. For multi-condition or multi-drug queries, invoke multiple search_topics calls in parallel. Never pass full sentences, patient ages, or lab values.
+    Returns candidate {id, title} pairs and curated refine_with keywords. For multi-condition or multi-drug queries, invoke separate search_topics calls in parallel—never combine two distinct drugs or conditions in one query. Never pass full sentences, patient ages, or lab values.
 
     Args:
-        query: Core clinical entity or generic drug name (1–3 words, e.g., 'metformin', 'atrial fibrillation'). Do not include boolean operators, patient demographics, or punctuation.
+        query: Core clinical entity or generic drug name + optional intent (1–3 words, e.g., 'metformin', 'atrial fibrillation anticoagulation'). Do not combine unrelated entities, boolean operators, patient demographics, or punctuation.
     """
     if _db is None:
         return SearchTopicsResponse(error="Database not initialized")
@@ -511,53 +631,7 @@ def search_topics(
         kwargs.get("queryText"),
         kwargs.get("searchQuery"),
     )
-    if not clean_query:
-        return SearchTopicsResponse(
-            query="",
-            results=[],
-            refine_with=[],
-            message="",
-        )
-
-    results = _db.search_topics(clean_query, limit=8)
-    if results:
-        return SearchTopicsResponse(
-            query=clean_query,
-            results=[
-                SearchResultTopicItem(id=r["id"], title=r["title"], type=infer_topic_type(r["title"]))
-                for r in results
-            ][:8],
-            message="Success",
-        )
-
-    # No direct hit: consult the typeahead vocabulary once, then retry its best terms.
-    suggestions = _db.get_suggestions(clean_query, limit=20)
-    for suggestion in suggestions[:5]:
-        retry_results = _db.search_topics(suggestion, limit=8)
-        if retry_results:
-            return SearchTopicsResponse(
-                query=suggestion,
-                results=[
-                    SearchResultTopicItem(id=r["id"], title=r["title"], type=infer_topic_type(r["title"]))
-                    for r in retry_results
-                ][:8],
-                refine_with=[s for s in suggestions if s != suggestion],
-                message=f"Auto-refined from '{clean_query}' to '{suggestion}'",
-                autoRefined=True,
-                refinedQuery=suggestion,
-            )
-
-    message = (
-        f"No topic match and no suggestions available for '{clean_query}'."
-        if not suggestions
-        else f"No results for '{clean_query}'. Retry with one of the 'refine_with' terms."
-    )
-    return SearchTopicsResponse(
-        query=clean_query,
-        results=[],
-        refine_with=suggestions,
-        message=message,
-    )
+    return _search_topics_impl(clean_query, limit=DEFAULT_SEARCH_RESULTS)
 
 
 @tool(args_schema=GetTopicSectionsTextArgs)

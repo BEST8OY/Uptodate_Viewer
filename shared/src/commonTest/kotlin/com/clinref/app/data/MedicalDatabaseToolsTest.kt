@@ -5,6 +5,7 @@ import com.clinref.app.domain.SearchResult
 import com.clinref.app.repository.AssetRepository
 import com.clinref.app.repository.ContentRepository
 import com.clinref.app.repository.SearchRepository
+import com.clinref.app.repository.SearchRepositoryOutcome
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -758,6 +759,45 @@ class MedicalDatabaseToolsTest {
         assertFalse(res.markdown.contains("Standard intro prose."))
         assertEquals("PRACTICE CHANGING UPDATE", res.sectionTitles["PCU0"])
         assertEquals("WHAT'S NEW", res.sectionTitles["WhatsNew0"])
+    }
+
+    @Test
+    fun `searchTopics surfaces proactive refine_with suggestions for broad queries`() {
+        every { searchRepository.searchTopicsWithMeta("asthma") } returns SearchRepositoryOutcome(
+            results = listOf(SearchResult.Topic("Asthma Overview", "10")),
+            matchType = SearchDao.SearchMatchType.EXACT,
+            effectiveQuery = "asthma"
+        )
+        every { searchRepository.getSuggestions("asthma") } returns listOf(
+            "asthma",
+            "asthma exacerbation",
+            "asthma treatment"
+        )
+
+        val res = tools.searchTopics("asthma")
+        assertEquals("exact", res.matchType)
+        assertEquals(listOf("asthma exacerbation", "asthma treatment"), res.refine_with)
+        assertEquals("Success", res.message)
+    }
+
+    @Test
+    fun `searchTopics flags anchor_fallback with droppedTokens and suggestions for unmatched terms`() {
+        every { searchRepository.searchTopicsWithMeta("warfarin ibuprofen") } returns SearchRepositoryOutcome(
+            results = listOf(SearchResult.Topic("Ibuprofen: Drug information", "20")),
+            matchType = SearchDao.SearchMatchType.ANCHOR_FALLBACK,
+            effectiveQuery = "ibuprofen",
+            droppedTokens = listOf("warfarin")
+        )
+        every { searchRepository.getSuggestions("warfarin ibuprofen") } returns listOf("ibuprofen", "ibuprofen pediatric")
+        every { searchRepository.getSuggestions("warfarin") } returns listOf("warfarin", "warfarin interactions")
+
+        val res = tools.searchTopics("warfarin ibuprofen")
+        assertEquals("anchor_fallback", res.matchType)
+        assertEquals(listOf("warfarin"), res.droppedTokens)
+        assertTrue(res.message.contains("Partial anchor match"))
+        assertTrue(res.message.contains("warfarin"))
+        assertTrue("warfarin" in res.refine_with)
+        assertTrue("warfarin interactions" in res.refine_with)
     }
 }
 

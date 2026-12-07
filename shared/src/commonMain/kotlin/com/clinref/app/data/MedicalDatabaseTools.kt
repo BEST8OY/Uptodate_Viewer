@@ -4,6 +4,7 @@ import com.clinref.app.domain.ai.AiJsonUtils
 import com.clinref.app.repository.AssetRepository
 import com.clinref.app.repository.ContentRepository
 import com.clinref.app.repository.SearchRepository
+import com.clinref.app.repository.SearchRepositoryOutcome
 // Maximum sections returned per getTopicSectionsText call; extras land in omittedSections
 internal const val MAX_SECTIONS_PER_CALL = 20
 
@@ -11,6 +12,7 @@ internal const val MAX_SECTIONS_PER_CALL = 20
 internal const val DEFAULT_SEARCH_RESULTS = 8
 internal const val RERANK_SEARCH_POOL_SIZE = 25
 private const val MAX_REFINE_SUGGESTIONS = 20
+private const val MAX_PROACTIVE_REFINE_SUGGESTIONS = 8
 private const val MAX_REFINE_RETRIES = 5
 
 class MedicalDatabaseTools(
@@ -178,10 +180,65 @@ class MedicalDatabaseTools(
             return SearchTopicsResponse()
         }
 
-        val searchResults = searchRepository.searchTopics(cleanQuery)
-        val results = formatSearchResults(searchResults).take(effectiveLimit)
+        val detailed = searchRepository.searchTopicsWithMeta(cleanQuery)
+        val isUnstubbedMockOutcome = detailed.results.isEmpty() && detailed.effectiveQuery.isBlank()
+        val outcome = if (isUnstubbedMockOutcome || detailed.matchType == SearchDao.SearchMatchType.UNSET) {
+            val legacy = searchRepository.searchTopics(cleanQuery)
+            SearchRepositoryOutcome(
+                results = legacy,
+                matchType = if (legacy.isNotEmpty()) SearchDao.SearchMatchType.EXACT else SearchDao.SearchMatchType.EMPTY,
+                effectiveQuery = cleanQuery
+            )
+        } else {
+            detailed
+        }
+
+        val results = formatSearchResults(outcome.results).take(effectiveLimit)
         if (results.isNotEmpty()) {
-            return SearchTopicsResponse(query = cleanQuery, results = results, message = "Success")
+            if (outcome.matchType == SearchDao.SearchMatchType.ANCHOR_FALLBACK) {
+                val anchorSuggestions = buildRefineSuggestions(
+                    query = cleanQuery,
+                    effectiveQuery = outcome.effectiveQuery,
+                    droppedTokens = outcome.droppedTokens,
+                    limit = MAX_REFINE_SUGGESTIONS
+                )
+                val droppedNote = outcome.droppedTokens.takeIf { it.isNotEmpty() }
+                    ?.joinToString(", ")
+                    ?.let { " (unmatched terms: $it)" }
+                    .orEmpty()
+                return SearchTopicsResponse(
+                    query = cleanQuery,
+                    results = results,
+                    refine_with = anchorSuggestions,
+                    message = "Partial anchor match on '${outcome.effectiveQuery}'$droppedNote. Check 'refine_with' or run separate searchTopics calls for unmatched entities.",
+                    matchType = "anchor_fallback",
+                    droppedTokens = outcome.droppedTokens
+                )
+            }
+
+            val wordCount = cleanQuery.split(WHITESPACE_REGEX).count { it.isNotBlank() }
+            val shouldOfferProactiveRefines = wordCount <= 2 ||
+                results.size >= DEFAULT_SEARCH_RESULTS ||
+                outcome.matchType == SearchDao.SearchMatchType.MULTI_TOKEN
+            val proactiveRefines = if (shouldOfferProactiveRefines) {
+                buildRefineSuggestions(
+                    query = cleanQuery,
+                    effectiveQuery = outcome.effectiveQuery,
+                    droppedTokens = outcome.droppedTokens,
+                    limit = MAX_PROACTIVE_REFINE_SUGGESTIONS
+                )
+            } else {
+                emptyList()
+            }
+
+            return SearchTopicsResponse(
+                query = cleanQuery,
+                results = results,
+                refine_with = proactiveRefines,
+                message = "Success",
+                matchType = outcome.matchType.name.lowercase(),
+                droppedTokens = outcome.droppedTokens
+            )
         }
 
         // No direct hit: consult the typeahead vocabulary once, then retry its best terms.
@@ -195,7 +252,8 @@ class MedicalDatabaseTools(
                     refine_with = suggestions.filter { it != suggestion },
                     message = "Auto-refined from '$cleanQuery' to '$suggestion'.",
                     autoRefined = true,
-                    refinedQuery = suggestion
+                    refinedQuery = suggestion,
+                    matchType = "auto_refined"
                 )
             }
         }
@@ -208,8 +266,31 @@ class MedicalDatabaseTools(
                 "No topic match and no suggestions available for '$cleanQuery'."
             } else {
                 "No results for '$cleanQuery'. Retry with one of the 'refine_with' terms."
-            }
+            },
+            matchType = "empty"
         )
+    }
+
+    private fun buildRefineSuggestions(
+        query: String,
+        effectiveQuery: String,
+        droppedTokens: List<String>,
+        limit: Int
+    ): List<String> {
+        val raw = mutableListOf<String>()
+        raw.addAll(searchRepository.getSuggestions(query))
+        for (token in droppedTokens) {
+            raw.addAll(searchRepository.getSuggestions(token).take(5))
+        }
+        return raw
+            .map { it.trim() }
+            .filter {
+                it.isNotEmpty() &&
+                    !it.equals(query, ignoreCase = true) &&
+                    !it.equals(effectiveQuery, ignoreCase = true)
+            }
+            .distinct()
+            .take(limit)
     }
 
     private fun formatSearchResults(searchResults: List<com.clinref.app.domain.SearchResult>): List<SearchResultTopicItem> {

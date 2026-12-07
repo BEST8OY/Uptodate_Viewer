@@ -12,6 +12,7 @@ Mirrors Kotlin DecisionGates.kt exactly.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional, Union
 
 from pydantic import BaseModel, Field
@@ -55,6 +56,11 @@ _BOILERPLATE_SECTION_TITLES = {
 
 def is_boilerplate_section(title: str) -> bool:
     return (title or "").strip().lower() in _BOILERPLATE_SECTION_TITLES
+
+
+def is_summary_and_recommendations_title(title: str) -> bool:
+    normalized = _COLLAPSE_WS_RE.sub(" ", (title or "").strip().lower().replace("&", "and"))
+    return normalized in {"summary and recommendations", "summary and recommendation"}
 
 
 def filter_subsumed_sections(
@@ -104,6 +110,10 @@ _MAX_OUTLINE_SECTIONS_TO_SCORE = 250
 _MAX_TABLE_GRAPHICS_TO_SCORE = 25
 _MAX_RELATED_TOPICS_TO_SCORE = 25
 
+_SECTION_SPLIT_RE = re.compile(r"(?=^===\s*Section:)", re.MULTILINE)
+_TABLE_SPLIT_RE = re.compile(r"(?=^###\s*Graphic Table:)", re.MULTILINE)
+_COLLAPSE_WS_RE = re.compile(r"\s+")
+
 
 class DecisionConfig(BaseModel):
     """Configuration controlling Gemini Decisions API Phase 1 reranking."""
@@ -122,6 +132,7 @@ class DecisionConfig(BaseModel):
     search_drug_monograph_threshold: float = 0.70
     overview_drug_monograph_threshold: float = 0.75
     table_data_threshold: float = 0.70
+    max_prefetched_topics_per_turn: int = 3
 
     @classmethod
     def rerank(cls, *, auto_prefetch: bool = True) -> "DecisionConfig":
@@ -304,14 +315,16 @@ def rank_search_candidates(
     needs_table = bool(table_prob >= cfg.table_data_threshold)
 
     top_items = [r for r in ranked if r.score >= cfg.topic_score_threshold][: cfg.top_k_topics]
-    if not top_items:
-        top_items = ranked[: min(2, len(ranked))]
 
     hint_parts = []
     if top_items:
         hint_parts.append(
             "Top topic candidates: "
             + ", ".join(f"[{r.id}] {r.title} (score={r.score:.2f})" for r in top_items)
+        )
+    elif ranked:
+        hint_parts.append(
+            f"No search candidates scored >= {cfg.topic_score_threshold:.2f}; refine searchTopics or inspect relatedTopics."
         )
     if needs_mono:
         hint_parts.append(
@@ -351,6 +364,7 @@ def rank_overview_items(
     patient_profile: Optional[Union[PatientProfile, dict, str]] = None,
     config: Optional[DecisionConfig] = None,
     search_requires_table_data: bool = False,
+    summary_content: Optional[str] = None,
 ) -> OverviewRerankResult:
     """Rank outline sections, table graphics, and related topics in one parallel forward pass."""
     cfg = config or DecisionConfig()
@@ -380,13 +394,22 @@ def rank_overview_items(
     if not trimmed_sections and not trimmed_graphics:
         return OverviewRerankResult(topic_id=topic_id, topic_title=topic_title, ok=True)
 
-    h1_headings = [s for s in sections if int(s.get("level", 1)) == 1][:15]
+    h1_headings = [s for s in sections if int(s.get("level", 1)) == 1][:100]
     h1_digest = (
         "\n\nMajor Heading Outline:\n" + "\n".join(f"- {s.get('title', '')}" for s in h1_headings)
         if h1_headings
         else ""
     )
-    topic_block = f"OPEN TOPIC:\n[{topic_id}] {topic_title} (type={topic_type or 'topic'}){h1_digest}"
+    table_digest = (
+        "\n\nAvailable Tables:\n" + "\n".join(f"- {g.get('title', '')}" for g in trimmed_graphics)
+        if trimmed_graphics
+        else ""
+    )
+    clean_summary = (summary_content or "").strip()
+    if clean_summary.startswith("=== Section:"):
+        clean_summary = clean_summary.partition("\n")[2].strip()
+    summary_digest = f"\n\nSummary and Recommendations:\n{clean_summary}" if clean_summary else ""
+    topic_block = f"OPEN TOPIC:\n[{topic_id}] {topic_title} (type={topic_type or 'topic'}){h1_digest}{table_digest}{summary_digest}"
     profile_text = _format_patient_profile(patient_profile)
     task_instruction = (
         "TASK: Score each item's relevance to answering QUESTION"
@@ -505,17 +528,39 @@ def rank_overview_items(
     qualifying_sections.sort(key=_sec_sort_key, reverse=True)
     sections_passing = [item.id for item in qualifying_sections]
 
+    rel_ans = batch.get_noul("is_topic_relevant")
+    is_topic_relevant = rel_ans.noul if rel_ans else 1.0
+
     dedup_passing = filter_subsumed_sections(sections_passing, sections)[: cfg.top_k_sections]
     if dedup_passing:
-        rec_sections = dedup_passing
-    elif sec_scores:
+        base_rec_sections = dedup_passing
+    elif is_topic_relevant >= 0.35 and sec_scores and sec_scores[0].score >= 1.0 and sec_scores[0].confidence >= 0.50:
         fallback_candidates = [item.id for item in sec_scores[: min(3, len(sec_scores))]]
-        rec_sections = filter_subsumed_sections(fallback_candidates, sections)
+        base_rec_sections = filter_subsumed_sections(fallback_candidates, sections)
     else:
-        rec_sections = []
+        base_rec_sections = []
 
+    sr_item = (
+        next((item for item in sec_scores if is_summary_and_recommendations_title(item.title)), None)
+        if (not is_drug_topic and is_topic_relevant >= 0.50 and base_rec_sections)
+        else None
+    )
+    if (
+        sr_item is not None
+        and sr_item.id not in base_rec_sections
+        and (sr_item.score >= 0.8 or any(s.score >= 1.0 for s in sec_scores))
+    ):
+        rec_sections = filter_subsumed_sections(base_rec_sections + [sr_item.id], sections)
+    else:
+        rec_sections = base_rec_sections
+
+    effective_table_threshold = (
+        max(1.0, cfg.table_score_threshold - 0.3)
+        if search_requires_table_data
+        else cfg.table_score_threshold
+    )
     rec_graphics = [
-        item.id for item in gfx_scores if item.score >= cfg.table_score_threshold
+        item.id for item in gfx_scores if item.score >= effective_table_threshold
     ][: cfg.top_k_tables]
 
     rec_related = [
@@ -578,12 +623,61 @@ def rank_overview_items(
     )
 
 
+def _preview_hint_note(prefetched_preview: Optional[str], needs_drug_monograph: bool) -> str:
+    if not prefetched_preview:
+        return ""
+    if needs_drug_monograph:
+        return " Regimen excerpt included in 'prefetchedPreview' to identify drug monographs."
+    return " Prefetched evidence digest included in 'prefetchedPreview'."
+
+
+def build_prefetched_digest(
+    sections_markdown: Optional[str],
+    tables_markdown: Optional[str],
+    *,
+    max_chars: int = 2000,
+) -> Optional[str]:
+    """Build a compact digest of auto-prefetched sections and tables for Stage 1 visibility."""
+    entries: list[str] = []
+    sec_raw = (sections_markdown or "").strip()
+    if sec_raw:
+        blocks = [b for b in _SECTION_SPLIT_RE.split(sec_raw) if b.strip()]
+        for block in blocks:
+            lines = block.strip().splitlines()
+            header = lines[0].strip() if lines else ""
+            body = _COLLAPSE_WS_RE.sub(" ", " ".join(lines[1:])).strip()
+            snippet = (body[:180].rstrip() + "…") if len(body) > 180 else body
+            if header.startswith("===") and snippet:
+                line = f"{header} {snippet}"
+            else:
+                flat = _COLLAPSE_WS_RE.sub(" ", block).strip()
+                line = (flat[:200].rstrip() + "…") if len(flat) > 200 else flat
+            if line:
+                entries.append(line)
+
+    tbl_raw = (tables_markdown or "").strip()
+    if tbl_raw:
+        blocks = [b for b in _TABLE_SPLIT_RE.split(tbl_raw) if b.strip()]
+        for block in blocks:
+            lines = [ln for ln in block.strip().splitlines() if ln.strip()][:3]
+            summary = _COLLAPSE_WS_RE.sub(" ", " | ".join(lines)).strip()
+            clipped = (summary[:200].rstrip() + "…") if len(summary) > 200 else summary
+            if clipped:
+                entries.append(clipped)
+
+    if not entries:
+        return None
+    joined = "\n".join(entries)
+    return (joined[:max_chars].rstrip() + "…") if len(joined) > max_chars else joined
+
+
 def inject_search_rerank_into_json(
     raw_json: str,
     rerank: SearchRerankResult,
     *,
     auto_chained_topic_id: Optional[str] = None,
     auto_chained_topic_ids: Optional[list[str]] = None,
+    auto_prefetched_topic_ids: Optional[list[str]] = None,
     auto_prefetched: bool = False,
     needs_drug_monograph: Optional[bool] = None,
     needs_related_topic: bool = False,
@@ -598,27 +692,37 @@ def inject_search_rerank_into_json(
     if not isinstance(data, dict):
         return raw_json
 
+    chained_ids = list(auto_chained_topic_ids or ([auto_chained_topic_id] if auto_chained_topic_id else []))
+    prefetched_ids = (
+        list(auto_prefetched_topic_ids)
+        if auto_prefetched_topic_ids
+        else (chained_ids if auto_prefetched else [])
+    )
+    unprefetched_ids = [tid for tid in chained_ids if tid not in prefetched_ids]
+
     effective_drug = rerank.requires_drug_monograph if needs_drug_monograph is None else needs_drug_monograph
     hint_parts = []
-    if auto_chained_topic_ids:
-        tid_str = ", ".join(f"[{t}]" for t in auto_chained_topic_ids)
+    if chained_ids:
+        tid_str = ", ".join(f"[{t}]" for t in chained_ids)
         hint_parts.append(f"Auto-selected candidate(s) {tid_str} based on top Decision API relevance scores.")
-    elif auto_chained_topic_id:
-        hint_parts.append(f"Auto-selected candidate [{auto_chained_topic_id}] based on top Decision API relevance score.")
-    elif rerank.top_topics:
-        hint_parts.append(
-            "Top topic candidates: "
-            + ", ".join(f"[{r.id}] {r.title} (score={r.score:.2f})" for r in rerank.top_topics)
-        )
+    elif rerank.ranked_topics:
+        hint_parts.append("No search candidates passed relevance threshold; refine searchTopics or check relatedTopics.")
 
     if effective_drug:
         hint_parts.append("Dosing/adjustment intent detected: ensure a `drug` monograph topic is also consulted.")
     if needs_related_topic:
         rel_note = f" (e.g. {promising_related_summary})" if promising_related_summary else ""
         hint_parts.append(f"Specialized clinical sub-topic needed{rel_note}.")
+
+    preview_note = _preview_hint_note(prefetched_preview, effective_drug)
     if auto_prefetched:
-        preview_note = " Regimen excerpt included in 'prefetchedPreview' to identify drug monographs." if prefetched_preview else ""
         hint_parts.append(f"Sections and tables already prefetched into context.{preview_note}")
+    elif prefetched_ids:
+        pref_str = ", ".join(prefetched_ids)
+        rem_str = ", ".join(unprefetched_ids)
+        hint_parts.append(
+            f"Auto-prefetched top evidence for topic(s) {pref_str}; call getTopicOverview for remaining topic(s) {rem_str}.{preview_note}"
+        )
 
     payload: dict[str, Any] = {
         "topTopics": [
@@ -636,6 +740,8 @@ def inject_search_rerank_into_json(
         payload["autoChainedTopicIds"] = auto_chained_topic_ids
     if auto_prefetched:
         payload["autoPrefetched"] = True
+    elif prefetched_ids:
+        payload["autoPrefetchedTopicIds"] = prefetched_ids
     if prefetched_preview:
         payload["prefetchedPreview"] = prefetched_preview
 
@@ -672,7 +778,7 @@ def inject_overview_rerank_into_json(
     if rerank.recommended_graphic_ids:
         gfx_prefix = "Auto-prefetched table graphicIds" if auto_prefetched else "Recommended table graphicIds for getGraphicContent"
         hint_parts.append(f"{gfx_prefix}: {', '.join(rerank.recommended_graphic_ids)}.")
-    if rerank.recommended_related_topic_ids:
+    if needs_related_topic and rerank.recommended_related_topic_ids:
         rel_str = ", ".join(f"[{r.id}] {r.title}" for r in rerank.related_topic_scores if r.id in rerank.recommended_related_topic_ids)
         hint_parts.append(f"Consider related topics if initial sections lack needed depth: {rel_str}.")
     if rerank.needs_drug_monograph:
@@ -681,17 +787,22 @@ def inject_overview_rerank_into_json(
         hint_parts.append("Dedicated specialty related topic likely needed.")
     if auto_prefetched:
         char_info = f" ({prefetched_sections_chars} chars text, {prefetched_tables_chars} chars tables)" if (prefetched_sections_chars > 0 or prefetched_tables_chars > 0) else ""
-        preview_note = " Regimen excerpt included in 'prefetchedPreview' to identify drug monographs." if prefetched_preview else ""
+        preview_note = _preview_hint_note(prefetched_preview, rerank.needs_drug_monograph)
         hint_parts.append(f"Auto-prefetched evidence{char_info} is already added to retrieved evidence; only fetch additional sections if a gap remains.{preview_note}")
 
-    payload: dict[str, Any] = {
-        "recommendedSectionIds": rerank.recommended_section_ids,
-        "recommendedGraphicIds": rerank.recommended_graphic_ids,
-        "recommendedRelatedTopics": [
+    exposed_related = (
+        [
             {"id": item.id, "title": item.title, "score": item.score}
             for item in rerank.related_topic_scores
             if item.id in rerank.recommended_related_topic_ids
-        ],
+        ]
+        if needs_related_topic
+        else []
+    )
+    payload: dict[str, Any] = {
+        "recommendedSectionIds": rerank.recommended_section_ids,
+        "recommendedGraphicIds": rerank.recommended_graphic_ids,
+        "recommendedRelatedTopics": exposed_related,
         "needsDrugMonograph": rerank.needs_drug_monograph,
         "needsRelatedTopic": needs_related_topic,
         "hint": " ".join(hint_parts),
@@ -703,16 +814,17 @@ def inject_overview_rerank_into_json(
         if prefetched_preview:
             payload["prefetchedPreview"] = prefetched_preview
 
-    # Prune low-scoring sections when auto-prefetched and list is long
+    # Prune low-scoring sections whenever rerank scores exist and list is long
     sections_list = data.get("sections")
-    if auto_prefetched and prune_low_scoring_sections and isinstance(sections_list, list) and len(sections_list) > 15:
+    if prune_low_scoring_sections and rerank.section_scores and isinstance(sections_list, list) and len(sections_list) > 15:
         kept_ids = set(rerank.recommended_section_ids) | {
             s.id for s in rerank.section_scores if s.score >= 1.0
         }
-        data["sections"] = [
-            s for s in sections_list
-            if not isinstance(s, dict) or not s.get("id") or str(s.get("id")) in kept_ids
-        ]
+        if kept_ids:
+            data["sections"] = [
+                s for s in sections_list
+                if not isinstance(s, dict) or not s.get("id") or str(s.get("id")) in kept_ids
+            ]
 
     data["decisionRerank"] = payload
     return json.dumps(data, ensure_ascii=False)

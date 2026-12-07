@@ -2718,4 +2718,290 @@ class ClinicalOrchestratorTest {
         coVerify(exactly = 1) { medicalDatabaseTools.getGraphicContent("G_A1") }
         coVerify(exactly = 0) { medicalDatabaseTools.getGraphicContent("G_B1") }
     }
+
+    @Test
+    fun `searchTopics in rerank mode expands candidate pool using refine_with suggestions`() = runTest {
+        val json = AiJsonUtils.json
+        val meta = ResponseMetaInfo(
+            timestamp = KoogClock.System.now(),
+            inputTokensCount = 40,
+            outputTokensCount = 15
+        )
+
+        coEvery { medicalDatabaseTools.searchTopics("asthma", 25) } returns SearchTopicsResponse(
+            query = "asthma",
+            results = listOf(
+                SearchResultTopicItem(id = "Topic-Overview", title = "An overview of asthma management")
+            ),
+            refine_with = listOf("asthma exacerbation"),
+            matchType = "exact"
+        )
+        coEvery { medicalDatabaseTools.searchTopics("asthma exacerbation", 6) } returns SearchTopicsResponse(
+            query = "asthma exacerbation",
+            results = listOf(
+                SearchResultTopicItem(id = "Topic-Exac", title = "Acute exacerbations of asthma in adults")
+            ),
+            matchType = "exact"
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview("Topic-Exac") } returns TopicOverviewResponse(
+            topicId = "Topic-Exac",
+            title = "Acute exacerbations of asthma in adults",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem(id = "S_EX1", title = "Initial pharmacotherapy", level = 1)
+            )
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText("Topic-Exac", listOf("S_EX1")) } returns TopicSectionsResponse(
+            topicId = "Topic-Exac",
+            topicTitle = "Acute exacerbations of asthma in adults",
+            sectionTitles = mapOf("S_EX1" to "Initial pharmacotherapy"),
+            markdown = "=== Section: S_EX1 ===\nAdminister inhaled SABA plus systemic glucocorticoids."
+        )
+        every { medicalDatabaseTools.getTopicTitle("Topic-Exac") } returns "Acute exacerbations of asthma in adults"
+        every { medicalDatabaseTools.getSectionTitle("Topic-Exac", "S_EX1") } returns "Initial pharmacotherapy"
+
+        val decisionClient = DecisionClient(
+            transport = DecisionTransport { reqJson ->
+                val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+                val answers = buildJsonObject {
+                    qs.keys.forEach { k ->
+                        when (k) {
+                            "requires_drug_monograph", "requires_table_data", "needs_drug_monograph", "is_topic_relevant" ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.2); put("confidence", 0.9) })
+                            else -> {
+                                val score = if (k.contains("Topic-Exac") || k.contains("S_EX1")) 2.9 else 0.7
+                                put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
+                            }
+                        }
+                    }
+                }
+                json.encodeToString(JsonObject.serializer(), buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 100) })
+                })
+            }
+        )
+
+        var step = 0
+        executor.executeHandler = { _, _, _ ->
+            step++
+            if (step == 1) {
+                Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"asthma"}""")),
+                    metaInfo = meta
+                )
+            } else {
+                Message.Assistant(parts = listOf(MessagePart.Text("Done.")), metaInfo = meta)
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Give inhaled SABA and systemic glucocorticoids."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "How do I manage an acute asthma exacerbation in the ED?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = decisionClient,
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+        )
+
+        assertEquals("Give inhaled SABA and systemic glucocorticoids.", result.content)
+        coVerify(exactly = 1) { medicalDatabaseTools.searchTopics("asthma exacerbation", 6) }
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicOverview("Topic-Exac") }
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText("Topic-Exac", listOf("S_EX1")) }
+    }
+
+    @Test
+    fun `non-rerank mode auto-appends Summary and Recommendations once per medical topic`() = runTest {
+        val meta = ResponseMetaInfo(
+            timestamp = KoogClock.System.now(),
+            inputTokensCount = 30,
+            outputTokensCount = 10
+        )
+
+        coEvery { medicalDatabaseTools.searchTopics("copd") } returns SearchTopicsResponse(
+            query = "copd",
+            results = listOf(SearchResultTopicItem(id = "1461", title = "COPD exacerbations: Management"))
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview("1461") } returns TopicOverviewResponse(
+            topicId = "1461",
+            title = "COPD exacerbations: Management",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem(id = "H5", title = "Glucocorticoids", level = 1),
+                OutlineSectionItem(id = "H6", title = "Antibiotics", level = 1),
+                OutlineSectionItem(id = "H22", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
+            )
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H5", "H22")) } returns TopicSectionsResponse(
+            topicId = "1461",
+            topicTitle = "COPD exacerbations: Management",
+            sectionTitles = mapOf("H5" to "Glucocorticoids", "H22" to "SUMMARY AND RECOMMENDATIONS"),
+            markdown = "=== Section: H5 ===\nPrednisone 40 mg daily for 5 days.\n\n=== Section: H22 ===\nWe suggest systemic glucocorticoids (Grade 2B)."
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H6")) } returns TopicSectionsResponse(
+            topicId = "1461",
+            topicTitle = "COPD exacerbations: Management",
+            sectionTitles = mapOf("H6" to "Antibiotics"),
+            markdown = "=== Section: H6 ===\nGive antibiotics for purulent sputum."
+        )
+        every { medicalDatabaseTools.getTopicTitle("1461") } returns "COPD exacerbations: Management"
+        every { medicalDatabaseTools.getSectionTitle("1461", "H5") } returns "Glucocorticoids"
+        every { medicalDatabaseTools.getSectionTitle("1461", "H6") } returns "Antibiotics"
+        every { medicalDatabaseTools.getSectionTitle("1461", "H22") } returns "SUMMARY AND RECOMMENDATIONS"
+
+        var step = 0
+        executor.executeHandler = { _, _, _ ->
+            step++
+            when (step) {
+                1 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"copd"}""")),
+                    metaInfo = meta
+                )
+                2 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c2", tool = "getTopicOverview", args = """{"topicId":"1461"}""")),
+                    metaInfo = meta
+                )
+                3 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c3", tool = "getTopicSectionsText", args = """{"topicId":"1461","sectionIds":["H5"]}""")),
+                    metaInfo = meta
+                )
+                4 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c4", tool = "getTopicSectionsText", args = """{"topicId":"1461","sectionIds":["H6"]}""")),
+                    metaInfo = meta
+                )
+                else -> Message.Assistant(parts = listOf(MessagePart.Text("Evidence retrieved.")), metaInfo = meta)
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("We suggest prednisone 40 mg daily for 5 days (Grade 2B)."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "How should I treat a COPD exacerbation?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager
+        )
+
+        assertEquals("We suggest prednisone 40 mg daily for 5 days (Grade 2B).", result.content)
+        // First getTopicSectionsText appended H22; second call fetched only H6 without duplicating H22
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H5", "H22")) }
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H6")) }
+    }
+
+    @Test
+    fun `rerank mode feeds Summary and Recommendations into rankOverviewItems and reuses it in autoPrefetch`() = runTest {
+        val json = AiJsonUtils.json
+        val meta = ResponseMetaInfo(
+            timestamp = KoogClock.System.now(),
+            inputTokensCount = 30,
+            outputTokensCount = 10
+        )
+
+        coEvery { medicalDatabaseTools.getTopicOverview("1461") } returns TopicOverviewResponse(
+            topicId = "1461",
+            title = "COPD exacerbations: Management",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem(id = "H5", title = "Glucocorticoids", level = 1),
+                OutlineSectionItem(id = "H22", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
+            )
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H22")) } returns TopicSectionsResponse(
+            topicId = "1461",
+            topicTitle = "COPD exacerbations: Management",
+            sectionTitles = mapOf("H22" to "SUMMARY AND RECOMMENDATIONS"),
+            markdown = "=== Section: H22 ===\nWe suggest prednisone 40 mg daily for 5 days (See 'Glucocorticoids' above)."
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H5")) } returns TopicSectionsResponse(
+            topicId = "1461",
+            topicTitle = "COPD exacerbations: Management",
+            sectionTitles = mapOf("H5" to "Glucocorticoids"),
+            markdown = "=== Section: H5 ===\nOral prednisone 40 mg daily for 5 days."
+        )
+        every { medicalDatabaseTools.getTopicTitle("1461") } returns "COPD exacerbations: Management"
+        every { medicalDatabaseTools.getSectionTitle("1461", "H5") } returns "Glucocorticoids"
+        every { medicalDatabaseTools.getSectionTitle("1461", "H22") } returns "SUMMARY AND RECOMMENDATIONS"
+
+        var overviewDecisionInput = ""
+        val decisionClient = DecisionClient(
+            transport = DecisionTransport { reqJson ->
+                val root = json.parseToJsonElement(reqJson).jsonObject
+                overviewDecisionInput = (root["input"] as kotlinx.serialization.json.JsonArray).joinToString("\n") {
+                    it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                }
+                val qs = root["questions"]!!.jsonObject
+                val answers = buildJsonObject {
+                    qs.keys.forEach { k ->
+                        when (k) {
+                            "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.95); put("confidence", 0.9) })
+                            "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
+                            else -> {
+                                val score = if (k.contains("H5")) 2.9 else 1.2
+                                put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
+                            }
+                        }
+                    }
+                }
+                json.encodeToString(JsonObject.serializer(), buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 150) })
+                })
+            }
+        )
+
+        var step = 0
+        executor.executeHandler = { _, _, _ ->
+            step++
+            if (step == 1) {
+                Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "getTopicOverview", args = """{"topicId":"1461"}""")),
+                    metaInfo = meta
+                )
+            } else {
+                Message.Assistant(parts = listOf(MessagePart.Text("Done.")), metaInfo = meta)
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Prednisone 40 mg daily for 5 days."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "COPD exacerbation steroid dose?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = decisionClient,
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+        )
+
+        assertEquals("Prednisone 40 mg daily for 5 days.", result.content)
+        assertTrue(overviewDecisionInput.contains("Summary and Recommendations:\nWe suggest prednisone 40 mg daily for 5 days (See 'Glucocorticoids' above)."))
+        // H22 was fetched once for ranking and reused in autoPrefetch without a duplicate SQLite read
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H22")) }
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText("1461", listOf("H5")) }
+        assertTrue(result.topicRefs.any { it.sectionId == "H5" })
+        assertTrue(result.topicRefs.any { it.sectionId == "H22" })
+    }
 }
