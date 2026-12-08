@@ -249,71 +249,35 @@ def create_clinical_agent(
                 return reg_name, reg_tool
         return None
 
-    def _run_and_record_tool(
+    def _serialize_tool_raw(raw: Any) -> str:
+        if hasattr(raw, "model_dump_json"):
+            return raw.model_dump_json()
+        if isinstance(raw, str):
+            return raw
+        try:
+            return json.dumps(raw, ensure_ascii=False)
+        except TypeError:
+            return str(raw)
+
+    def _update_recorded_tool_result(
+        tc: TurnContext,
+        call_idx: int,
+        res_idx: int,
+        updated_json: str,
+    ) -> None:
+        if call_idx >= 0:
+            tc.tool_calls[call_idx].result = updated_json
+        if res_idx >= 0:
+            tc.tool_results[res_idx] = updated_json
+
+    def _record_tool_outcome(
         name: str,
         args: dict[str, Any],
+        raw: Any,
+        result_content: str,
+        success: bool,
         tc: TurnContext,
     ) -> tuple[Any, str, bool, bool]:
-        """Execute a tool call (with deduplication) and record evidence into TurnContext."""
-        args_key = json.dumps(args, sort_keys=True)
-        cached = next(
-            (tc2 for tc2 in tc.tool_calls
-             if tc2.tool_name == name and json.dumps(tc2.arguments, sort_keys=True) == args_key),
-            None,
-        )
-        if cached is not None:
-            return None, cached.result, cached.success, True
-
-        tc.tool_calls.append(
-            ToolCallRecord(
-                tool_name=name,
-                arguments=args,
-                result="",
-                success=True,
-            )
-        )
-
-        tool = tool_map.get(name)
-        if tool is None:
-            tool_entry = _find_tool_by_key(_tool_key(name))
-            if tool_entry is not None:
-                tool = tool_entry[1]
-        if tool is None:
-            result_content = json.dumps({"error": f"Unknown tool: {name}"})
-            success = False
-            raw = None
-        else:
-            success = True
-            try:
-                raw = None
-                if rerank_active and _tool_key(name) == "searchtopics":
-                    import tools as _tools_mod
-                    if (
-                        getattr(tool, "func", None) is getattr(_tools_mod.search_topics, "func", None)
-                        and _tools_mod._db is not None
-                    ):
-                        q_val = str(
-                            args.get("query") or args.get("search_query") or args.get("q")
-                            or args.get("keyword") or args.get("query_text")
-                            or args.get("queryText") or args.get("searchQuery") or ""
-                        ).strip()
-                        raw = _tools_mod.search_topics_pool(q_val, limit=_tools_mod.RERANK_SEARCH_POOL_SIZE)
-                if raw is None:
-                    raw = tool.invoke(args)
-                if hasattr(raw, "model_dump_json"):
-                    result_content = raw.model_dump_json()
-                elif isinstance(raw, str):
-                    result_content = raw
-                else:
-                    try:
-                        result_content = json.dumps(raw)
-                    except TypeError:
-                        result_content = str(raw)
-            except Exception as e:
-                result_content = json.dumps({"error": str(e)})
-                success = False
-                raw = None
-
         raw_dict = _to_dict(raw)
         if success and raw is not None:
             has_error = bool(raw_dict.get("error"))
@@ -325,8 +289,14 @@ def create_clinical_agent(
             if has_error or is_empty_sections:
                 success = False
 
-        tc.tool_calls[-1].success = success
-        tc.tool_calls[-1].result = result_content
+        tc.tool_calls.append(
+            ToolCallRecord(
+                tool_name=name,
+                arguments=args,
+                result=result_content,
+                success=success,
+            )
+        )
         tc.tool_results.append(result_content)
 
         # Track candidate topic titles from searchTopics
@@ -463,6 +433,56 @@ def create_clinical_agent(
 
         return raw, result_content, success, False
 
+    def _run_and_record_tool(
+        name: str,
+        args: dict[str, Any],
+        tc: TurnContext,
+    ) -> tuple[Any, str, bool, bool]:
+        """Execute a tool call (with deduplication) and record evidence into TurnContext."""
+        args_key = json.dumps(args, sort_keys=True)
+        cached = next(
+            (tc2 for tc2 in tc.tool_calls
+             if tc2.tool_name == name and json.dumps(tc2.arguments, sort_keys=True) == args_key),
+            None,
+        )
+        if cached is not None:
+            return None, cached.result, cached.success, True
+
+        tool = tool_map.get(name)
+        if tool is None:
+            tool_entry = _find_tool_by_key(_tool_key(name))
+            if tool_entry is not None:
+                tool = tool_entry[1]
+        if tool is None:
+            result_content = json.dumps({"error": f"Unknown tool: {name}"})
+            success = False
+            raw = None
+        else:
+            success = True
+            try:
+                raw = None
+                if rerank_active and _tool_key(name) == "searchtopics":
+                    import tools as _tools_mod
+                    if (
+                        getattr(tool, "func", None) is getattr(_tools_mod.search_topics, "func", None)
+                        and _tools_mod._db is not None
+                    ):
+                        q_val = str(
+                            args.get("query") or args.get("search_query") or args.get("q")
+                            or args.get("keyword") or args.get("query_text")
+                            or args.get("queryText") or args.get("searchQuery") or ""
+                        ).strip()
+                        raw = _tools_mod.search_topics_pool(q_val, limit=_tools_mod.RERANK_SEARCH_POOL_SIZE)
+                if raw is None:
+                    raw = tool.invoke(args)
+                result_content = _serialize_tool_raw(raw)
+            except Exception as e:
+                result_content = json.dumps({"error": str(e)})
+                success = False
+                raw = None
+
+        return _record_tool_outcome(name, args, raw, result_content, success, tc)
+
     def _build_prefetched_preview(
         sections_md: str,
         tables_md: str,
@@ -551,6 +571,8 @@ def create_clinical_agent(
             else None
         )
         summary_content: Optional[str] = None
+        prefetched_sr_raw: Any = None
+        prefetched_sr_dict: Optional[dict[str, Any]] = None
         if sr_id and not tc.has_fetched_section(topic_id, sr_id):
             sec_tool_entry = _find_tool_by_key("gettopicsectionstext")
             if sec_tool_entry is not None:
@@ -558,7 +580,11 @@ def create_clinical_agent(
                     sr_raw = sec_tool_entry[1].invoke({"topic_id": topic_id, "section_ids": [sr_id]})
                     sr_dict = _to_dict(sr_raw)
                     if not sr_dict.get("error"):
-                        summary_content = str(sr_dict.get("markdown") or "").strip() or None
+                        md = str(sr_dict.get("markdown") or "").strip()
+                        if md:
+                            summary_content = md
+                            prefetched_sr_raw = sr_raw
+                            prefetched_sr_dict = sr_dict
                 except Exception:
                     summary_content = None
 
@@ -601,12 +627,72 @@ def create_clinical_agent(
             if ov_rerank.recommended_section_ids:
                 sec_tool_entry = _find_tool_by_key("gettopicsectionstext")
                 if sec_tool_entry is not None:
-                    sec_name, _ = sec_tool_entry
-                    sec_raw, _, sec_ok, _ = _run_and_record_tool(
-                        sec_name,
-                        {"topic_id": topic_id, "section_ids": ov_rerank.recommended_section_ids},
-                        tc,
-                    )
+                    sec_name, sec_tool = sec_tool_entry
+                    rec_sec_ids = ov_rerank.recommended_section_ids
+                    if sr_id and prefetched_sr_dict is not None and sr_id in rec_sec_ids:
+                        remaining_ids = [sid for sid in rec_sec_ids if sid != sr_id]
+                        if not remaining_ids:
+                            sec_raw, _, sec_ok, _ = _record_tool_outcome(
+                                sec_name,
+                                {"topic_id": topic_id, "section_ids": rec_sec_ids},
+                                prefetched_sr_raw,
+                                _serialize_tool_raw(prefetched_sr_raw),
+                                True,
+                                tc,
+                            )
+                        else:
+                            try:
+                                other_raw = sec_tool.invoke({"topic_id": topic_id, "section_ids": remaining_ids})
+                                other_dict = _to_dict(other_raw)
+                                if other_dict.get("error"):
+                                    sec_raw, _, sec_ok, _ = _record_tool_outcome(
+                                        sec_name,
+                                        {"topic_id": topic_id, "section_ids": rec_sec_ids},
+                                        other_raw,
+                                        _serialize_tool_raw(other_raw),
+                                        False,
+                                        tc,
+                                    )
+                                else:
+                                    merged_titles = dict(other_dict.get("sectionTitles") or other_dict.get("section_titles") or {})
+                                    merged_titles.update(prefetched_sr_dict.get("sectionTitles") or prefetched_sr_dict.get("section_titles") or {})
+                                    merged_md = "\n\n".join(
+                                        part for part in (
+                                            str(other_dict.get("markdown") or "").strip(),
+                                            str(prefetched_sr_dict.get("markdown") or "").strip(),
+                                        ) if part
+                                    )
+                                    merged_dict = {
+                                        "topicId": other_dict.get("topicId") or prefetched_sr_dict.get("topicId") or topic_id,
+                                        "topicTitle": other_dict.get("topicTitle") or prefetched_sr_dict.get("topicTitle") or topic_title,
+                                        "sectionTitles": merged_titles,
+                                        "markdown": merged_md,
+                                        "invalidSections": other_dict.get("invalidSections") or [],
+                                        "omittedSections": other_dict.get("omittedSections") or [],
+                                    }
+                                    sec_raw, _, sec_ok, _ = _record_tool_outcome(
+                                        sec_name,
+                                        {"topic_id": topic_id, "section_ids": rec_sec_ids},
+                                        merged_dict,
+                                        json.dumps(merged_dict, ensure_ascii=False),
+                                        True,
+                                        tc,
+                                    )
+                            except Exception as e:
+                                sec_raw, _, sec_ok, _ = _record_tool_outcome(
+                                    sec_name,
+                                    {"topic_id": topic_id, "section_ids": rec_sec_ids},
+                                    None,
+                                    json.dumps({"error": str(e)}),
+                                    False,
+                                    tc,
+                                )
+                    else:
+                        sec_raw, _, sec_ok, _ = _run_and_record_tool(
+                            sec_name,
+                            {"topic_id": topic_id, "section_ids": rec_sec_ids},
+                            tc,
+                        )
                     if sec_ok and sec_raw is not None:
                         prefetched_sec_md = str(
                             getattr(sec_raw, "markdown", (sec_raw.get("markdown", "") if isinstance(sec_raw, dict) else ""))
@@ -747,10 +833,7 @@ def create_clinical_agent(
                     if isinstance(data, dict) and isinstance(data.get("results"), list) and len(data["results"]) > _tools_mod.DEFAULT_SEARCH_RESULTS:
                         data["results"] = data["results"][:_tools_mod.DEFAULT_SEARCH_RESULTS]
                         trimmed = json.dumps(data, ensure_ascii=False)
-                        if search_call_idx >= 0:
-                            tc.tool_calls[search_call_idx].result = trimmed
-                        if search_res_idx >= 0:
-                            tc.tool_results[search_res_idx] = trimmed
+                        _update_recorded_tool_result(tc, search_call_idx, search_res_idx, trimmed)
                         return trimmed
                 except Exception:
                     pass
@@ -894,10 +977,7 @@ def create_clinical_agent(
                     "needsRelatedTopic": any_needs_related,
                     "dominantRelatedTopicId": dominant_related_id,
                 })
-                if search_call_idx >= 0:
-                    tc.tool_calls[search_call_idx].result = updated_search
-                if search_res_idx >= 0:
-                    tc.tool_results[search_res_idx] = updated_search
+                _update_recorded_tool_result(tc, search_call_idx, search_res_idx, updated_search)
                 return updated_search
 
             else:
@@ -913,10 +993,7 @@ def create_clinical_agent(
                     "requiresDrugMonograph": rerank.requires_drug_monograph,
                     "requiresTableData": rerank.requires_table_data,
                 })
-                if search_call_idx >= 0:
-                    tc.tool_calls[search_call_idx].result = updated_search
-                if search_res_idx >= 0:
-                    tc.tool_results[search_res_idx] = updated_search
+                _update_recorded_tool_result(tc, search_call_idx, search_res_idx, updated_search)
                 return updated_search
 
         elif t_key == "gettopicoverview":

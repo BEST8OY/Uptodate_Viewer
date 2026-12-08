@@ -514,8 +514,108 @@ class ClinicalOrchestrator(
         val graphicCache = java.util.concurrent.ConcurrentHashMap<String, ToolExecutionOutcome>()
         val sectionCache = java.util.concurrent.ConcurrentHashMap<String, ToolExecutionOutcome>()
         val summaryRecSectionByTopic = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val summaryRecResponseByTopic = java.util.concurrent.ConcurrentHashMap<String, TopicSectionsResponse>()
         val drugTopicIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         val tableDataTopicIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    }
+
+    private fun sectionCacheKey(topicId: String, sectionIds: List<String>): String =
+        "$topicId:${sectionIds.sorted().joinToString(",")}"
+
+    private fun indexOverviewMetadata(
+        topicId: String,
+        resp: com.clinref.app.data.TopicOverviewResponse,
+        cache: TurnToolCache
+    ): String? {
+        val isCalc = resp.topicType.equals("calc", ignoreCase = true)
+        val isDrug = resp.topicType.equals("drug", ignoreCase = true)
+        if (isDrug) {
+            cache.drugTopicIds.add(topicId)
+            return null
+        }
+        if (isCalc) return null
+        return resp.sections.firstOrNull { DecisionGates.isSummaryAndRecommendationsTitle(it.title) }
+            ?.id
+            ?.takeIf { it.isNotBlank() }
+            ?.also { cache.summaryRecSectionByTopic[topicId] = it }
+    }
+
+    private fun fetchSectionsReusingCachedSr(
+        topicId: String,
+        sectionIds: List<String>,
+        cache: TurnToolCache?
+    ): TopicSectionsResponse {
+        val srId = cache?.summaryRecSectionByTopic?.get(topicId)
+        val cachedSr = cache?.summaryRecResponseByTopic?.get(topicId)
+        if (srId != null && cachedSr != null && srId in sectionIds) {
+            val remainingIds = sectionIds.filter { it != srId }
+            if (remainingIds.isEmpty()) {
+                return cachedSr
+            }
+            val otherResp = medicalDatabaseTools.getTopicSectionsText(topicId, remainingIds)
+            if (!otherResp.error.isNullOrBlank()) {
+                return otherResp
+            }
+            return TopicSectionsResponse(
+                topicId = otherResp.topicId.ifBlank { cachedSr.topicId },
+                topicTitle = otherResp.topicTitle.ifBlank { cachedSr.topicTitle },
+                sectionTitles = otherResp.sectionTitles + cachedSr.sectionTitles,
+                markdown = listOf(otherResp.markdown, cachedSr.markdown)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n"),
+                invalidSections = otherResp.invalidSections,
+                omittedSections = otherResp.omittedSections
+            )
+        }
+        return medicalDatabaseTools.getTopicSectionsText(topicId, sectionIds)
+    }
+
+    private fun fetchAndCacheSections(
+        topicId: String,
+        sectionIds: List<String>,
+        cache: TurnToolCache
+    ): ToolExecutionOutcome {
+        val resp = fetchSectionsReusingCachedSr(topicId, sectionIds, cache)
+        val encoded = json.encodeToString(resp)
+        val hasError = !resp.error.isNullOrBlank()
+        val isEmptyResult = resp.markdown.isBlank()
+        val isEvidenceProducer = resp.markdown.isNotBlank()
+        val outcome = ToolExecutionOutcome(
+            resultJson = encoded,
+            canonicalTool = "getTopicSectionsText",
+            didPrefetch = false,
+            hasError = hasError,
+            isEmptyResult = isEmptyResult,
+            isEvidenceProducer = isEvidenceProducer
+        )
+        if (!hasError) {
+            cache.sectionCache[sectionCacheKey(topicId, sectionIds)] = outcome
+        }
+        return outcome
+    }
+
+    private fun fetchAndCacheGraphic(
+        graphicId: String,
+        cleanGid: String,
+        cache: TurnToolCache
+    ): ToolExecutionOutcome {
+        val resp = medicalDatabaseTools.getGraphicContent(graphicId)
+        val encoded = json.encodeToString(resp)
+        val hasError = !resp.error.isNullOrBlank()
+        val isEmptyResult = resp.markdown.isBlank()
+        val isEvidenceProducer = resp.markdown.isNotBlank()
+        val outcome = ToolExecutionOutcome(
+            resultJson = encoded,
+            canonicalTool = "getGraphicContent",
+            didPrefetch = false,
+            hasError = hasError,
+            isEmptyResult = isEmptyResult,
+            isEvidenceProducer = isEvidenceProducer
+        )
+        if (!hasError) {
+            cache.graphicCache[cleanGid] = outcome
+        }
+        return outcome
     }
 
     private suspend fun executeSingleTool(
@@ -746,14 +846,7 @@ class ClinicalOrchestrator(
                         hasError = !resp.error.isNullOrBlank()
                         if (!hasError) {
                             inspectedTopicIds = setOf(topicId)
-                            if (resp.topicType.equals("drug", ignoreCase = true)) {
-                                cache.drugTopicIds.add(topicId)
-                            } else if (!resp.topicType.equals("calc", ignoreCase = true)) {
-                                resp.sections.firstOrNull { DecisionGates.isSummaryAndRecommendationsTitle(it.title) }
-                                    ?.id
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?.let { srId -> cache.summaryRecSectionByTopic[topicId] = srId }
-                            }
+                            indexOverviewMetadata(topicId, resp, cache)
                         }
 
                         val finalJson = if (resp.error.isNullOrBlank() &&
@@ -823,13 +916,10 @@ class ClinicalOrchestrator(
                     if (shouldAppendSummaryRec) {
                         effectiveArgs = buildPrefetchSectionsArgs(topicId, sectionIds)
                     }
-                    val cacheKey = "$topicId:${sectionIds.sorted().joinToString(",")}"
+                    val cacheKey = sectionCacheKey(topicId, sectionIds)
                     val cached = cache.sectionCache[cacheKey]
-                    if (cached != null) {
-                        hasError = cached.hasError
-                        isEmptyResult = cached.isEmptyResult
-                        isEvidenceProducer = cached.isEvidenceProducer
-                        cached.resultJson
+                    val outcome = if (cached != null) {
+                        cached
                     } else if (sectionIds.isNotEmpty() && sectionIds.all { accumulator.hasFetchedSection(topicId, it) }) {
                         val fetchedForTopic = accumulator.getFetchedSections().filter { it.topicId == topicId }
                         val matchingSections = sectionIds.mapNotNull { sid ->
@@ -845,64 +935,32 @@ class ClinicalOrchestrator(
                                 markdown = md
                             )
                             val encoded = json.encodeToString(resp)
-                            hasError = false
-                            isEmptyResult = md.isBlank()
-                            isEvidenceProducer = md.isNotBlank()
-                            cache.sectionCache[cacheKey] = ToolExecutionOutcome(
+                            val isEmpty = md.isBlank()
+                            ToolExecutionOutcome(
                                 resultJson = encoded,
                                 canonicalTool = "getTopicSectionsText",
                                 didPrefetch = false,
                                 hasError = false,
-                                isEmptyResult = isEmptyResult,
-                                isEvidenceProducer = isEvidenceProducer
-                            )
-                            encoded
+                                isEmptyResult = isEmpty,
+                                isEvidenceProducer = md.isNotBlank()
+                            ).also { cache.sectionCache[cacheKey] = it }
                         } else {
-                            val resp = medicalDatabaseTools.getTopicSectionsText(topicId, sectionIds)
-                            val encoded = json.encodeToString(resp)
-                            hasError = !resp.error.isNullOrBlank()
-                            isEmptyResult = resp.markdown.isBlank()
-                            isEvidenceProducer = resp.markdown.isNotBlank()
-                            if (resp.error.isNullOrBlank()) {
-                                cache.sectionCache[cacheKey] = ToolExecutionOutcome(
-                                    resultJson = encoded,
-                                    canonicalTool = "getTopicSectionsText",
-                                    didPrefetch = false,
-                                    hasError = hasError,
-                                    isEmptyResult = isEmptyResult,
-                                    isEvidenceProducer = isEvidenceProducer
-                                )
-                            }
-                            encoded
+                            fetchAndCacheSections(topicId, sectionIds, cache)
                         }
                     } else {
-                        val resp = medicalDatabaseTools.getTopicSectionsText(topicId, sectionIds)
-                        val encoded = json.encodeToString(resp)
-                        hasError = !resp.error.isNullOrBlank()
-                        isEmptyResult = resp.markdown.isBlank()
-                        isEvidenceProducer = resp.markdown.isNotBlank()
-                        if (resp.error.isNullOrBlank()) {
-                            cache.sectionCache[cacheKey] = ToolExecutionOutcome(
-                                resultJson = encoded,
-                                canonicalTool = "getTopicSectionsText",
-                                didPrefetch = false,
-                                hasError = hasError,
-                                isEmptyResult = isEmptyResult,
-                                isEvidenceProducer = isEvidenceProducer
-                            )
-                        }
-                        encoded
+                        fetchAndCacheSections(topicId, sectionIds, cache)
                     }
+                    hasError = outcome.hasError
+                    isEmptyResult = outcome.isEmptyResult
+                    isEvidenceProducer = outcome.isEvidenceProducer
+                    outcome.resultJson
                 }
                 "getGraphicContent" -> {
                     val graphicId = extractGraphicIdArg(effectiveArgs)
                     val cleanGid = AiJsonUtils.cleanGraphicId(graphicId)
                     val cached = cache.graphicCache[cleanGid]
-                    if (cached != null) {
-                        hasError = cached.hasError
-                        isEmptyResult = cached.isEmptyResult
-                        isEvidenceProducer = cached.isEvidenceProducer
-                        cached.resultJson
+                    val outcome = if (cached != null) {
+                        cached
                     } else if (accumulator.hasFetchedGraphic(cleanGid)) {
                         val matchingGraphic = accumulator.getFetchedGraphics().firstOrNull { it.graphicId == cleanGid }
                         if (matchingGraphic != null && matchingGraphic.markdown.isNotBlank()) {
@@ -912,54 +970,24 @@ class ClinicalOrchestrator(
                                 markdown = matchingGraphic.markdown
                             )
                             val encoded = json.encodeToString(resp)
-                            hasError = false
-                            isEmptyResult = false
-                            isEvidenceProducer = true
-                            cache.graphicCache[cleanGid] = ToolExecutionOutcome(
+                            ToolExecutionOutcome(
                                 resultJson = encoded,
                                 canonicalTool = "getGraphicContent",
                                 didPrefetch = false,
                                 hasError = false,
                                 isEmptyResult = false,
                                 isEvidenceProducer = true
-                            )
-                            encoded
+                            ).also { cache.graphicCache[cleanGid] = it }
                         } else {
-                            val resp = medicalDatabaseTools.getGraphicContent(graphicId)
-                            val encoded = json.encodeToString(resp)
-                            hasError = !resp.error.isNullOrBlank()
-                            isEmptyResult = resp.markdown.isBlank()
-                            isEvidenceProducer = resp.markdown.isNotBlank()
-                            if (resp.error.isNullOrBlank()) {
-                                cache.graphicCache[cleanGid] = ToolExecutionOutcome(
-                                    resultJson = encoded,
-                                    canonicalTool = "getGraphicContent",
-                                    didPrefetch = false,
-                                    hasError = hasError,
-                                    isEmptyResult = isEmptyResult,
-                                    isEvidenceProducer = isEvidenceProducer
-                                )
-                            }
-                            encoded
+                            fetchAndCacheGraphic(graphicId, cleanGid, cache)
                         }
                     } else {
-                        val resp = medicalDatabaseTools.getGraphicContent(graphicId)
-                        val encoded = json.encodeToString(resp)
-                        hasError = !resp.error.isNullOrBlank()
-                        isEmptyResult = resp.markdown.isBlank()
-                        isEvidenceProducer = resp.markdown.isNotBlank()
-                        if (resp.error.isNullOrBlank()) {
-                            cache.graphicCache[cleanGid] = ToolExecutionOutcome(
-                                resultJson = encoded,
-                                canonicalTool = "getGraphicContent",
-                                didPrefetch = false,
-                                hasError = hasError,
-                                isEmptyResult = isEmptyResult,
-                                isEvidenceProducer = isEvidenceProducer
-                            )
-                        }
-                        encoded
+                        fetchAndCacheGraphic(graphicId, cleanGid, cache)
                     }
+                    hasError = outcome.hasError
+                    isEmptyResult = outcome.isEmptyResult
+                    isEvidenceProducer = outcome.isEvidenceProducer
+                    outcome.resultJson
                 }
                 else -> {
                     hasError = true
@@ -1170,21 +1198,12 @@ class ClinicalOrchestrator(
     ): OverviewProcessingResult {
         val isCalc = resp.topicType.equals("calc", ignoreCase = true)
         val isDrug = resp.topicType.equals("drug", ignoreCase = true)
-        if (isDrug) {
-            cache.drugTopicIds.add(topicId)
-        }
-        val srId = if (!isCalc && !isDrug) {
-            resp.sections.firstOrNull { DecisionGates.isSummaryAndRecommendationsTitle(it.title) }
-                ?.id
-                ?.takeIf { it.isNotBlank() }
-                ?.also { cache.summaryRecSectionByTopic[topicId] = it }
-        } else {
-            null
-        }
+        val srId = indexOverviewMetadata(topicId, resp, cache)
         val prefetchedSrResp = if (srId != null && !accumulator.hasFetchedSection(topicId, srId)) {
             try {
                 medicalDatabaseTools.getTopicSectionsText(topicId, listOf(srId))
                     .takeIf { it.error.isNullOrBlank() && it.markdown.isNotBlank() }
+                    ?.also { cache.summaryRecResponseByTopic[topicId] = it }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1231,9 +1250,7 @@ class ClinicalOrchestrator(
                 topicId = topicId,
                 rerank = rerank,
                 accumulator = accumulator,
-                cache = cache,
-                prefetchedSrId = srId,
-                prefetchedSrResp = prefetchedSrResp
+                cache = cache
             ).also { outcome ->
                 if (!outcome.didPrefetch) {
                     prefetchBudget?.release(topicId)
@@ -1297,9 +1314,7 @@ class ClinicalOrchestrator(
         topicId: String,
         rerank: OverviewRerankResult,
         accumulator: TurnContextAccumulator,
-        cache: TurnToolCache? = null,
-        prefetchedSrId: String? = null,
-        prefetchedSrResp: TopicSectionsResponse? = null
+        cache: TurnToolCache? = null
     ): AutoPrefetchOutcome {
         val recSecIds = rerank.recommendedSectionIds.filter { sid ->
             sid.isNotBlank() && !accumulator.hasFetchedSection(topicId, sid)
@@ -1319,30 +1334,7 @@ class ClinicalOrchestrator(
             val secDeferred = if (recSecIds.isNotEmpty()) {
                 async {
                     val args = buildPrefetchSectionsArgs(topicId, recSecIds)
-                    val resp = if (prefetchedSrId != null && prefetchedSrResp != null && prefetchedSrId in recSecIds) {
-                        val remainingIds = recSecIds.filter { it != prefetchedSrId }
-                        if (remainingIds.isEmpty()) {
-                            prefetchedSrResp
-                        } else {
-                            val otherResp = medicalDatabaseTools.getTopicSectionsText(topicId, remainingIds)
-                            if (!otherResp.error.isNullOrBlank()) {
-                                otherResp
-                            } else {
-                                TopicSectionsResponse(
-                                    topicId = otherResp.topicId.ifBlank { prefetchedSrResp.topicId },
-                                    topicTitle = otherResp.topicTitle.ifBlank { prefetchedSrResp.topicTitle },
-                                    sectionTitles = otherResp.sectionTitles + prefetchedSrResp.sectionTitles,
-                                    markdown = listOf(otherResp.markdown, prefetchedSrResp.markdown)
-                                        .filter { it.isNotBlank() }
-                                        .joinToString("\n\n"),
-                                    invalidSections = otherResp.invalidSections,
-                                    omittedSections = otherResp.omittedSections
-                                )
-                            }
-                        }
-                    } else {
-                        medicalDatabaseTools.getTopicSectionsText(topicId, recSecIds)
-                    }
+                    val resp = fetchSectionsReusingCachedSr(topicId, recSecIds, cache)
                     val encoded = json.encodeToString(resp)
                     args to (resp to encoded)
                 }
@@ -1363,7 +1355,7 @@ class ClinicalOrchestrator(
                 if (resp.error.isNullOrBlank() && resp.markdown.isNotBlank()) {
                     sectionsMd = resp.markdown
                     if (cache != null) {
-                        val cacheKey = "$topicId:${recSecIds.sorted().joinToString(",")}"
+                        val cacheKey = sectionCacheKey(topicId, recSecIds)
                         cache.sectionCache[cacheKey] = ToolExecutionOutcome(
                             resultJson = encoded,
                             canonicalTool = "getTopicSectionsText",

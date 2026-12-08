@@ -600,4 +600,99 @@ class DecisionGatesTest {
         assertTrue(capturedInput.contains("Summary and Recommendations:\nWe suggest systemic glucocorticoids (See 'Glucocorticoids' above)."))
         assertFalse(capturedInput.contains("=== Section: H_SR ==="))
     }
+
+    @Test
+    fun `rankOverviewItems keeps top 8 non-summary sections plus Summary and Recommendations even when S&R ranks first`() = runTest {
+        val transport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when (k) {
+                        "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.95); put("confidence", 0.9) })
+                        "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
+                        else -> {
+                            // Summary & Recommendations scores highest (3.0); 10 body sections also pass >= 1.8
+                            val score = if (k.contains("H_SR")) 3.0 else 2.5
+                            put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
+                        }
+                    }
+                }
+            }
+            json.encodeToString(
+                JsonObject.serializer(),
+                buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 100) })
+                }
+            )
+        }
+
+        val sections = listOf(OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)) +
+            (1..10).map { idx -> OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1) }
+
+        val overview = TopicOverviewResponse(
+            topicId = "Med-2",
+            title = "Medical Topic",
+            topicType = "medical",
+            sections = sections
+        )
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "Management?",
+            patientProfileText = "",
+            overview = overview
+        )
+
+        assertTrue(res.ok)
+        assertEquals(9, res.recommendedSectionIds.size)
+        assertEquals((1..8).map { "H$it" } + "H_SR", res.recommendedSectionIds)
+    }
+
+    @Test
+    fun `rankOverviewItems still returns Summary and Recommendations when it is the only passing section`() = runTest {
+        val transport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when (k) {
+                        "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.90); put("confidence", 0.9) })
+                        "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
+                        else -> {
+                            val score = if (k.contains("H_SR")) 2.4 else 0.7
+                            put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
+                        }
+                    }
+                }
+            }
+            json.encodeToString(
+                JsonObject.serializer(),
+                buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 100) })
+                }
+            )
+        }
+
+        val sections = listOf(
+            OutlineSectionItem(id = "H1", title = "Body Section 1", level = 1),
+            OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
+        )
+        val overview = TopicOverviewResponse(
+            topicId = "Med-3",
+            title = "Medical Topic",
+            topicType = "medical",
+            sections = sections
+        )
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "Management?",
+            patientProfileText = "",
+            overview = overview
+        )
+
+        assertTrue(res.ok)
+        assertEquals(listOf("H_SR"), res.recommendedSectionIds)
+    }
 }

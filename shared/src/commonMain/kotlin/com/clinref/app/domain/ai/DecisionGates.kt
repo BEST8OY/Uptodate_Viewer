@@ -463,8 +463,21 @@ object DecisionGates {
             )
             .map { it.id }
 
-        val deduplicatedPassing = filterSubsumedSections(sectionsPassing, overview.sections)
+        val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50) {
+            rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
+        } else {
+            null
+        }
+        val sectionsPassingWithoutSr = if (summaryRecItem != null) {
+            sectionsPassing.filter { it != summaryRecItem.id }
+        } else {
+            sectionsPassing
+        }
+        val deduplicatedPassing = filterSubsumedSections(sectionsPassingWithoutSr, overview.sections)
             .take(config.topKSections)
+            .ifEmpty {
+                filterSubsumedSections(sectionsPassing, overview.sections).take(config.topKSections)
+            }
 
         val baseRecommendedSectionIds = if (deduplicatedPassing.isNotEmpty()) {
             deduplicatedPassing
@@ -475,13 +488,9 @@ object DecisionGates {
             emptyList()
         }
 
-        val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50 && baseRecommendedSectionIds.isNotEmpty()) {
-            rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
-        } else {
-            null
-        }
         val recommendedSectionIds = if (
             summaryRecItem != null &&
+            baseRecommendedSectionIds.isNotEmpty() &&
             summaryRecItem.id !in baseRecommendedSectionIds &&
             (summaryRecItem.score >= 0.8 || rankedSections.any { it.score >= 1.0 })
         ) {

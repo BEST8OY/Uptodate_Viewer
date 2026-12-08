@@ -1077,6 +1077,63 @@ def test_rank_search_candidates_no_low_score_fallback_and_summary_recs_plus_one(
     assert ov_res.recommended_section_ids[-1] == "H_SR"
 
 
+def test_rank_overview_items_keeps_top_k_non_sr_plus_sr_when_sr_ranks_first():
+    def ov_handler(call):
+        ans = {
+            "is_topic_relevant": _noul(0.95),
+            "needs_drug_monograph": _noul(0.10),
+        }
+        for k, q in call["questions"].items():
+            if k in ans:
+                continue
+            ans[k] = _score(3.0 if "summary and recommendations" in q["instructions"].lower() else 2.5)
+        return _resp(ans)
+
+    sections = [{"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1}]
+    sections.extend({"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 11))
+    ov_res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(ov_handler)),
+        "Treatment?",
+        topic_id="101",
+        topic_title="Disease Y",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert len(ov_res.recommended_section_ids) == 9
+    assert ov_res.recommended_section_ids == [f"H{i}" for i in range(1, 9)] + ["H_SR"]
+
+
+def test_rank_overview_items_returns_sr_when_only_sr_passes_threshold():
+    def ov_handler(call):
+        ans = {
+            "is_topic_relevant": _noul(0.90),
+            "needs_drug_monograph": _noul(0.10),
+        }
+        for k, q in call["questions"].items():
+            if k in ans:
+                continue
+            ans[k] = _score(2.4 if "summary and recommendations" in q["instructions"].lower() else 0.7)
+        return _resp(ans)
+
+    sections = [
+        {"id": "H1", "title": "Body 1", "level": 1},
+        {"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1},
+    ]
+    ov_res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(ov_handler)),
+        "Treatment?",
+        topic_id="102",
+        topic_title="Disease Z",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert ov_res.recommended_section_ids == ["H_SR"]
+
+
 def test_non_rerank_agent_auto_appends_summary_and_recommendations():
     db = ClinRefDatabase(db_dir=DB_DIR)
     try:

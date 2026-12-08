@@ -531,7 +531,20 @@ def rank_overview_items(
     rel_ans = batch.get_noul("is_topic_relevant")
     is_topic_relevant = rel_ans.noul if rel_ans else 1.0
 
-    dedup_passing = filter_subsumed_sections(sections_passing, sections)[: cfg.top_k_sections]
+    sr_item = (
+        next((item for item in sec_scores if is_summary_and_recommendations_title(item.title)), None)
+        if (not is_drug_topic and is_topic_relevant >= 0.50)
+        else None
+    )
+    sections_passing_without_sr = (
+        [sid for sid in sections_passing if sid != sr_item.id]
+        if sr_item is not None
+        else sections_passing
+    )
+    dedup_passing = (
+        filter_subsumed_sections(sections_passing_without_sr, sections)[: cfg.top_k_sections]
+        or filter_subsumed_sections(sections_passing, sections)[: cfg.top_k_sections]
+    )
     if dedup_passing:
         base_rec_sections = dedup_passing
     elif is_topic_relevant >= 0.35 and sec_scores and sec_scores[0].score >= 1.0 and sec_scores[0].confidence >= 0.50:
@@ -540,13 +553,9 @@ def rank_overview_items(
     else:
         base_rec_sections = []
 
-    sr_item = (
-        next((item for item in sec_scores if is_summary_and_recommendations_title(item.title)), None)
-        if (not is_drug_topic and is_topic_relevant >= 0.50 and base_rec_sections)
-        else None
-    )
     if (
         sr_item is not None
+        and base_rec_sections
         and sr_item.id not in base_rec_sections
         and (sr_item.score >= 0.8 or any(s.score >= 1.0 for s in sec_scores))
     ):
