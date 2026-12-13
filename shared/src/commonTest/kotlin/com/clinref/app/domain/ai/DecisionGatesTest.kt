@@ -726,15 +726,90 @@ class DecisionGatesTest {
             query = "fiber foods",
             candidates = listOf(SearchResultTopicItem("2636", "Management of chronic constipation in adults")),
             matchedSections = listOf(
-                MatchedSectionHint("2636", "Management of chronic constipation in adults", "H3894129084", "High-fiber foods")
+                MatchedSectionHint(
+                    topicId = "2636",
+                    topicTitle = "Management of chronic constipation in adults",
+                    sectionId = "H3894129084",
+                    heading = "High-fiber foods",
+                    snippet = "Prunes provide 12.4 g of fiber per cup"
+                )
             ),
             matchedTables = listOf(
-                MatchedTableHint("122822", "Amount of fiber in different foods", "2636", "Management of chronic constipation in adults")
+                MatchedTableHint(
+                    graphicId = "122822",
+                    title = "Amount of fiber in different foods",
+                    parentTopicId = "2636",
+                    parentTopicTitle = "Management of chronic constipation in adults",
+                    snippet = "Apple with skin 4.4 g; Raspberries 8.0 g"
+                )
             )
         )
 
         assertTrue(res.ok)
         assertTrue(capturedPrompt.contains("table [122822] Amount of fiber in different foods"))
         assertTrue(capturedPrompt.contains("section [H3894129084] High-fiber foods"))
+        assertTrue(capturedPrompt.contains("Prunes provide 12.4 g"))
+        assertTrue(capturedPrompt.contains("Apple with skin 4.4 g"))
+    }
+
+    @Test
+    fun `rankOverviewItems surfaces FTS matchedSections and matchedTables hints inside topic prompt`() = runTest {
+        var capturedPrompt = ""
+        val transport = DecisionTransport { reqJson ->
+            capturedPrompt = reqJson
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when (k) {
+                        "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.90); put("confidence", 0.9) })
+                        "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
+                        "needs_additional_source" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.15); put("confidence", 0.9) })
+                        else -> put(k, buildJsonObject { put("type", "score"); put("score", 2.5); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+
+        val overview = TopicOverviewResponse(
+            topicId = "16659",
+            title = "Patient education: Taking medicines during pregnancy (The Basics)",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem(id = "H6761904", title = "What can I take to treat constipation?", level = 1)
+            ),
+            graphics = listOf(
+                OutlineGraphicItem(id = "52349", title = "Fiber in foods PI", isTable = true)
+            )
+        )
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "What fiber-containing foods help constipation in pregnancy?",
+            patientProfileText = "",
+            overview = overview,
+            matchedSections = listOf(
+                MatchedSectionHint(
+                    topicId = "16659",
+                    topicTitle = "Patient education: Taking medicines during pregnancy (The Basics)",
+                    sectionId = "H6761904",
+                    heading = "What can I take to treat constipation?",
+                    snippet = "First, try adding more fiber to your diet (table 1)."
+                )
+            ),
+            matchedTables = listOf(
+                MatchedTableHint(
+                    graphicId = "52349",
+                    title = "Amount of fiber in different foods",
+                    parentTopicId = "16659",
+                    snippet = "Prunes | 1 cup | 12.4 g"
+                )
+            )
+        )
+
+        assertTrue(res.ok)
+        assertTrue(capturedPrompt.contains("FTS Query Matches Inside This Topic:"))
+        assertTrue(capturedPrompt.contains("[FTS match: \\\"First, try adding more fiber"))
+        assertTrue(capturedPrompt.contains("[FTS match: \\\"Prunes | 1 cup | 12.4 g"))
     }
 }

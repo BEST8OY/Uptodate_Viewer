@@ -170,6 +170,21 @@ class MedicalDatabaseTools(
         return outlineCache.getOrPut(topicId) { parseOutlineSections(outlineHtml) }
     }
 
+    private fun resolveSearchOutcome(query: String): SearchRepositoryOutcome {
+        val detailed = searchRepository.searchTopicsWithMeta(query)
+        val isUnstubbedMockOutcome = detailed.results.isEmpty() && detailed.effectiveQuery.isBlank()
+        return if (isUnstubbedMockOutcome || detailed.matchType == SearchDao.SearchMatchType.UNSET) {
+            val legacy = searchRepository.searchTopics(query)
+            SearchRepositoryOutcome(
+                results = legacy,
+                matchType = if (legacy.isNotEmpty()) SearchDao.SearchMatchType.EXACT else SearchDao.SearchMatchType.EMPTY,
+                effectiveQuery = query
+            )
+        } else {
+            detailed
+        }
+    }
+
     fun searchTopics(query: String): SearchTopicsResponse =
         searchTopics(query, DEFAULT_SEARCH_RESULTS)
 
@@ -180,18 +195,7 @@ class MedicalDatabaseTools(
             return SearchTopicsResponse()
         }
 
-        val detailed = searchRepository.searchTopicsWithMeta(cleanQuery)
-        val isUnstubbedMockOutcome = detailed.results.isEmpty() && detailed.effectiveQuery.isBlank()
-        val outcome = if (isUnstubbedMockOutcome || detailed.matchType == SearchDao.SearchMatchType.UNSET) {
-            val legacy = searchRepository.searchTopics(cleanQuery)
-            SearchRepositoryOutcome(
-                results = legacy,
-                matchType = if (legacy.isNotEmpty()) SearchDao.SearchMatchType.EXACT else SearchDao.SearchMatchType.EMPTY,
-                effectiveQuery = cleanQuery
-            )
-        } else {
-            detailed
-        }
+        val outcome = resolveSearchOutcome(cleanQuery)
 
         val results = formatSearchResults(outcome.results).take(effectiveLimit)
         if (results.isNotEmpty()) {
@@ -248,7 +252,8 @@ class MedicalDatabaseTools(
         // No direct hit: consult the typeahead vocabulary once, then retry its best terms.
         val suggestions = searchRepository.getSuggestions(cleanQuery).distinct().take(MAX_REFINE_SUGGESTIONS)
         for (suggestion in suggestions.take(MAX_REFINE_RETRIES)) {
-            val retry = formatSearchResults(searchRepository.searchTopics(suggestion)).take(effectiveLimit)
+            val retryRaw = resolveSearchOutcome(suggestion)
+            val retry = formatSearchResults(retryRaw.results).take(effectiveLimit)
             if (retry.isNotEmpty()) {
                 return SearchTopicsResponse(
                     query = suggestion,
@@ -257,7 +262,9 @@ class MedicalDatabaseTools(
                     message = "Auto-refined from '$cleanQuery' to '$suggestion'.",
                     autoRefined = true,
                     refinedQuery = suggestion,
-                    matchType = "auto_refined"
+                    matchType = "auto_refined",
+                    matchedSections = retryRaw.matchedSections,
+                    matchedTables = retryRaw.matchedTables
                 )
             }
         }

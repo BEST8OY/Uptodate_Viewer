@@ -345,4 +345,53 @@ class SearchDaoTest {
             ftsDb.close()
         }
     }
+
+    @Test
+    fun `fts5 resolves query-matching parent for shared table and preserves high raw BM25 basics section`() {
+        val ftsDb = createInMemoryFtsDb()
+        try {
+            insertTopic("83135", "Anal fissure: Medical management")
+            insertTopic("16659", "Patient education: Taking medicines during pregnancy (The Basics)")
+            insertTopic("112420", "Prenatal care: Patient education and safety")
+
+            insertFtsDoc(
+                ftsDb, 1L, 1, "112420", "H3652078498", "medical_review",
+                "Prenatal care: Patient education and safety",
+                "Constipation",
+                "Increasing dietary fiber and fluids is the preferred treatment for constipation in pregnancy."
+            )
+            insertFtsDoc(
+                ftsDb, 2L, 1, "16659", "H6761904", "medical_basics",
+                "Patient education: Taking medicines during pregnancy (The Basics)",
+                "What can I take to treat constipation?",
+                "First, try adding more fiber to your diet for constipation during pregnancy."
+            )
+            insertFtsDoc(
+                ftsDb, 3L, 2, "52349", null, "graphic_table",
+                "Amount of fiber in different foods",
+                "Amount of fiber in different foods",
+                "Prunes | 1 cup | 12.4 g | fiber constipation pregnancy"
+            )
+            ftsDb.useExecute(
+                "INSERT INTO graphic_topics (graphic_id, topic_id, table_label, topic_subtype) VALUES ('52349', '83135', 'table 1', 'medical_review')"
+            )
+            ftsDb.useExecute(
+                "INSERT INTO graphic_topics (graphic_id, topic_id, table_label, topic_subtype) VALUES ('52349', '16659', 'table 1', 'medical_basics')"
+            )
+
+            val dbManager = mockk<DatabaseManager>(relaxed = true)
+            every { dbManager.getUnidexDb() } returns unidexDb
+            every { dbManager.getAssetsDb() } returns assetsDb
+            every { dbManager.hasFtsDb() } returns true
+            every { dbManager.getFtsDbOrNull() } returns ftsDb
+            val hybridDao = SearchDao(dbManager)
+
+            val outcome = hybridDao.searchTopicsDetailed("fiber constipation pregnancy")
+            assertTrue(outcome.matchedSections.any { it.topicId == "16659" && it.sectionId == "H6761904" })
+            val tableHint = outcome.matchedTables.firstOrNull { it.graphicId == "52349" }
+            assertEquals("16659", tableHint?.parentTopicId)
+        } finally {
+            ftsDb.close()
+        }
+    }
 }

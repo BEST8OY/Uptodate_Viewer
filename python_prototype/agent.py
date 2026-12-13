@@ -615,6 +615,8 @@ def create_clinical_agent(
                 except Exception:
                     summary_content = None
 
+        fts_sec_by_topic = telemetry.get("fts_matched_sections_by_topic") or {}
+        fts_tbl_by_topic = telemetry.get("fts_matched_tables_by_topic") or {}
         ov_rerank = rank_overview_items(
             decision_client,
             user_question,
@@ -628,6 +630,8 @@ def create_clinical_agent(
             config=dec_cfg,
             search_requires_table_data=search_requires_table_data,
             summary_content=summary_content,
+            matched_sections=fts_sec_by_topic.get(topic_id),
+            matched_tables=fts_tbl_by_topic.get(topic_id),
         )
 
         excluded_related = set(already_chained_ids or set()) | set(inspected_ids) | set(tc.outline_sections.keys())
@@ -817,6 +821,13 @@ def create_clinical_agent(
             match_type = str(raw_dict.get("matchType") or raw_dict.get("match_type") or "").strip()
             query_str = str(args.get("query") or args.get("search_query") or "").strip()
 
+            matched_secs = [
+                _to_dict(s) for s in (raw_dict.get("matchedSections") or raw_dict.get("matched_sections") or [])
+            ]
+            matched_tbls = [
+                _to_dict(t) for t in (raw_dict.get("matchedTables") or raw_dict.get("matched_tables") or [])
+            ]
+
             # Expand candidate pool using curated refine_with suggestions for broad or anchor_fallback queries
             if refine_with and (match_type == "anchor_fallback" or len(query_str.split()) <= 3):
                 seen_ids = {
@@ -824,6 +835,11 @@ def create_clinical_agent(
                     for item in raw_results
                     if str(_to_dict(item).get("id") or "").strip()
                 }
+                seen_sec_keys = {
+                    (str(s.get("topicId") or s.get("topic_id") or "").strip(), str(s.get("sectionId") or s.get("section_id") or "").strip())
+                    for s in matched_secs
+                }
+                seen_tbl_ids = {str(t.get("graphicId") or t.get("graphic_id") or "").strip() for t in matched_tbls}
                 for sugg in refine_with[:5]:
                     if len(raw_results) >= 35:
                         break
@@ -837,8 +853,47 @@ def create_clinical_agent(
                                 raw_results.append(item)
                                 if len(raw_results) >= 35:
                                     break
+                        for s in (getattr(sugg_resp, "matchedSections", None) or []):
+                            if len(matched_secs) >= 20:
+                                break
+                            sd = _to_dict(s)
+                            sk = (str(sd.get("topicId") or sd.get("topic_id") or "").strip(), str(sd.get("sectionId") or sd.get("section_id") or "").strip())
+                            if sk[0] and sk[1] and sk not in seen_sec_keys:
+                                seen_sec_keys.add(sk)
+                                matched_secs.append(sd)
+                        for tb in (getattr(sugg_resp, "matchedTables", None) or []):
+                            if len(matched_tbls) >= 10:
+                                break
+                            td = _to_dict(tb)
+                            gid = str(td.get("graphicId") or td.get("graphic_id") or "").strip()
+                            if gid and gid not in seen_tbl_ids:
+                                seen_tbl_ids.add(gid)
+                                matched_tbls.append(td)
                     except Exception:
                         continue
+
+            # Ensure topics surfaced by FTS section/table hints enter the rerank candidate pool
+            pool_ids = {
+                str(_to_dict(item).get("id") or "").strip()
+                for item in raw_results
+                if str(_to_dict(item).get("id") or "").strip()
+            }
+            for sec in matched_secs:
+                if len(raw_results) >= 35:
+                    break
+                tid = str(sec.get("topicId") or sec.get("topic_id") or "").strip()
+                ttitle = str(sec.get("topicTitle") or sec.get("topic_title") or "").strip()
+                if tid and ttitle and tid not in pool_ids:
+                    pool_ids.add(tid)
+                    raw_results.append({"id": tid, "title": ttitle, "type": _tools_mod.infer_topic_type(ttitle)})
+            for tb in matched_tbls:
+                if len(raw_results) >= 35:
+                    break
+                pid = str(tb.get("parentTopicId") or tb.get("parent_topic_id") or "").strip()
+                ptitle = str(tb.get("parentTopicTitle") or tb.get("parent_topic_title") or "").strip()
+                if pid and ptitle and pid not in pool_ids:
+                    pool_ids.add(pid)
+                    raw_results.append({"id": pid, "title": ptitle, "type": _tools_mod.infer_topic_type(ptitle)})
 
             cand_dicts = [
                 {
@@ -851,12 +906,23 @@ def create_clinical_agent(
             if not cand_dicts:
                 return result_content
 
-            matched_secs = [
-                _to_dict(s) for s in (raw_dict.get("matchedSections") or raw_dict.get("matched_sections") or [])
-            ]
-            matched_tbls = [
-                _to_dict(t) for t in (raw_dict.get("matchedTables") or raw_dict.get("matched_tables") or [])
-            ]
+            fts_sec_by_topic = telemetry.setdefault("fts_matched_sections_by_topic", {})
+            for s in matched_secs:
+                tid = str(s.get("topicId") or s.get("topic_id") or "").strip()
+                sid = str(s.get("sectionId") or s.get("section_id") or "").strip()
+                if tid and sid:
+                    lst = fts_sec_by_topic.setdefault(tid, [])
+                    if not any(str(x.get("sectionId") or x.get("section_id") or "").strip() == sid for x in lst):
+                        lst.append(s)
+            fts_tbl_by_topic = telemetry.setdefault("fts_matched_tables_by_topic", {})
+            for tb in matched_tbls:
+                pid = str(tb.get("parentTopicId") or tb.get("parent_topic_id") or "").strip()
+                gid = str(tb.get("graphicId") or tb.get("graphic_id") or "").strip()
+                if pid and gid:
+                    lst = fts_tbl_by_topic.setdefault(pid, [])
+                    if not any(str(x.get("graphicId") or x.get("graphic_id") or "").strip() == gid for x in lst):
+                        lst.append(tb)
+
             rerank = rank_search_candidates(
                 decision_client,
                 user_question,
@@ -1164,9 +1230,13 @@ def create_clinical_agent(
         elif any(it.get("needsTableData") for it in round_items):
             telemetry["pending_table_data"] = True
 
-        telemetry["pending_additional_source"] = any(it.get("needsAdditionalSource") for it in round_items)
-
         inspected_set = set(telemetry.get("inspected_topic_ids") or [])
+        fetched_topic_ids = inspected_set | {s.topic_id for s in tc.fetched_sections if s.topic_id}
+        telemetry["pending_additional_source"] = (
+            len(fetched_topic_ids) <= 1
+            and not tc.fetched_graphics
+            and any(it.get("needsAdditionalSource") for it in round_items)
+        )
         pending_related = [
             rid for rid in (telemetry.get("pending_related_topic_ids") or [])
             if rid not in inspected_set

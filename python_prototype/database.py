@@ -312,38 +312,71 @@ class ClinRefDatabase:
             or any(t in self._TABLE_INTENT_TOKENS for t in tokens)
         )
 
-    def _resolve_primary_parents_for_graphics(self, graphic_ids: list[str]) -> dict[str, tuple[str, str]]:
+    def _resolve_primary_parents_for_graphics(
+        self, graphic_ids: list[str], query_tokens: Optional[list[str]] = None
+    ) -> dict[str, tuple[str, str]]:
         fts_conn = self.fts
         if not fts_conn or not graphic_ids:
             return {}
-        out: dict[str, tuple[str, str]] = {}
+        clean_tokens = list(dict.fromkeys(
+            part
+            for raw in (query_tokens or [])
+            for part in re.split(r"[^a-z0-9]+", raw.lower())
+            if len(part) >= 3
+        ))
+        candidates_by_graphic: dict[str, list[tuple[str, int]]] = {}
         for i in range(0, len(graphic_ids), 200):
             chunk = graphic_ids[i : i + 200]
             placeholders = ",".join("?" for _ in chunk)
             try:
                 rows = fts_conn.execute(
                     f"""
-                    SELECT graphic_id, topic_id, topic_subtype
-                    FROM graphic_topics
-                    WHERE graphic_id IN ({placeholders})
-                    ORDER BY CASE topic_subtype
+                    SELECT graphic_id, topic_id, CASE topic_subtype
                         WHEN 'medical_review' THEN 0
                         WHEN 'medical_society_guidelines' THEN 1
                         WHEN 'drug_general' THEN 2
                         WHEN 'medical_patient' THEN 3
                         WHEN 'medical_basics' THEN 4
                         ELSE 5
-                    END ASC
+                    END AS subtype_rank
+                    FROM graphic_topics
+                    WHERE graphic_id IN ({placeholders})
+                    ORDER BY subtype_rank ASC
                     """,
                     chunk,
                 ).fetchall()
                 for r in rows:
                     gid = str(r["graphic_id"])
-                    if gid not in out:
-                        tid = str(r["topic_id"])
-                        out[gid] = (tid, self.get_topic_title(tid) or tid)
+                    tid = str(r["topic_id"])
+                    subtype_rank = int(r["subtype_rank"])
+                    candidates_by_graphic.setdefault(gid, []).append((tid, subtype_rank))
             except Exception:
                 pass
+
+        title_cache: dict[str, str] = {}
+        out: dict[str, tuple[str, str]] = {}
+        for gid, candidates in candidates_by_graphic.items():
+            if not candidates:
+                continue
+            if not clean_tokens or len(candidates) == 1:
+                tid = candidates[0][0]
+                title = title_cache.setdefault(tid, self.get_topic_title(tid) or tid)
+                out[gid] = (tid, title)
+                continue
+            best_tid = candidates[0][0]
+            best_title = ""
+            best_matches = -1
+            best_subtype_rank = 99
+            for tid, subtype_rank in candidates:
+                title = title_cache.setdefault(tid, self.get_topic_title(tid) or tid)
+                lower_title = title.lower()
+                matches = sum(1 for tok in clean_tokens if tok in lower_title)
+                if matches > best_matches or (matches == best_matches and subtype_rank < best_subtype_rank):
+                    best_tid = tid
+                    best_title = title
+                    best_matches = matches
+                    best_subtype_rank = subtype_rank
+            out[gid] = (best_tid, best_title)
         return out
 
     def _execute_fts5_query(
@@ -354,6 +387,7 @@ class ClinRefDatabase:
         include_snippets: bool = True,
         limit: int = 25,
         kinds_override: Optional[str] = None,
+        query_tokens: Optional[list[str]] = None,
     ) -> list[dict[str, Any]]:
         fts_conn = self.fts
         if not fts_conn or not match_expr:
@@ -370,18 +404,19 @@ class ClinRefDatabase:
                 d.heading,
                 bm25(clinref_fts, 10.0, 6.0, 1.0) * (
                     CASE d.topic_subtype
-                        WHEN 'medical_review' THEN 1.35
-                        WHEN 'medical_society_guidelines' THEN 1.30
-                        WHEN 'calc_professional' THEN 1.25
-                        WHEN 'drug_general' THEN 1.20
-                        WHEN 'graphic_table' THEN 1.15
-                        WHEN 'drug_pediatric' THEN 1.10
-                        WHEN 'medical_basics' THEN 0.75
-                        WHEN 'medical_patient' THEN 0.70
+                        WHEN 'medical_review' THEN 1.15
+                        WHEN 'medical_society_guidelines' THEN 1.15
+                        WHEN 'calc_professional' THEN 1.15
+                        WHEN 'drug_general' THEN 1.10
+                        WHEN 'graphic_table' THEN 1.10
+                        WHEN 'drug_pediatric' THEN 1.05
+                        WHEN 'medical_basics' THEN 0.90
+                        WHEN 'medical_patient' THEN 0.85
                         ELSE 1.0
                     END
                 ) AS weighted_score,
-                {snip_col}
+                {snip_col},
+                bm25(clinref_fts, 10.0, 6.0, 1.0) AS raw_score
             FROM clinref_fts
             JOIN fts_docs d ON d.id = clinref_fts.rowid
             WHERE {kinds} AND clinref_fts MATCH ?
@@ -401,12 +436,13 @@ class ClinRefDatabase:
                 "topic_title": str(r["topic_title"]),
                 "heading": str(r["heading"]),
                 "score": float(r["weighted_score"]),
+                "raw_score": float(r["raw_score"]),
                 "snippet": str(r["snip"] or "").strip(),
             }
             for r in rows
         ]
         gids = list(dict.fromkeys(h["entity_id"] for h in hits if h["kind"] in (2, 4)))
-        parents = self._resolve_primary_parents_for_graphics(gids)
+        parents = self._resolve_primary_parents_for_graphics(gids, query_tokens=query_tokens)
         for h in hits:
             if h["kind"] in (2, 4) and h["entity_id"] in parents:
                 pid, ptitle = parents[h["entity_id"]]
@@ -432,6 +468,7 @@ class ClinRefDatabase:
             include_snippets=include_snippets,
             limit=limit,
             kinds_override=kinds_override,
+            query_tokens=tokens,
         )
         if len(and_hits) >= self._FTS_MIN_AND_HITS or len(tokens) <= 1:
             return and_hits, bool(and_hits)
@@ -444,6 +481,7 @@ class ClinRefDatabase:
             include_snippets=include_snippets,
             limit=limit,
             kinds_override=kinds_override,
+            query_tokens=tokens,
         )
         seen: set[tuple[int, str, str]] = set()
         merged: list[dict[str, Any]] = []
@@ -628,7 +666,12 @@ class ClinRefDatabase:
             fts_topic_rows = self._filter_existing_topic_assets(list(cand_topics.values()))
 
             primary_rows = list(unidex_out["results"])
-            if unidex_out["dropped_tokens"] and matched_all:
+            should_interleave = matched_all and (
+                bool(unidex_out["dropped_tokens"])
+                or unidex_out["match_type"] == "anchor_fallback"
+                or len(primary_rows) >= 8
+            )
+            if should_interleave:
                 ordered_source = primary_rows[:2] + fts_topic_rows[:2] + primary_rows[2:] + fts_topic_rows[2:]
             else:
                 ordered_source = primary_rows + fts_topic_rows
@@ -641,22 +684,32 @@ class ClinRefDatabase:
                     seen_ids.add(rid)
                     merged_rows.append(r)
 
-            matched_sections: list[dict[str, str]] = []
+            section_cands: list[dict[str, Any]] = []
             seen_secs: set[tuple[str, str]] = set()
             for h in fts_hits:
                 if h["kind"] == 1 and h.get("section_id"):
                     key = (h["entity_id"], h["section_id"])
                     if key not in seen_secs:
                         seen_secs.add(key)
-                        matched_sections.append({
-                            "topicId": h["entity_id"],
-                            "topicTitle": h["topic_title"],
-                            "sectionId": h["section_id"],
-                            "heading": h["heading"],
-                            "snippet": h["snippet"],
-                        })
-                    if len(matched_sections) >= 5:
-                        break
+                        section_cands.append(h)
+
+            top_raw = min(section_cands, key=lambda item: item.get("raw_score", item["score"])) if section_cands else None
+            selected_secs = section_cands[:7]
+            if top_raw is not None and not any(
+                s["entity_id"] == top_raw["entity_id"] and s["section_id"] == top_raw["section_id"]
+                for s in selected_secs
+            ):
+                selected_secs.append(top_raw)
+            matched_sections = [
+                {
+                    "topicId": h["entity_id"],
+                    "topicTitle": h["topic_title"],
+                    "sectionId": h["section_id"],
+                    "heading": h["heading"],
+                    "snippet": h["snippet"],
+                }
+                for h in selected_secs[:8]
+            ]
 
             matched_tables: list[dict[str, Optional[str]]] = []
             seen_tbls: set[str] = set()

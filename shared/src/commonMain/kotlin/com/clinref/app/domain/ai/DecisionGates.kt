@@ -229,8 +229,8 @@ object DecisionGates {
             falseDescription = "Disease diagnosis, workup, or standard first-line management/regimens normally covered inside a clinical disease topic."
         )
         questions["requires_table_data"] = noulQuestion(
-            instructions = "Does answering this question require checking structured clinical tables (e.g., risk scores, grading criteria, comparative drug regimens, or diagnostic thresholds)?",
-            trueDescription = "Structured comparison tables, dosing tables, classification criteria, or diagnostic scorecards are important.",
+            instructions = "Does answering this question require checking structured clinical tables (e.g., risk scores, grading criteria, comparative regimens, diagnostic thresholds, or composition/reference lists)?",
+            trueDescription = "Structured comparison tables, dosing tables, classification criteria, diagnostic scorecards, or specific reference value lists are important.",
             falseDescription = "Narrative section prose alone is sufficient without table lookup."
         )
 
@@ -293,6 +293,14 @@ object DecisionGates {
         )
     }
 
+    private fun clipSnippetHint(snippet: String, maxChars: Int = 90): String {
+        val cleaned = snippet.replace("\u0001", "").replace("\u0002", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return ""
+        return if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars).trimEnd() + "…"
+    }
+
     private fun buildTopicMatchHintMap(
         matchedSections: List<MatchedSectionHint>,
         matchedTables: List<MatchedTableHint>
@@ -301,13 +309,17 @@ object DecisionGates {
         val perTopic = HashMap<String, MutableList<String>>()
         for (tbl in matchedTables) {
             val pid = tbl.parentTopicId?.takeIf { it.isNotBlank() } ?: continue
+            val snip = clipSnippetHint(tbl.snippet)
+            val snipPart = if (snip.isNotEmpty()) " (\"$snip\")" else ""
             perTopic.getOrPut(pid) { mutableListOf() }
-                .add("table [${tbl.graphicId}] ${tbl.title}")
+                .add("table [${tbl.graphicId}] ${tbl.title}$snipPart")
         }
         for (sec in matchedSections) {
             if (sec.topicId.isBlank() || sec.sectionId.isBlank()) continue
+            val snip = clipSnippetHint(sec.snippet)
+            val snipPart = if (snip.isNotEmpty()) " (\"$snip\")" else ""
             perTopic.getOrPut(sec.topicId) { mutableListOf() }
-                .add("section [${sec.sectionId}] ${sec.heading}")
+                .add("section [${sec.sectionId}] ${sec.heading}$snipPart")
         }
         return perTopic.mapValues { (_, items) -> items.distinct().take(3).joinToString("; ") }
     }
@@ -319,7 +331,9 @@ object DecisionGates {
         overview: TopicOverviewResponse,
         config: DecisionConfig = DecisionConfig(),
         searchRequiresTableData: Boolean = false,
-        summaryContent: String? = null
+        summaryContent: String? = null,
+        matchedSections: List<MatchedSectionHint> = emptyList(),
+        matchedTables: List<MatchedTableHint> = emptyList()
     ): OverviewRerankResult {
         if (!config.enableRetrievalRerank) {
             return OverviewRerankResult(
@@ -381,7 +395,40 @@ object DecisionGates {
             "\n\nSummary and Recommendations:\n$cleanSummary"
         } else ""
 
-        val overviewDigest = "OPEN TOPIC:\n[${overview.topicId}] ${overview.title} (type=${overview.topicType.ifBlank { "topic" }})$h1Digest$tableDigest$summaryDigest"
+        val overviewGraphicIds = tableGraphicsToScore.mapTo(HashSet()) { it.id }
+        val ftsSectionSnippets = HashMap<String, String>()
+        val ftsTableSnippets = HashMap<String, String>()
+        val ftsMatchLines = mutableListOf<String>()
+        var ftsSectionLines = 0
+        for (sec in matchedSections) {
+            if (sec.topicId != overview.topicId || sec.sectionId.isBlank()) continue
+            if (ftsSectionSnippets.containsKey(sec.sectionId)) continue
+            val snip = clipSnippetHint(sec.snippet, maxChars = 110)
+            ftsSectionSnippets[sec.sectionId] = snip
+            if (ftsSectionLines < 5) {
+                val snipNote = if (snip.isNotEmpty()) ": \"$snip\"" else ""
+                ftsMatchLines.add("- section [${sec.sectionId}] ${sec.heading}$snipNote")
+                ftsSectionLines++
+            }
+        }
+        var ftsTableLines = 0
+        for (tbl in matchedTables) {
+            if (tbl.graphicId.isBlank()) continue
+            if (tbl.parentTopicId != overview.topicId && tbl.graphicId !in overviewGraphicIds) continue
+            if (ftsTableSnippets.containsKey(tbl.graphicId)) continue
+            val snip = clipSnippetHint(tbl.snippet, maxChars = 110)
+            ftsTableSnippets[tbl.graphicId] = snip
+            if (ftsTableLines < 4) {
+                val snipNote = if (snip.isNotEmpty()) ": \"$snip\"" else ""
+                ftsMatchLines.add("- table [${tbl.graphicId}] ${tbl.title}$snipNote")
+                ftsTableLines++
+            }
+        }
+        val ftsDigest = if (ftsMatchLines.isNotEmpty()) {
+            "\n\nFTS Query Matches Inside This Topic:\n" + ftsMatchLines.joinToString("\n")
+        } else ""
+
+        val overviewDigest = "OPEN TOPIC:\n[${overview.topicId}] ${overview.title} (type=${overview.topicType.ifBlank { "topic" }})$h1Digest$tableDigest$ftsDigest$summaryDigest"
         val taskInstruction = "TASK: Score each item's relevance to answering QUESTION" +
             if (patientProfileText.isNotBlank()) " for PATIENT PROFILE." else "."
 
@@ -410,9 +457,9 @@ object DecisionGates {
             )
         }
         questions["needs_additional_source"] = noulQuestion(
-            instructions = "Does topic '${overview.title}' leave any key part of QUESTION unanswered (such as specific foods, nutrient amounts, a second condition, or a cross-referenced management topic not listed in this outline)?",
-            trueDescription = "Yes — another topic or table search is still needed to cover a distinct part of the question (e.g., specific high-fiber foods/grams, dietary tables, or cross-referenced topic).",
-            falseDescription = "No — this topic's sections and tables sufficiently address the entire question."
+            instructions = "Does topic '${overview.title}' leave a distinct sub-question or reference table in QUESTION uncovered by its own outline?",
+            trueDescription = "Yes — another topic or table search is needed to cover a separate clinical aspect, reference table, or cross-referenced topic not in this outline.",
+            falseDescription = "No — this topic's sections and tables cover the full inquiry."
         )
 
         val sectionTitlesById = overview.sections.associateBy({ it.id }, { it.title })
@@ -422,8 +469,11 @@ object DecisionGates {
             secKeyToItem.add(key to sec)
             val parentTitle = sec.parentId?.let { sectionTitlesById[it] }?.takeIf { it.isNotBlank() }
             val hierarchicalLabel = if (parentTitle != null) "$parentTitle > ${sec.title}" else sec.title
+            val ftsHint = ftsSectionSnippets[sec.id]?.let { snip ->
+                if (snip.isNotEmpty()) " [FTS match: \"$snip\"]" else " [FTS match]"
+            }.orEmpty()
             questions[key] = scoreQuestion(
-                instructions = "Relevance of section '$hierarchicalLabel'",
+                instructions = "Relevance of section '$hierarchicalLabel'$ftsHint",
                 criteria = RELEVANCE_RUBRIC
             )
         }
@@ -432,8 +482,11 @@ object DecisionGates {
         tableGraphicsToScore.forEachIndexed { idx, gfx ->
             val key = uniqueKey(questions, "gfx_${idx}_${gfx.id}", "gfx", idx)
             gfxKeyToItem.add(key to gfx)
+            val ftsHint = ftsTableSnippets[gfx.id]?.let { snip ->
+                if (snip.isNotEmpty()) " [FTS match: \"$snip\"]" else " [FTS match]"
+            }.orEmpty()
             questions[key] = scoreQuestion(
-                instructions = "Relevance of table '${gfx.title}'",
+                instructions = "Relevance of table '${gfx.title}'$ftsHint",
                 criteria = RELEVANCE_RUBRIC
             )
         }

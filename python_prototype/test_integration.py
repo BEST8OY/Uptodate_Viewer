@@ -610,6 +610,7 @@ class TestGetTopicOverviewIntegration:
         res_preg = tools.search_topics.func(query="fiber constipation pregnancy")
         assert res_preg.results
         assert any(s.topicId in ("453", "112420", "111631") for s in res_preg.matchedSections)
+        assert any(s.topicId == "16659" and s.sectionId == "H6761904" for s in res_preg.matchedSections)
 
 
 

@@ -26,6 +26,7 @@ class SearchDao(
         val topicTitle: String,
         val heading: String,
         val score: Double,
+        val rawScore: Double = score,
         val snippet: String = "",
         val parentTopicId: String? = null,
         val parentTopicTitle: String? = null
@@ -344,13 +345,24 @@ class SearchDao(
         val allFtsHits = (ftsOutcome.hits + tableHits)
             .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
         val ftsTopicRows = extractTopicRowsFromFts(allFtsHits)
-        val interleaveFts = unidexOutcome.droppedTokens.isNotEmpty() && ftsOutcome.matchedAllTokens
+        val interleaveFts = ftsOutcome.matchedAllTokens && (
+            unidexOutcome.droppedTokens.isNotEmpty() ||
+                unidexOutcome.matchType == SearchMatchType.ANCHOR_FALLBACK ||
+                unidexOutcome.results.size >= 8
+            )
         val mergedRows = mergeUniqueTopicRows(unidexOutcome.results, ftsTopicRows, interleaveFts = interleaveFts)
-        val matchedSections = ftsOutcome.hits
+        val sectionCandidates = ftsOutcome.hits
             .asSequence()
             .filter { it.kind == 1 && !it.sectionId.isNullOrBlank() }
             .distinctBy { it.entityId to it.sectionId }
-            .take(5)
+            .toList()
+        val topRawHit = sectionCandidates.minByOrNull { it.rawScore }
+        val topWeighted = sectionCandidates.take(7).toMutableList()
+        if (topRawHit != null && topWeighted.none { it.entityId == topRawHit.entityId && it.sectionId == topRawHit.sectionId }) {
+            topWeighted.add(topRawHit)
+        }
+        val matchedSections = topWeighted
+            .take(8)
             .map { hit ->
                 MatchedSectionHint(
                     topicId = hit.entityId,
@@ -360,7 +372,6 @@ class SearchDao(
                     snippet = hit.snippet
                 )
             }
-            .toList()
         val matchedTables = tableHits
             .asSequence()
             .distinctBy { it.entityId }
@@ -589,7 +600,7 @@ class SearchDao(
         val andQuery = buildFts5MatchQuery(tokens, useOr = false)
         if (andQuery.isEmpty()) return FtsExecutionResult(emptyList(), matchedAllTokens = false)
 
-        val andHits = executeFts5Query(andQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches)
+        val andHits = executeFts5Query(andQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches, queryTokens = tokens)
         if (andHits.size >= FTS_MIN_AND_HITS || tokens.size <= 1) {
             return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
         }
@@ -598,7 +609,7 @@ class SearchDao(
         if (orQuery.isEmpty() || orQuery == andQuery) {
             return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
         }
-        val orHits = executeFts5Query(orQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches)
+        val orHits = executeFts5Query(orQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches, queryTokens = tokens)
         val merged = (andHits + orHits)
             .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
             .take(limit)
@@ -623,7 +634,8 @@ class SearchDao(
         includeSnippets: Boolean,
         limit: Int,
         kindsOverride: String? = null,
-        highlightMatches: Boolean = false
+        highlightMatches: Boolean = false,
+        queryTokens: List<String> = emptyList()
     ): List<FtsSearchHit> {
         val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
         val kindsClause = kindsOverride ?: if (includeMedia) "d.kind IN (1, 2, 3, 4)" else "d.kind IN (1, 2, 3)"
@@ -649,18 +661,19 @@ class SearchDao(
                 d.heading,
                 bm25(clinref_fts, 10.0, 6.0, 1.0) * (
                     CASE d.topic_subtype
-                        WHEN 'medical_review' THEN 1.35
-                        WHEN 'medical_society_guidelines' THEN 1.30
-                        WHEN 'calc_professional' THEN 1.25
-                        WHEN 'drug_general' THEN 1.20
-                        WHEN 'graphic_table' THEN 1.15
-                        WHEN 'drug_pediatric' THEN 1.10
-                        WHEN 'medical_basics' THEN 0.75
-                        WHEN 'medical_patient' THEN 0.70
+                        WHEN 'medical_review' THEN 1.15
+                        WHEN 'medical_society_guidelines' THEN 1.15
+                        WHEN 'calc_professional' THEN 1.15
+                        WHEN 'drug_general' THEN 1.10
+                        WHEN 'graphic_table' THEN 1.10
+                        WHEN 'drug_pediatric' THEN 1.05
+                        WHEN 'medical_basics' THEN 0.90
+                        WHEN 'medical_patient' THEN 0.85
                         ELSE 1.0
                     END
                 ) AS weighted_score,
-                $snippetSelect
+                $snippetSelect,
+                bm25(clinref_fts, 10.0, 6.0, 1.0) AS raw_score
             FROM clinref_fts
             JOIN fts_docs d ON d.id = clinref_fts.rowid
             WHERE $kindsClause $audienceClause AND clinref_fts MATCH ?
@@ -684,6 +697,7 @@ class SearchDao(
                     topicTitle = stmt.getText(4),
                     heading = stmt.getText(5),
                     score = stmt.getDouble(6),
+                    rawScore = stmt.getDouble(8),
                     snippet = stmt.getText(7).trim()
                 )
             }
@@ -693,7 +707,7 @@ class SearchDao(
 
         if (rawHits.isEmpty()) return emptyList()
         val graphicIds = rawHits.filter { it.kind == 2 || it.kind == 4 }.map { it.entityId }.distinct()
-        val parentMap = resolvePrimaryParentsForGraphics(ftsDb, graphicIds)
+        val parentMap = resolvePrimaryParentsForGraphics(ftsDb, graphicIds, queryTokens)
 
         return rawHits.map { hit ->
             if (hit.kind == 2 || hit.kind == 4) {
@@ -707,40 +721,71 @@ class SearchDao(
 
     private fun resolvePrimaryParentsForGraphics(
         ftsDb: SQLiteConnection,
-        graphicIds: List<String>
+        graphicIds: List<String>,
+        queryTokens: List<String> = emptyList()
     ): Map<String, Pair<String, String>> {
         if (graphicIds.isEmpty()) return emptyMap()
-        val result = HashMap<String, Pair<String, String>>(graphicIds.size)
+        val cleanTokens = queryTokens
+            .flatMap { it.lowercase().split(NON_ALNUM_REGEX) }
+            .filter { it.length >= 3 }
+            .distinct()
+        val candidatesByGraphic = HashMap<String, MutableList<Pair<String, Int>>>(graphicIds.size)
         for (chunk in graphicIds.chunked(200)) {
             val placeholders = chunk.joinToString(",") { "?" }
             try {
                 ftsDb.useQuery(
                     """
-                    SELECT graphic_id, topic_id, topic_subtype
-                    FROM graphic_topics
-                    WHERE graphic_id IN ($placeholders)
-                    ORDER BY CASE topic_subtype
+                    SELECT graphic_id, topic_id, CASE topic_subtype
                         WHEN 'medical_review' THEN 0
                         WHEN 'medical_society_guidelines' THEN 1
                         WHEN 'drug_general' THEN 2
                         WHEN 'medical_patient' THEN 3
                         WHEN 'medical_basics' THEN 4
                         ELSE 5
-                    END ASC
+                    END AS subtype_rank
+                    FROM graphic_topics
+                    WHERE graphic_id IN ($placeholders)
+                    ORDER BY subtype_rank ASC
                     """.trimIndent(),
                     bind = { stmt ->
                         chunk.forEachIndexed { idx, gid -> stmt.bindText(idx + 1, gid) }
                     }
                 ) { stmt ->
                     val gid = stmt.getText(0)
-                    if (!result.containsKey(gid)) {
-                        val tid = stmt.getText(1)
-                        result[gid] = tid to (getTopicTitle(tid) ?: tid)
-                    }
+                    val tid = stmt.getText(1)
+                    val subtypeRank = stmt.getLong(2).toInt()
+                    candidatesByGraphic.getOrPut(gid) { mutableListOf() }.add(tid to subtypeRank)
                 }
             } catch (_: Exception) {
                 // Best-effort parent attribution
             }
+        }
+        val titleCache = HashMap<String, String>()
+        val result = HashMap<String, Pair<String, String>>(candidatesByGraphic.size)
+        for ((gid, candidates) in candidatesByGraphic) {
+            if (candidates.isEmpty()) continue
+            if (cleanTokens.isEmpty() || candidates.size == 1) {
+                val tid = candidates.first().first
+                val title = titleCache.getOrPut(tid) { getTopicTitle(tid) ?: tid }
+                result[gid] = tid to title
+                continue
+            }
+            var bestTid = candidates.first().first
+            var bestTitle = ""
+            var bestMatches = -1
+            var bestSubtypeRank = Int.MAX_VALUE
+            for ((tid, subtypeRank) in candidates) {
+                val title = titleCache.getOrPut(tid) { getTopicTitle(tid) ?: tid }
+                val lowerTitle = title.lowercase()
+                val matches = cleanTokens.count { tok -> lowerTitle.contains(tok) }
+                if (matches > bestMatches || (matches == bestMatches && subtypeRank < bestSubtypeRank)) {
+                    bestTid = tid
+                    bestTitle = title
+                    bestMatches = matches
+                    bestSubtypeRank = subtypeRank
+                }
+            }
+            result[gid] = bestTid to bestTitle
         }
         return result
     }

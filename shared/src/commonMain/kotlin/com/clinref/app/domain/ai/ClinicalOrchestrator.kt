@@ -13,8 +13,12 @@ import ai.koog.prompt.streaming.IncompleteStreamException
 import ai.koog.prompt.streaming.StreamFrame
 import com.clinref.app.data.DEFAULT_SEARCH_RESULTS
 import com.clinref.app.data.GraphicContentResponse
+import com.clinref.app.data.MatchedSectionHint
+import com.clinref.app.data.MatchedTableHint
 import com.clinref.app.data.MedicalDatabaseTools
 import com.clinref.app.data.RERANK_SEARCH_POOL_SIZE
+import com.clinref.app.data.SearchResultTopicItem
+import com.clinref.app.data.SearchTopicsResponse
 import com.clinref.app.data.TopicSectionsResponse
 import com.clinref.app.data.local.entity.MessageEntity
 import com.clinref.shared.platform.PlatformLogger as Log
@@ -66,35 +70,111 @@ class ClinicalOrchestrator(
             }
         }
 
+    private data class ExpandedSearchPool(
+        val candidates: List<SearchResultTopicItem>,
+        val matchedSections: List<MatchedSectionHint>,
+        val matchedTables: List<MatchedTableHint>
+    )
+
     private fun expandCandidatesWithSuggestions(
         query: String,
-        resp: com.clinref.app.data.SearchTopicsResponse
-    ): List<com.clinref.app.data.SearchResultTopicItem> {
+        resp: SearchTopicsResponse
+    ): ExpandedSearchPool {
+        val merged = resp.results.toMutableList()
+        val mergedSections = resp.matchedSections.toMutableList()
+        val mergedTables = resp.matchedTables.toMutableList()
+        val seenIds = merged.mapTo(HashSet()) { it.id }
+        val seenSecKeys = mergedSections.mapTo(HashSet()) { it.topicId to it.sectionId }
+        val seenTableIds = mergedTables.mapTo(HashSet()) { it.graphicId }
+
         val wordCount = query.trim().split(WHITESPACE_REGEX).count { it.isNotBlank() }
         val shouldExpand = resp.refine_with.isNotEmpty() &&
             (resp.matchType == "anchor_fallback" || wordCount <= 3)
-        if (!shouldExpand) return resp.results
-
-        val merged = resp.results.toMutableList()
-        val seenIds = merged.mapTo(HashSet()) { it.id }
-        for (suggestion in resp.refine_with.take(MAX_SUGGESTION_EXPANSIONS)) {
-            if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
-            val suggResp = try {
-                fetchSearchPool(suggestion, SUGGESTION_EXPANSION_LIMIT)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                continue
-            }
-            if (!suggResp.error.isNullOrBlank()) continue
-            for (item in suggResp.results) {
-                if (item.id.isNotBlank() && seenIds.add(item.id)) {
-                    merged.add(item)
-                    if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+        if (shouldExpand) {
+            for (suggestion in resp.refine_with.take(MAX_SUGGESTION_EXPANSIONS)) {
+                if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+                val suggResp = try {
+                    fetchSearchPool(suggestion, SUGGESTION_EXPANSION_LIMIT)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+                if (!suggResp.error.isNullOrBlank()) continue
+                for (item in suggResp.results) {
+                    if (item.id.isNotBlank() && seenIds.add(item.id)) {
+                        merged.add(item)
+                        if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+                    }
+                }
+                for (sec in suggResp.matchedSections) {
+                    if (mergedSections.size >= 20) break
+                    if (sec.topicId.isNotBlank() && sec.sectionId.isNotBlank() && seenSecKeys.add(sec.topicId to sec.sectionId)) {
+                        mergedSections.add(sec)
+                    }
+                }
+                for (tbl in suggResp.matchedTables) {
+                    if (mergedTables.size >= 10) break
+                    if (tbl.graphicId.isNotBlank() && seenTableIds.add(tbl.graphicId)) {
+                        mergedTables.add(tbl)
+                    }
                 }
             }
         }
-        return merged
+        fun addTopicCandidateIfMissing(id: String?, title: String?) {
+            if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) return
+            val cleanId = id?.trim().orEmpty()
+            val cleanTitle = title?.trim().orEmpty()
+            if (cleanId.isNotEmpty() && cleanTitle.isNotEmpty() && seenIds.add(cleanId)) {
+                merged.add(
+                    SearchResultTopicItem(
+                        id = cleanId,
+                        title = cleanTitle,
+                        type = MedicalDatabaseTools.inferTopicType(cleanTitle)
+                    )
+                )
+            }
+        }
+        // Ensure topics surfaced by FTS section/table hints enter the rerank candidate pool
+        for (sec in mergedSections) {
+            if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+            addTopicCandidateIfMissing(sec.topicId, sec.topicTitle)
+        }
+        for (tbl in mergedTables) {
+            if (merged.size >= EXPANDED_RERANK_POOL_LIMIT) break
+            addTopicCandidateIfMissing(tbl.parentTopicId, tbl.parentTopicTitle)
+        }
+        return ExpandedSearchPool(merged, mergedSections, mergedTables)
+    }
+
+    private fun recordFtsHintsForTopics(
+        cache: TurnToolCache,
+        matchedSections: List<MatchedSectionHint>,
+        matchedTables: List<MatchedTableHint>
+    ) {
+        for (sec in matchedSections) {
+            if (sec.topicId.isNotBlank() && sec.sectionId.isNotBlank()) {
+                val list = cache.matchedSectionsByTopic.getOrPut(sec.topicId) {
+                    java.util.Collections.synchronizedList(mutableListOf())
+                }
+                synchronized(list) {
+                    if (list.none { it.sectionId == sec.sectionId }) {
+                        list.add(sec)
+                    }
+                }
+            }
+        }
+        for (tbl in matchedTables) {
+            val pid = tbl.parentTopicId?.takeIf { it.isNotBlank() } ?: continue
+            val list = cache.matchedTablesByTopic.getOrPut(pid) {
+                java.util.Collections.synchronizedList(mutableListOf())
+            }
+            synchronized(list) {
+                if (list.none { it.graphicId == tbl.graphicId }) {
+                    list.add(tbl)
+                }
+            }
+        }
     }
 
     data class ExecutionResult(
@@ -294,7 +374,8 @@ class ClinicalOrchestrator(
             val noMonographNeeded = !pendingDrugMonograph && executedResults.none { it.third.needsDrugMonograph }
             val noRelatedTopicNeeded = pendingRelatedTopicIds.isEmpty() && executedResults.none { it.third.needsRelatedTopic }
             val noTableNeeded = !pendingTableData && executedResults.none { it.third.needsTableData }
-            val noAdditionalSourceNeeded = executedResults.none { it.third.needsAdditionalSource }
+            val singleTopicOnly = inspectedTopicIdsThisTurn.size <= 1 && accumulator.getFetchedGraphics().isEmpty()
+            val noAdditionalSourceNeeded = !singleTopicOnly || executedResults.none { it.third.needsAdditionalSource }
             val canShortCircuit = decisionClient != null && decisionConfig?.autoPrefetch == true
 
             if (canShortCircuit && executedResults.isNotEmpty() && allPrefetched && allSucceeded && noMonographNeeded && noRelatedTopicNeeded && noTableNeeded && noAdditionalSourceNeeded && accumulator.hasEvidence) {
@@ -530,6 +611,8 @@ class ClinicalOrchestrator(
         val summaryRecResponseByTopic = java.util.concurrent.ConcurrentHashMap<String, TopicSectionsResponse>()
         val drugTopicIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         val tableDataTopicIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        val matchedSectionsByTopic = java.util.concurrent.ConcurrentHashMap<String, MutableList<MatchedSectionHint>>()
+        val matchedTablesByTopic = java.util.concurrent.ConcurrentHashMap<String, MutableList<MatchedTableHint>>()
     }
 
     private fun sectionCacheKey(topicId: String, sectionIds: List<String>): String =
@@ -597,6 +680,7 @@ class ClinicalOrchestrator(
             resultJson = encoded,
             canonicalTool = "getTopicSectionsText",
             didPrefetch = false,
+            inspectedTopicIds = if (!hasError && topicId.isNotBlank()) setOf(topicId) else emptySet(),
             hasError = hasError,
             isEmptyResult = isEmptyResult,
             isEvidenceProducer = isEvidenceProducer
@@ -677,6 +761,9 @@ class ClinicalOrchestrator(
                         isEvidenceProducer = cached.isEvidenceProducer
                         needsDrugMonograph = cached.needsDrugMonograph
                         satisfiedDrugMonograph = cached.satisfiedDrugMonograph
+                        needsTableData = cached.needsTableData
+                        satisfiedTableData = cached.satisfiedTableData
+                        needsAdditionalSource = cached.needsAdditionalSource
                         needsRelatedTopic = cached.needsRelatedTopic
                         dominantRelatedTopicId = cached.dominantRelatedTopicId
                         inspectedTopicIds = cached.inspectedTopicIds
@@ -695,7 +782,9 @@ class ClinicalOrchestrator(
                             rerankSearchActive &&
                             resp.results.isNotEmpty()
                         ) {
-                            val candidatePool = expandCandidatesWithSuggestions(query, resp)
+                            val expandedPool = expandCandidatesWithSuggestions(query, resp)
+                            recordFtsHintsForTopics(cache, expandedPool.matchedSections, expandedPool.matchedTables)
+                            val candidatePool = expandedPool.candidates
                             val rerank = DecisionGates.rankSearchCandidates(
                                 client = decisionClient,
                                 question = accumulator.question,
@@ -703,8 +792,8 @@ class ClinicalOrchestrator(
                                 query = query,
                                 candidates = candidatePool,
                                 config = decisionConfig,
-                                matchedSections = resp.matchedSections,
-                                matchedTables = resp.matchedTables
+                                matchedSections = expandedPool.matchedSections,
+                                matchedTables = expandedPool.matchedTables
                             )
                             onDecisionTokens(rerank.usage.totalInputTokens)
                             if (rerank.requiresTableData) {
@@ -872,6 +961,9 @@ class ClinicalOrchestrator(
                         isEvidenceProducer = cached.isEvidenceProducer
                         needsDrugMonograph = cached.needsDrugMonograph
                         satisfiedDrugMonograph = cached.satisfiedDrugMonograph
+                        needsTableData = cached.needsTableData
+                        satisfiedTableData = cached.satisfiedTableData
+                        needsAdditionalSource = cached.needsAdditionalSource
                         needsRelatedTopic = cached.needsRelatedTopic
                         dominantRelatedTopicId = cached.dominantRelatedTopicId
                         inspectedTopicIds = cached.inspectedTopicIds
@@ -979,6 +1071,7 @@ class ClinicalOrchestrator(
                                 resultJson = encoded,
                                 canonicalTool = "getTopicSectionsText",
                                 didPrefetch = false,
+                                inspectedTopicIds = if (topicId.isNotBlank()) setOf(topicId) else emptySet(),
                                 hasError = false,
                                 isEmptyResult = isEmpty,
                                 isEvidenceProducer = md.isNotBlank()
@@ -992,6 +1085,7 @@ class ClinicalOrchestrator(
                     hasError = outcome.hasError
                     isEmptyResult = outcome.isEmptyResult
                     isEvidenceProducer = outcome.isEvidenceProducer
+                    inspectedTopicIds = outcome.inspectedTopicIds
                     outcome.resultJson
                 }
                 "getGraphicContent" -> {
@@ -1013,6 +1107,7 @@ class ClinicalOrchestrator(
                                 resultJson = encoded,
                                 canonicalTool = "getGraphicContent",
                                 didPrefetch = false,
+                                satisfiedTableData = true,
                                 hasError = false,
                                 isEmptyResult = false,
                                 isEvidenceProducer = true
@@ -1026,6 +1121,7 @@ class ClinicalOrchestrator(
                     hasError = outcome.hasError
                     isEmptyResult = outcome.isEmptyResult
                     isEvidenceProducer = outcome.isEvidenceProducer
+                    satisfiedTableData = outcome.satisfiedTableData
                     outcome.resultJson
                 }
                 else -> {
@@ -1257,6 +1353,8 @@ class ClinicalOrchestrator(
         } else {
             null
         }
+        val topicMatchedSections = cache.matchedSectionsByTopic[topicId]?.let { synchronized(it) { it.toList() } }.orEmpty()
+        val topicMatchedTables = cache.matchedTablesByTopic[topicId]?.let { synchronized(it) { it.toList() } }.orEmpty()
         val rerank = DecisionGates.rankOverviewItems(
             client = decisionClient,
             question = accumulator.question,
@@ -1264,7 +1362,9 @@ class ClinicalOrchestrator(
             overview = resp,
             config = decisionConfig,
             searchRequiresTableData = searchRequiresTableData,
-            summaryContent = prefetchedSrResp?.markdown
+            summaryContent = prefetchedSrResp?.markdown,
+            matchedSections = topicMatchedSections,
+            matchedTables = topicMatchedTables
         )
         onDecisionTokens(rerank.usage.totalInputTokens)
         rerank.rankedSections.forEach { sec ->

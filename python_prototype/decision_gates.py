@@ -224,6 +224,13 @@ class OverviewRerankResult(BaseModel):
     input_tokens: int = 0
 
 
+def _clip_snippet_hint(snippet: Any, max_chars: int = 90) -> str:
+    cleaned = re.sub(r"\s+", " ", str(snippet or "").replace("\x01", "").replace("\x02", "")).strip()
+    if not cleaned:
+        return ""
+    return cleaned if len(cleaned) <= max_chars else cleaned[:max_chars].rstrip() + "…"
+
+
 def _build_topic_match_hint_map(
     matched_sections: Optional[list[dict[str, Any]]] = None,
     matched_tables: Optional[list[dict[str, Any]]] = None,
@@ -234,14 +241,18 @@ def _build_topic_match_hint_map(
         if pid:
             gid = str(tbl.get("graphicId") or tbl.get("graphic_id") or "").strip()
             title = str(tbl.get("title") or "").strip()
-            per_topic.setdefault(pid, []).append(f"table [{gid}] {title}")
+            snip = _clip_snippet_hint(tbl.get("snippet", ""))
+            snip_part = f' ("{snip}")' if snip else ""
+            per_topic.setdefault(pid, []).append(f"table [{gid}] {title}{snip_part}")
     for sec in matched_sections or []:
         tid = str(sec.get("topicId") or sec.get("topic_id") or "").strip()
         sid = str(sec.get("sectionId") or sec.get("section_id") or "").strip()
         if tid and sid:
             heading = str(sec.get("heading") or "").strip()
-            per_topic.setdefault(tid, []).append(f"section [{sid}] {heading}")
-    return {tid: "; ".join(dict.fromkeys(items))[:200] for tid, items in per_topic.items()}
+            snip = _clip_snippet_hint(sec.get("snippet", ""))
+            snip_part = f' ("{snip}")' if snip else ""
+            per_topic.setdefault(tid, []).append(f"section [{sid}] {heading}{snip_part}")
+    return {tid: "; ".join(list(dict.fromkeys(items))[:3]) for tid, items in per_topic.items()}
 
 
 def rank_search_candidates(
@@ -295,8 +306,8 @@ def rank_search_candidates(
             false_description="Disease diagnosis, workup, or standard first-line management/regimens normally covered inside a clinical disease topic.",
         ),
         "requires_table_data": noul_question(
-            "Does answering this question require checking structured clinical tables (e.g., risk scores, grading criteria, comparative drug regimens, or diagnostic thresholds)?",
-            true_description="Structured comparison tables, dosing tables, classification criteria, or diagnostic scorecards are important.",
+            "Does answering this question require checking structured clinical tables (e.g., risk scores, grading criteria, comparative regimens, diagnostic thresholds, or composition/reference lists)?",
+            true_description="Structured comparison tables, dosing tables, classification criteria, diagnostic scorecards, or specific reference value lists are important.",
             false_description="Narrative section prose alone is sufficient without table lookup.",
         ),
     }
@@ -392,6 +403,8 @@ def rank_overview_items(
     config: Optional[DecisionConfig] = None,
     search_requires_table_data: bool = False,
     summary_content: Optional[str] = None,
+    matched_sections: Optional[list[dict[str, Any]]] = None,
+    matched_tables: Optional[list[dict[str, Any]]] = None,
 ) -> OverviewRerankResult:
     """Rank outline sections, table graphics, and related topics in one parallel forward pass."""
     cfg = config or DecisionConfig()
@@ -432,11 +445,45 @@ def rank_overview_items(
         if trimmed_graphics
         else ""
     )
+    overview_gid_set = {str(g.get("id") or "").strip() for g in trimmed_graphics if g.get("id")}
+    fts_sec_snippets: dict[str, str] = {}
+    fts_tbl_snippets: dict[str, str] = {}
+    fts_match_lines: list[str] = []
+    fts_sec_count = 0
+    for sec in matched_sections or []:
+        tid = str(sec.get("topicId") or sec.get("topic_id") or "").strip()
+        sid = str(sec.get("sectionId") or sec.get("section_id") or "").strip()
+        if tid == topic_id and sid and sid not in fts_sec_snippets:
+            snip = _clip_snippet_hint(sec.get("snippet", ""), max_chars=110)
+            fts_sec_snippets[sid] = snip
+            if fts_sec_count < 5:
+                heading = str(sec.get("heading") or "").strip()
+                snip_note = f': "{snip}"' if snip else ""
+                fts_match_lines.append(f"- section [{sid}] {heading}{snip_note}")
+                fts_sec_count += 1
+    fts_tbl_count = 0
+    for tbl in matched_tables or []:
+        gid = str(tbl.get("graphicId") or tbl.get("graphic_id") or "").strip()
+        pid = str(tbl.get("parentTopicId") or tbl.get("parent_topic_id") or "").strip()
+        if gid and (pid == topic_id or gid in overview_gid_set) and gid not in fts_tbl_snippets:
+            snip = _clip_snippet_hint(tbl.get("snippet", ""), max_chars=110)
+            fts_tbl_snippets[gid] = snip
+            if fts_tbl_count < 4:
+                title = str(tbl.get("title") or "").strip()
+                snip_note = f': "{snip}"' if snip else ""
+                fts_match_lines.append(f"- table [{gid}] {title}{snip_note}")
+                fts_tbl_count += 1
+    fts_digest = (
+        "\n\nFTS Query Matches Inside This Topic:\n" + "\n".join(fts_match_lines)
+        if fts_match_lines
+        else ""
+    )
+
     clean_summary = (summary_content or "").strip()
     if clean_summary.startswith("=== Section:"):
         clean_summary = clean_summary.partition("\n")[2].strip()
     summary_digest = f"\n\nSummary and Recommendations:\n{clean_summary}" if clean_summary else ""
-    topic_block = f"OPEN TOPIC:\n[{topic_id}] {topic_title} (type={topic_type or 'topic'}){h1_digest}{table_digest}{summary_digest}"
+    topic_block = f"OPEN TOPIC:\n[{topic_id}] {topic_title} (type={topic_type or 'topic'}){h1_digest}{table_digest}{fts_digest}{summary_digest}"
     profile_text = _format_patient_profile(patient_profile)
     task_instruction = (
         "TASK: Score each item's relevance to answering QUESTION"
@@ -463,9 +510,9 @@ def rank_overview_items(
             false_description="This topic (or its sections/tables) likely contains sufficient information without an external drug monograph.",
         )
     questions["needs_additional_source"] = noul_question(
-        f"Does topic '{topic_title}' leave any key part of QUESTION unanswered (such as specific foods, nutrient amounts, a second condition, or a cross-referenced management topic not listed in this outline)?",
-        true_description="Yes — another topic or table search is still needed to cover a distinct part of the question (e.g., specific high-fiber foods/grams, dietary tables, or cross-referenced topic).",
-        false_description="No — this topic's sections and tables sufficiently address the entire question.",
+        f"Does topic '{topic_title}' leave a distinct sub-question or reference table in QUESTION uncovered by its own outline?",
+        true_description="Yes — another topic or table search is needed to cover a separate clinical aspect, reference table, or cross-referenced topic not in this outline.",
+        false_description="No — this topic's sections and tables cover the full inquiry.",
     )
 
     sec_title_map = {str(s.get("id")): str(s.get("title", "")) for s in sections if s.get("id")}
@@ -478,8 +525,12 @@ def rank_overview_items(
         pid = sec.get("parentId")
         parent_title = sec_title_map.get(str(pid)) if pid else None
         hierarchical_label = f"{parent_title} > {stitle}" if parent_title else stitle
+        fts_hint = ""
+        if sid in fts_sec_snippets:
+            snip = fts_sec_snippets[sid]
+            fts_hint = f' [FTS match: "{snip}"]' if snip else " [FTS match]"
         questions[q_key] = score_question(
-            f"Relevance of section '{hierarchical_label}'",
+            f"Relevance of section '{hierarchical_label}'{fts_hint}",
             _RELEVANCE_RUBRIC,
         )
 
@@ -489,8 +540,12 @@ def rank_overview_items(
         gtitle = str(gfx.get("title", "")).strip()
         q_key = sanitize_question_key(f"gfx_{idx}_{gid}", prefix="gfx", index=idx)
         gfx_map[q_key] = (gid, gtitle)
+        fts_hint = ""
+        if gid in fts_tbl_snippets:
+            snip = fts_tbl_snippets[gid]
+            fts_hint = f' [FTS match: "{snip}"]' if snip else " [FTS match]"
         questions[q_key] = score_question(
-            f"Relevance of table '{gtitle}'",
+            f"Relevance of table '{gtitle}'{fts_hint}",
             _RELEVANCE_RUBRIC,
         )
 

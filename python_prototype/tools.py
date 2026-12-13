@@ -587,7 +587,19 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
     # No direct hit: consult the typeahead vocabulary once, then retry its best terms.
     suggestions = _db.get_suggestions(clean_query, limit=20)
     for suggestion in suggestions[:5]:
-        retry_results = _db.search_topics(suggestion, limit=effective_limit)
+        retry_detailed = (
+            _db.search_topics_detailed(suggestion, limit=effective_limit)
+            if hasattr(_db, "search_topics_detailed")
+            else None
+        )
+        if isinstance(retry_detailed, dict) and "results" in retry_detailed:
+            retry_results = retry_detailed.get("results") or []
+            retry_secs = [MatchedSectionHint(**s) for s in (retry_detailed.get("matched_sections") or [])]
+            retry_tbls = [MatchedTableHint(**t) for t in (retry_detailed.get("matched_tables") or [])]
+        else:
+            retry_results = _db.search_topics(suggestion, limit=effective_limit)
+            retry_secs = []
+            retry_tbls = []
         if retry_results:
             return SearchTopicsResponse(
                 query=suggestion,
@@ -600,6 +612,8 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
                 autoRefined=True,
                 refinedQuery=suggestion,
                 matchType="auto_refined",
+                matchedSections=retry_secs,
+                matchedTables=retry_tbls,
             )
 
     message = (
