@@ -53,6 +53,7 @@ class SearchRepository(
             preference = audience.code,
             includeMedia = true,
             includeSnippets = true,
+            highlightMatches = true,
             limit = limit
         )
         return hits.map { hit ->

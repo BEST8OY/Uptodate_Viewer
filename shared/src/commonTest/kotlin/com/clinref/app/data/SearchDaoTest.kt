@@ -327,9 +327,12 @@ class SearchDaoTest {
             // Non-table media (kind=4) must NOT leak into AI matchedTables
             assertTrue(outcome.matchedTables.none { it.graphicId == "999001" })
 
-            // UI search (includeMedia = true) includes kind=4 media as well
-            val uiHits = hybridDao.searchFts("fiber", includeMedia = true, includeSnippets = true)
+            // UI search (includeMedia = true, highlightMatches = true) includes kind=4 media and snippet delimiters
+            val uiHits = hybridDao.searchFts("fiber", includeMedia = true, includeSnippets = true, highlightMatches = true)
             assertTrue(uiHits.any { it.kind == 4 && it.entityId == "999001" })
+            assertTrue(uiHits.any { it.snippet.contains('\u0001') && it.snippet.contains('\u0002') })
+            // AI search hints remain clean plain text without highlight control chars
+            assertTrue(outcome.matchedSections.none { it.snippet.contains('\u0001') })
 
             // Reverse graphic lookup
             val parents = hybridDao.getTopicsForGraphic("122822")

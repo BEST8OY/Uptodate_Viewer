@@ -536,6 +536,7 @@ class SearchDao(
         preference: String = "X",
         includeMedia: Boolean = true,
         includeSnippets: Boolean = true,
+        highlightMatches: Boolean = false,
         limit: Int = 30
     ): List<FtsSearchHit> {
         val clean = query.trim().lowercase()
@@ -547,6 +548,7 @@ class SearchDao(
             preference = preference,
             includeMedia = includeMedia,
             includeSnippets = includeSnippets,
+            highlightMatches = highlightMatches,
             limit = limit
         ).hits
     }
@@ -581,12 +583,13 @@ class SearchDao(
         includeMedia: Boolean,
         includeSnippets: Boolean,
         limit: Int,
-        kindsOverride: String? = null
+        kindsOverride: String? = null,
+        highlightMatches: Boolean = false
     ): FtsExecutionResult {
         val andQuery = buildFts5MatchQuery(tokens, useOr = false)
         if (andQuery.isEmpty()) return FtsExecutionResult(emptyList(), matchedAllTokens = false)
 
-        val andHits = executeFts5Query(andQuery, preference, includeMedia, includeSnippets, limit, kindsOverride)
+        val andHits = executeFts5Query(andQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches)
         if (andHits.size >= FTS_MIN_AND_HITS || tokens.size <= 1) {
             return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
         }
@@ -595,7 +598,7 @@ class SearchDao(
         if (orQuery.isEmpty() || orQuery == andQuery) {
             return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
         }
-        val orHits = executeFts5Query(orQuery, preference, includeMedia, includeSnippets, limit, kindsOverride)
+        val orHits = executeFts5Query(orQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches)
         val merged = (andHits + orHits)
             .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
             .take(limit)
@@ -619,7 +622,8 @@ class SearchDao(
         includeMedia: Boolean,
         includeSnippets: Boolean,
         limit: Int,
-        kindsOverride: String? = null
+        kindsOverride: String? = null,
+        highlightMatches: Boolean = false
     ): List<FtsSearchHit> {
         val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
         val kindsClause = kindsOverride ?: if (includeMedia) "d.kind IN (1, 2, 3, 4)" else "d.kind IN (1, 2, 3)"
@@ -629,10 +633,10 @@ class SearchDao(
             "P" -> "AND d.topic_subtype NOT IN ('medical_patient', 'medical_basics', 'drug_patient', 'calc_patient')"
             else -> ""
         }
-        val snippetSelect = if (includeSnippets) {
-            "snippet(clinref_fts, 2, '', '', '…', 18) AS snip"
-        } else {
-            "'' AS snip"
+        val snippetSelect = when {
+            includeSnippets && highlightMatches -> "snippet(clinref_fts, 2, char(1), char(2), '…', 18) AS snip"
+            includeSnippets -> "snippet(clinref_fts, 2, '', '', '…', 18) AS snip"
+            else -> "'' AS snip"
         }
 
         val sql = """

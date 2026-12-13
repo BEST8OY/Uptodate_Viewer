@@ -1,5 +1,7 @@
 package com.clinref.app.ui.search
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.SavedStateHandle
 import com.clinref.app.data.SearchDao
 import com.clinref.app.domain.Audience
@@ -255,5 +257,16 @@ class SearchViewModelTest {
         assertEquals(SearchViewModel.SearchMode.FULL_TEXT, viewModel.selectedSearchMode.value)
         assertEquals(ftsResults, viewModel.searchResults.value)
         verify(exactly = 1) { searchRepository.searchFullText("fiber foods", Audience.ALL) }
+    }
+
+    @Test
+    fun `buildHighlightedSnippet styles delimited matches and strips stray delimiters`() {
+        val color = Color.Blue
+        val annotated = buildHighlightedSnippet("Eat \u0001prunes\u0002 and \u0001apples\u0002 daily\u0002", color)
+        assertEquals("Eat prunes and apples daily", annotated.text)
+        assertEquals(2, annotated.spanStyles.size)
+        assertTrue(annotated.spanStyles.all { it.item.fontWeight == FontWeight.SemiBold && it.item.color == color })
+        assertEquals("prunes", annotated.text.substring(annotated.spanStyles[0].start, annotated.spanStyles[0].end))
+        assertEquals("apples", annotated.text.substring(annotated.spanStyles[1].start, annotated.spanStyles[1].end))
     }
 }
