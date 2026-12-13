@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -139,6 +140,9 @@ internal fun OutlineOverlay(
     val searchQuery by remember(searchFieldState) { derivedStateOf { searchFieldState.text.toString() } }
     val focusManager = LocalFocusManager.current
     var selectedGraphicSubtype by rememberSaveable(outlineSections) { mutableStateOf<String?>(null) }
+    val outlineListState = rememberLazyListState()
+    val graphicsListState = rememberLazyListState()
+    val relatedListState = rememberLazyListState()
 
     val graphicSubtypes = remember(allGraphics) {
         val present = allGraphics.map { it.graphicSubtype }.distinct().filter { it.isNotBlank() }
@@ -183,6 +187,11 @@ internal fun OutlineOverlay(
     ) { dismiss, bottomInset ->
         val adaptiveInfo = LocalWindowAdaptiveInfo.current
         val sheetHorizontalMargin = adaptiveInfo.horizontalMargin
+        fun selectItem(section: OutlineSection, shouldDismiss: Boolean) {
+            focusManager.clearFocus()
+            onSectionClick(section)
+            if (shouldDismiss) dismiss()
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -367,6 +376,7 @@ internal fun OutlineOverlay(
                         )
                     } else {
                         LazyColumn(
+                            state = outlineListState,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = sheetHorizontalMargin),
@@ -378,10 +388,7 @@ internal fun OutlineOverlay(
                                     SummaryQuickJumpCard(
                                         title = summarySection.title,
                                         isActive = summarySection.id == activeSectionId,
-                                        onClick = {
-                                            onSectionClick(summarySection)
-                                            dismiss()
-                                        }
+                                        onClick = { selectItem(summarySection, shouldDismiss = true) }
                                     )
                                 }
                             }
@@ -393,10 +400,7 @@ internal fun OutlineOverlay(
                                 OutlineSectionItem(
                                     section = section,
                                     isActive = section.id == activeSectionId,
-                                    onClick = {
-                                        onSectionClick(section)
-                                        dismiss()
-                                    }
+                                    onClick = { selectItem(section, shouldDismiss = true) }
                                 )
                             }
                         }
@@ -412,6 +416,7 @@ internal fun OutlineOverlay(
                         )
                     } else {
                         LazyColumn(
+                            state = graphicsListState,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = sheetHorizontalMargin),
@@ -425,8 +430,9 @@ internal fun OutlineOverlay(
                                 GraphicOverviewItem(
                                     graphic = graphic,
                                     onClick = {
-                                        onSectionClick(graphic)
-                                        dismiss()
+                                        // Keep OutlineOverlay open beneath GraphicSheet so closing the graphic
+                                        // preserves the user's tab, subtype filter, search query, and scroll position.
+                                        selectItem(graphic, shouldDismiss = false)
                                     }
                                 )
                             }
@@ -443,6 +449,7 @@ internal fun OutlineOverlay(
                         )
                     } else {
                         LazyColumn(
+                            state = relatedListState,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = sheetHorizontalMargin),
@@ -455,10 +462,7 @@ internal fun OutlineOverlay(
                             ) { topic ->
                                 RelatedTopicItem(
                                     topic = topic,
-                                    onClick = {
-                                        onSectionClick(topic)
-                                        dismiss()
-                                    }
+                                    onClick = { selectItem(topic, shouldDismiss = true) }
                                 )
                             }
                         }

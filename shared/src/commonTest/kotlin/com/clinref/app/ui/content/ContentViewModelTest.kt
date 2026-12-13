@@ -460,6 +460,31 @@ class ContentViewModelTest {
     }
 
     @Test
+    fun `handleOutlineAction for graphic preserves open outline state`() = runTest(testDispatcher) {
+        val topicId = "topic-graphics"
+        every { contentRepository.getTopicContent(topicId) } returns ContentRepository.TopicContent(
+            bodyHtml = "<p>Body</p>",
+            title = "Topic"
+        )
+        every { contentRepository.getTopicTitle(topicId) } returns "Topic"
+        coEvery { readingPositionRepository.get(topicId) } returns null
+
+        val vm = createViewModel()
+        vm.loadTopic(topicId)
+        advanceUntilIdle()
+
+        vm.toggleOutline()
+        assertTrue(vm.showOutline.value)
+
+        val graphicActionJson = """{&quot;meta&quot;:{&quot;assetType&quot;:&quot;graphic&quot;},&quot;data&quot;:[{&quot;id&quot;:&quot;52349&quot;,&quot;type&quot;:&quot;graphic&quot;}]}"""
+        vm.handleOutlineAction(graphicActionJson)
+        advanceUntilIdle()
+
+        assertEquals("52349", vm.onNavigateToGraphic.value)
+        assertTrue(vm.showOutline.value)
+    }
+
+    @Test
     fun `handleAction inline reference opens referenceSheet and does NOT load topic or show error`() = runTest(testDispatcher) {
         val topicId = "topic-100"
         val bodyHtml = """

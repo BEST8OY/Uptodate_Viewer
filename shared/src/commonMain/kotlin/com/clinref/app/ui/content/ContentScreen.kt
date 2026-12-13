@@ -367,7 +367,9 @@ fun ContentScreen(
                         outlineSections = outlineSections,
                         activeSectionId = activeSectionId,
                         onSectionClick = { section ->
-                            viewModel.setActiveSection(section.id)
+                            if (section.sectionType == SectionType.TOPIC) {
+                                viewModel.setActiveSection(section.id)
+                            }
                             val actionJson = section.actionJson
                             if (actionJson != null) {
                                 viewModel.handleOutlineAction(actionJson)
