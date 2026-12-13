@@ -174,6 +174,7 @@ class ClinicalOrchestrator(
         var emptyEvidenceRetries = 0
         val maxEmptyEvidenceRetries = 1
         var pendingDrugMonograph = false
+        var pendingTableData = false
         val pendingRelatedTopicIds = mutableSetOf<String>()
         val inspectedTopicIdsThisTurn = mutableSetOf<String>()
 
@@ -271,6 +272,11 @@ class ClinicalOrchestrator(
             } else if (executedResults.any { it.third.needsDrugMonograph }) {
                 pendingDrugMonograph = true
             }
+            if (accumulator.getFetchedGraphics().isNotEmpty() || executedResults.any { it.third.satisfiedTableData || it.third.satisfiedDrugMonograph }) {
+                pendingTableData = false
+            } else if (executedResults.any { it.third.needsTableData }) {
+                pendingTableData = true
+            }
             executedResults.forEach { (_, _, outcome) ->
                 inspectedTopicIdsThisTurn.addAll(outcome.inspectedTopicIds)
                 pendingRelatedTopicIds.removeAll(outcome.inspectedTopicIds)
@@ -287,10 +293,12 @@ class ClinicalOrchestrator(
             val allSucceeded = executedResults.all { !it.third.hasError && !it.third.isEmptyResult }
             val noMonographNeeded = !pendingDrugMonograph && executedResults.none { it.third.needsDrugMonograph }
             val noRelatedTopicNeeded = pendingRelatedTopicIds.isEmpty() && executedResults.none { it.third.needsRelatedTopic }
+            val noTableNeeded = !pendingTableData && executedResults.none { it.third.needsTableData }
+            val noAdditionalSourceNeeded = executedResults.none { it.third.needsAdditionalSource }
             val canShortCircuit = decisionClient != null && decisionConfig?.autoPrefetch == true
 
-            if (canShortCircuit && executedResults.isNotEmpty() && allPrefetched && allSucceeded && noMonographNeeded && noRelatedTopicNeeded && accumulator.hasEvidence) {
-                Log.d(TAG, "Stage 1 all tool calls resolved prefetched evidence with zero monograph/related-topic requirements; short-circuiting directly to Stage 2")
+            if (canShortCircuit && executedResults.isNotEmpty() && allPrefetched && allSucceeded && noMonographNeeded && noRelatedTopicNeeded && noTableNeeded && noAdditionalSourceNeeded && accumulator.hasEvidence) {
+                Log.d(TAG, "Stage 1 all tool calls resolved prefetched evidence with zero pending requirements; short-circuiting directly to Stage 2")
                 break
             }
         }
@@ -459,6 +467,9 @@ class ClinicalOrchestrator(
         val didPrefetch: Boolean = false,
         val needsDrugMonograph: Boolean = false,
         val satisfiedDrugMonograph: Boolean = false,
+        val needsTableData: Boolean = false,
+        val satisfiedTableData: Boolean = false,
+        val needsAdditionalSource: Boolean = false,
         val needsRelatedTopic: Boolean = false,
         val dominantRelatedTopicId: String? = null,
         val inspectedTopicIds: Set<String> = emptySet(),
@@ -477,6 +488,8 @@ class ClinicalOrchestrator(
         val isEvidenceProducer: Boolean,
         val needsDrug: Boolean,
         val needsRelatedTopic: Boolean = false,
+        val needsAdditionalSource: Boolean = false,
+        val hasFetchedTable: Boolean = false,
         val dominantRelatedTopic: RankedItem? = null,
         val previewSectionsMarkdown: String? = null,
         val previewTablesMarkdown: String? = null
@@ -608,6 +621,7 @@ class ClinicalOrchestrator(
             resultJson = encoded,
             canonicalTool = "getGraphicContent",
             didPrefetch = false,
+            satisfiedTableData = isEvidenceProducer,
             hasError = hasError,
             isEmptyResult = isEmptyResult,
             isEvidenceProducer = isEvidenceProducer
@@ -641,6 +655,9 @@ class ClinicalOrchestrator(
         var didPrefetch = false
         var needsDrugMonograph = false
         var satisfiedDrugMonograph = false
+        var needsTableData = false
+        var satisfiedTableData = false
+        var needsAdditionalSource = false
         var needsRelatedTopic = false
         var dominantRelatedTopicId: String? = null
         var inspectedTopicIds = emptySet<String>()
@@ -757,6 +774,9 @@ class ClinicalOrchestrator(
                                 val anyNeedsDrug = chainResults.any { it.needsDrug }
                                 val effectiveDrugNeeded = if (anyDrugSatisfied) false else anyNeedsDrug
                                 val anyNeedsRelatedTopic = chainResults.any { it.needsRelatedTopic }
+                                val anyTableFetched = chainResults.any { it.hasFetchedTable } || accumulator.getFetchedGraphics().isNotEmpty()
+                                val effectiveTableNeeded = rerank.requiresTableData && !anyTableFetched && !anyDrugSatisfied
+                                val anyNeedsAdditionalSource = chainResults.any { it.needsAdditionalSource }
                                 val prefetchedIds = chainResults.filter { it.didPrefetch }.map { it.candidateId }
                                 val dominantRelated = chainResults.firstOrNull { it.needsRelatedTopic }?.dominantRelatedTopic
                                 val promisingRelatedSummary = dominantRelated?.let {
@@ -768,6 +788,9 @@ class ClinicalOrchestrator(
                                 isEvidenceProducer = chainResults.any { it.isEvidenceProducer }
                                 needsDrugMonograph = effectiveDrugNeeded
                                 satisfiedDrugMonograph = anyDrugSatisfied
+                                needsTableData = effectiveTableNeeded
+                                satisfiedTableData = anyTableFetched
+                                needsAdditionalSource = anyNeedsAdditionalSource
                                 needsRelatedTopic = anyNeedsRelatedTopic
                                 dominantRelatedTopicId = dominantRelated?.id
                                 inspectedTopicIds = chainResults.filter { !it.isTable }.map { it.candidateId }.toSet()
@@ -794,12 +817,20 @@ class ClinicalOrchestrator(
                                     autoPrefetched = allPrefetched,
                                     needsDrugMonograph = effectiveDrugNeeded,
                                     needsRelatedTopic = anyNeedsRelatedTopic,
+                                    needsAdditionalSource = anyNeedsAdditionalSource,
+                                    needsTableData = effectiveTableNeeded,
                                     promisingRelatedSummary = promisingRelatedSummary,
                                     prefetchedPreview = combinedPreview
                                 )
                             } else {
                                 needsDrugMonograph = rerank.requiresDrugMonograph
-                                DecisionGates.injectSearchRerankIntoJson(rawJson, rerank, json)
+                                needsTableData = rerank.requiresTableData && accumulator.getFetchedGraphics().isEmpty()
+                                DecisionGates.injectSearchRerankIntoJson(
+                                    toolJson = rawJson,
+                                    rerank = rerank,
+                                    json = json,
+                                    needsTableData = needsTableData
+                                )
                             }
                         } else {
                             json.encodeToString(
@@ -817,6 +848,9 @@ class ClinicalOrchestrator(
                                 didPrefetch = didPrefetch,
                                 needsDrugMonograph = needsDrugMonograph,
                                 satisfiedDrugMonograph = satisfiedDrugMonograph,
+                                needsTableData = needsTableData,
+                                satisfiedTableData = satisfiedTableData,
+                                needsAdditionalSource = needsAdditionalSource,
                                 needsRelatedTopic = needsRelatedTopic,
                                 dominantRelatedTopicId = dominantRelatedTopicId,
                                 inspectedTopicIds = inspectedTopicIds,
@@ -872,6 +906,9 @@ class ClinicalOrchestrator(
                             isEvidenceProducer = processed.outcome.isEvidenceProducer
                             needsDrugMonograph = processed.outcome.needsDrugMonograph
                             satisfiedDrugMonograph = processed.outcome.satisfiedDrugMonograph
+                            needsTableData = processed.outcome.needsTableData
+                            satisfiedTableData = processed.outcome.satisfiedTableData
+                            needsAdditionalSource = processed.outcome.needsAdditionalSource
                             needsRelatedTopic = processed.outcome.needsRelatedTopic
                             dominantRelatedTopicId = processed.outcome.dominantRelatedTopicId
                             cache.overviewCache[topicId] = processed.outcome
@@ -1041,6 +1078,9 @@ class ClinicalOrchestrator(
             didPrefetch = didPrefetch,
             needsDrugMonograph = needsDrugMonograph,
             satisfiedDrugMonograph = satisfiedDrugMonograph,
+            needsTableData = needsTableData,
+            satisfiedTableData = satisfiedTableData,
+            needsAdditionalSource = needsAdditionalSource,
             needsRelatedTopic = needsRelatedTopic,
             dominantRelatedTopicId = dominantRelatedTopicId,
             inspectedTopicIds = inspectedTopicIds,
@@ -1101,6 +1141,7 @@ class ClinicalOrchestrator(
                     didPrefetch = true,
                     isEvidenceProducer = true,
                     needsDrug = rerank.requiresDrugMonograph,
+                    hasFetchedTable = true,
                     previewTablesMarkdown = gfxResp.markdown
                 )
             } else {
@@ -1156,6 +1197,8 @@ class ClinicalOrchestrator(
                     isEvidenceProducer = processed.outcome.isEvidenceProducer,
                     needsDrug = processed.outcome.needsDrugMonograph,
                     needsRelatedTopic = processed.outcome.needsRelatedTopic,
+                    needsAdditionalSource = processed.outcome.needsAdditionalSource,
+                    hasFetchedTable = processed.outcome.satisfiedTableData,
                     dominantRelatedTopic = processed.dominantRelatedTopic,
                     previewSectionsMarkdown = processed.prefetch?.sectionsMarkdown,
                     previewTablesMarkdown = processed.prefetch?.tablesMarkdown
@@ -1283,12 +1326,16 @@ class ClinicalOrchestrator(
             json = json
         )
         val dominantRelated = if (effectiveRelatedNeeded) uninspectedRelated else null
+        val hasFetchedTable = !(prefetch?.tablesMarkdown.isNullOrBlank())
         val outcome = ToolExecutionOutcome(
             resultJson = enrichedJson,
             canonicalTool = "getTopicOverview",
             didPrefetch = actuallyPrefetched,
             needsDrugMonograph = effectiveDrugNeeded,
             satisfiedDrugMonograph = isDrug && actuallyPrefetched,
+            needsTableData = searchRequiresTableData && !hasFetchedTable && !isDrug,
+            satisfiedTableData = hasFetchedTable,
+            needsAdditionalSource = rerank.ok && rerank.needsAdditionalSource,
             needsRelatedTopic = effectiveRelatedNeeded,
             dominantRelatedTopicId = dominantRelated?.id,
             inspectedTopicIds = setOf(topicId),

@@ -745,11 +745,14 @@ def create_clinical_agent(
 
         did_prefetch = bool(prefetched_sec_md or prefetched_tbl_md or is_calc)
         tables_joined = "\n\n".join(prefetched_tbl_md)
+        has_fetched_table = bool(tables_joined.strip())
         effective_drug_needed = (
             False
             if is_drug
             else (ov_rerank.needs_drug_monograph if ov_rerank.ok else fallback_drug_needed)
         )
+        needs_additional_source = bool(ov_rerank.ok and ov_rerank.needs_additional_source)
+        needs_table_data = bool(search_requires_table_data and not has_fetched_table and not is_drug)
         preview_excerpt = (
             _build_prefetched_preview(prefetched_sec_md, tables_joined, effective_drug_needed)
             if did_prefetch
@@ -778,6 +781,9 @@ def create_clinical_agent(
             "did_prefetch": did_prefetch,
             "needs_drug": effective_drug_needed,
             "satisfied_drug": is_drug and did_prefetch,
+            "needs_table": needs_table_data,
+            "satisfied_table": has_fetched_table,
+            "needs_additional_source": needs_additional_source,
             "needs_related": related_needed,
             "dominant_related": uninspected_related if related_needed else None,
             "sections_md": prefetched_sec_md,
@@ -929,6 +935,8 @@ def create_clinical_agent(
                 any_drug_satisfied = False
                 any_needs_drug = False
                 any_needs_related = False
+                any_needs_additional = False
+                any_table_fetched = bool(tc.fetched_graphics)
                 dominant_related_id = None
                 dominant_related_summary = None
                 all_prefetched = True
@@ -971,6 +979,10 @@ def create_clinical_agent(
                         any_drug_satisfied = True
                     if proc["needs_drug"]:
                         any_needs_drug = True
+                    if proc["satisfied_table"]:
+                        any_table_fetched = True
+                    if proc["needs_additional_source"]:
+                        any_needs_additional = True
                     if proc["needs_related"]:
                         any_needs_related = True
                         if dominant_related_summary is None and proc["dominant_related"] is not None:
@@ -983,6 +995,7 @@ def create_clinical_agent(
                         tbl_previews.append(proc["tables_md"].strip())
 
                 effective_drug_needed = False if any_drug_satisfied else any_needs_drug
+                effective_table_needed = bool(rerank.requires_table_data and not any_table_fetched and not any_drug_satisfied)
                 combined_preview = (
                     _build_prefetched_preview("\n\n".join(sec_previews), "\n\n".join(tbl_previews), effective_drug_needed)
                     if prefetched_ids
@@ -998,6 +1011,8 @@ def create_clinical_agent(
                     auto_prefetched=all_prefetched,
                     needs_drug_monograph=effective_drug_needed,
                     needs_related_topic=any_needs_related,
+                    needs_additional_source=any_needs_additional,
+                    needs_table_data=effective_table_needed,
                     promising_related_summary=dominant_related_summary,
                     prefetched_preview=combined_preview,
                 )
@@ -1009,6 +1024,9 @@ def create_clinical_agent(
                     "autoPrefetched": all_prefetched,
                     "requiresDrugMonograph": effective_drug_needed,
                     "satisfiedDrugMonograph": any_drug_satisfied,
+                    "needsTableData": effective_table_needed,
+                    "satisfiedTableData": any_table_fetched,
+                    "needsAdditionalSource": any_needs_additional,
                     "needsRelatedTopic": any_needs_related,
                     "dominantRelatedTopicId": dominant_related_id,
                 })
@@ -1016,17 +1034,20 @@ def create_clinical_agent(
                 return updated_search
 
             else:
+                needs_tbl = bool(rerank.requires_table_data and not tc.fetched_graphics)
                 updated_search = inject_search_rerank_into_json(
                     result_content,
                     rerank,
                     auto_prefetched=False,
                     needs_drug_monograph=rerank.requires_drug_monograph,
+                    needs_table_data=needs_tbl,
                 )
                 telemetry.setdefault("search_reranks", []).append({
                     "topTopics": [r.model_dump() for r in rerank.top_topics],
                     "autoPrefetched": False,
                     "requiresDrugMonograph": rerank.requires_drug_monograph,
                     "requiresTableData": rerank.requires_table_data,
+                    "needsTableData": needs_tbl,
                 })
                 _update_recorded_tool_result(tc, search_call_idx, search_res_idx, updated_search)
                 return updated_search
@@ -1053,6 +1074,9 @@ def create_clinical_agent(
                 "recommendedGraphicIds": ov_rerank.recommended_graphic_ids,
                 "needsDrugMonograph": proc["needs_drug"],
                 "satisfiedDrugMonograph": proc["satisfied_drug"],
+                "needsTableData": proc["needs_table"],
+                "satisfiedTableData": proc["satisfied_table"],
+                "needsAdditionalSource": proc["needs_additional_source"],
                 "needsRelatedTopic": proc["needs_related"],
                 "dominantRelatedTopicId": dom.id if dom is not None else None,
             })
@@ -1135,6 +1159,13 @@ def create_clinical_agent(
         elif any(it.get("requiresDrugMonograph") or it.get("needsDrugMonograph") for it in round_items):
             telemetry["pending_drug_monograph"] = True
 
+        if tc.fetched_graphics or any(it.get("satisfiedTableData") or it.get("satisfiedDrugMonograph") for it in round_items):
+            telemetry["pending_table_data"] = False
+        elif any(it.get("needsTableData") for it in round_items):
+            telemetry["pending_table_data"] = True
+
+        telemetry["pending_additional_source"] = any(it.get("needsAdditionalSource") for it in round_items)
+
         inspected_set = set(telemetry.get("inspected_topic_ids") or [])
         pending_related = [
             rid for rid in (telemetry.get("pending_related_topic_ids") or [])
@@ -1166,12 +1197,16 @@ def create_clinical_agent(
         all_prefetched = bool(telemetry.get("last_round_all_prefetched"))
         pending_mono = bool(telemetry.get("pending_drug_monograph"))
         pending_related = bool(telemetry.get("pending_related_topic_ids"))
+        pending_table = bool(telemetry.get("pending_table_data"))
+        pending_additional = bool(telemetry.get("pending_additional_source"))
 
         if (
             can_short_circuit
             and all_prefetched
             and not pending_mono
             and not pending_related
+            and not pending_table
+            and not pending_additional
             and tc.has_evidence
         ):
             return "node_clinical_synthesis"

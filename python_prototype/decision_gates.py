@@ -216,7 +216,9 @@ class OverviewRerankResult(BaseModel):
     related_topic_scores: list[RankedItem] = Field(default_factory=list)
     needs_drug_monograph: bool = False
     needs_related_topic: bool = False
+    needs_additional_source: bool = False
     drug_monograph_prob: float = 0.0
+    additional_source_prob: float = 0.0
     monograph_confidence: float = 0.0
     hint: str = ""
     input_tokens: int = 0
@@ -460,6 +462,11 @@ def rank_overview_items(
             true_description="A dedicated drug monograph is needed in addition to this disease/management topic.",
             false_description="This topic (or its sections/tables) likely contains sufficient information without an external drug monograph.",
         )
+    questions["needs_additional_source"] = noul_question(
+        f"Does topic '{topic_title}' leave any key part of QUESTION unanswered (such as specific foods, nutrient amounts, a second condition, or a cross-referenced management topic not listed in this outline)?",
+        true_description="Yes — another topic or table search is still needed to cover a distinct part of the question (e.g., specific high-fiber foods/grams, dietary tables, or cross-referenced topic).",
+        false_description="No — this topic's sections and tables sufficiently address the entire question.",
+    )
 
     sec_title_map = {str(s.get("id")): str(s.get("title", "")) for s in sections if s.get("id")}
     sec_map: dict[str, tuple[str, str]] = {}
@@ -605,6 +612,10 @@ def rank_overview_items(
     drug_prob = mono_ans.noul if (mono_ans and not is_drug_topic) else 0.0
     needs_mono = bool(drug_prob >= cfg.overview_drug_monograph_threshold)
 
+    add_ans = batch.get_noul("needs_additional_source")
+    add_prob = add_ans.noul if add_ans else 0.0
+    needs_additional = bool(add_prob >= 0.70)
+
     best_section_score = sec_scores[0].score if sec_scores else 0.0
     dominant_related = next(
         (r for r in rel_scores if r.id != topic_id and r.score >= 2.6 and (r.score > best_section_score or r.score >= 2.8)),
@@ -636,6 +647,10 @@ def rank_overview_items(
         )
     if needs_related_topic:
         hint_lines.append("Dedicated specialty related topic likely needed.")
+    if needs_additional:
+        hint_lines.append(
+            "Current topic leaves part of the question uncovered; run another searchTopics or getGraphicContent call for missing details."
+        )
 
     return OverviewRerankResult(
         ok=batch.ok,
@@ -650,7 +665,9 @@ def rank_overview_items(
         related_topic_scores=rel_scores,
         needs_drug_monograph=needs_mono,
         needs_related_topic=needs_related_topic,
+        needs_additional_source=needs_additional,
         drug_monograph_prob=round(drug_prob, 3),
+        additional_source_prob=round(add_prob, 3),
         monograph_confidence=round(mono_ans.confidence, 3) if mono_ans else 0.0,
         hint=" ".join(hint_lines),
         input_tokens=batch.usage.total_input_tokens,
@@ -715,6 +732,8 @@ def inject_search_rerank_into_json(
     auto_prefetched: bool = False,
     needs_drug_monograph: Optional[bool] = None,
     needs_related_topic: bool = False,
+    needs_additional_source: bool = False,
+    needs_table_data: bool = False,
     promising_related_summary: Optional[str] = None,
     prefetched_preview: Optional[str] = None,
 ) -> str:
@@ -747,6 +766,14 @@ def inject_search_rerank_into_json(
     if needs_related_topic:
         rel_note = f" (e.g. {promising_related_summary})" if promising_related_summary else ""
         hint_parts.append(f"Specialized clinical sub-topic needed{rel_note}.")
+    if needs_additional_source:
+        hint_parts.append(
+            "Current topic does not fully cover all parts of the question; run another searchTopics or getGraphicContent call for missing details."
+        )
+    if needs_table_data:
+        hint_parts.append(
+            "Structured table data still needed (not yet retrieved—search for the relevant table or call getGraphicContent)."
+        )
 
     preview_note = _preview_hint_note(prefetched_preview, effective_drug)
     if auto_prefetched:
@@ -766,6 +793,8 @@ def inject_search_rerank_into_json(
         "requiresDrugMonograph": effective_drug,
         "requiresTableData": rerank.requires_table_data,
         "needsRelatedTopic": needs_related_topic,
+        "needsAdditionalSource": needs_additional_source,
+        "needsTableData": needs_table_data,
         "hint": " ".join(hint_parts),
     }
     if auto_chained_topic_id:

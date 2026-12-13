@@ -3004,4 +3004,102 @@ class ClinicalOrchestratorTest {
         assertTrue(result.topicRefs.any { it.sectionId == "H5" })
         assertTrue(result.topicRefs.any { it.sectionId == "H22" })
     }
+
+    @Test
+    fun `rerank autoPrefetch does not short-circuit Round 1 when table data or additional source is still needed`() = runTest {
+        val json = AiJsonUtils.json
+        val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
+
+        coEvery { medicalDatabaseTools.searchTopics("constipation pregnancy", 25) } returns SearchTopicsResponse(
+            query = "constipation pregnancy",
+            results = listOf(SearchResultTopicItem("112420", "Prenatal care: Patient education and safety", "medical"))
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview("112420") } returns TopicOverviewResponse(
+            topicId = "112420",
+            title = "Prenatal care: Patient education and safety",
+            topicType = "medical",
+            sections = listOf(OutlineSectionItem("H3652078498", "Constipation", level = 1))
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText("112420", listOf("H3652078498")) } returns TopicSectionsResponse(
+            topicId = "112420",
+            topicTitle = "Prenatal care: Patient education and safety",
+            sectionTitles = mapOf("H3652078498" to "Constipation"),
+            markdown = "=== Section: H3652078498 ===\nIncreasing dietary fiber and fluids are preferred first-line."
+        )
+        coEvery { medicalDatabaseTools.getGraphicContent("122822") } returns GraphicContentResponse(
+            graphicId = "122822",
+            title = "Amount of fiber in different foods",
+            markdown = "### Graphic Table: Amount of fiber in different foods\n\n| Food | Fiber |\n|---|---|\n| Prunes | 12.4 g |"
+        )
+        every { medicalDatabaseTools.getTopicTitle("112420") } returns "Prenatal care: Patient education and safety"
+        every { medicalDatabaseTools.getSectionTitle("112420", "H3652078498") } returns "Constipation"
+
+        val decisionClient = DecisionClient(
+            transport = DecisionTransport { reqJson ->
+                val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+                val answers = buildJsonObject {
+                    qs.keys.forEach { k ->
+                        when (k) {
+                            "requires_drug_monograph", "needs_drug_monograph" ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.1); put("confidence", 0.9) })
+                            "requires_table_data", "needs_additional_source" ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.9); put("confidence", 0.9) })
+                            "is_topic_relevant" ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.95); put("confidence", 0.9) })
+                            else -> {
+                                val score = if (k.contains("112420") || k.contains("H3652078498")) 2.9 else 0.4
+                                put(k, buildJsonObject {
+                                    put("type", "score"); put("score", score)
+                                    put("legend", buildJsonObject { put("0", "0"); put("3", "3") }); put("confidence", 0.9)
+                                })
+                            }
+                        }
+                    }
+                }
+                json.encodeToString(JsonObject.serializer(), buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 100) })
+                })
+            }
+        )
+
+        var round = 0
+        executor.executeHandler = { _, _, _ ->
+            round++
+            when (round) {
+                1 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"constipation pregnancy"}""")),
+                    metaInfo = meta
+                )
+                2 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c2", tool = "getGraphicContent", args = """{"graphicId":"122822"}""")),
+                    metaInfo = meta
+                )
+                else -> Message.Assistant(parts = listOf(MessagePart.Text("Evidence retrieved.")), metaInfo = meta)
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Increase dietary fiber; prunes provide 12.4 g."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "What fiber-containing foods with grams per serving are recommended for constipation in pregnancy?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = decisionClient,
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+        )
+
+        assertTrue(result.content.contains("prunes"))
+        // Round 1 prefetched 112420 with 0 tables, so Stage 1 MUST continue to Round 2 to fetch table 122822!
+        assertTrue(executor.executedPrompts.size >= 2)
+        coVerify(exactly = 1) { medicalDatabaseTools.getGraphicContent("122822") }
+    }
 }

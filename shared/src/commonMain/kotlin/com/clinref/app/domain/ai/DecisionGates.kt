@@ -51,6 +51,7 @@ data class DecisionConfig(
         const val DEFAULT_SEARCH_DRUG_THRESHOLD = 0.70
         const val DEFAULT_OVERVIEW_DRUG_THRESHOLD = 0.75
         const val DEFAULT_TABLE_DATA_THRESHOLD = 0.70
+        const val DEFAULT_ADDITIONAL_SOURCE_THRESHOLD = 0.70
         const val DEFAULT_MAX_PREFETCHED_TOPICS_PER_TURN = 3
     }
 }
@@ -91,6 +92,8 @@ data class OverviewRerankResult(
     val recommendedRelatedTopics: List<RankedItem> = emptyList(),
     val needsDrugMonograph: Boolean = false,
     val drugMonographProb: Double = 0.0,
+    val needsAdditionalSource: Boolean = false,
+    val additionalSourceProb: Double = 0.0,
     val ok: Boolean = true,
     val error: String? = null,
     val usage: DecisionUsage = DecisionUsage(),
@@ -406,6 +409,11 @@ object DecisionGates {
                 falseDescription = "This topic (or its sections/tables) likely contains sufficient information without an external drug monograph."
             )
         }
+        questions["needs_additional_source"] = noulQuestion(
+            instructions = "Does topic '${overview.title}' leave any key part of QUESTION unanswered (such as specific foods, nutrient amounts, a second condition, or a cross-referenced management topic not listed in this outline)?",
+            trueDescription = "Yes — another topic or table search is still needed to cover a distinct part of the question (e.g., specific high-fiber foods/grams, dietary tables, or cross-referenced topic).",
+            falseDescription = "No — this topic's sections and tables sufficiently address the entire question."
+        )
 
         val sectionTitlesById = overview.sections.associateBy({ it.id }, { it.title })
         val secKeyToItem = ArrayList<Pair<String, OutlineSectionItem>>(sectionsToScore.size)
@@ -459,6 +467,7 @@ object DecisionGates {
         } else {
             0.0
         }
+        val additionalSourceProb = batch.getNoul("needs_additional_source")?.noul ?: 0.0
 
         val rankedSections = extractRankedItems(secKeyToItem, batch, kind = "section") { it.id to it.title }
         val rankedGraphics = extractRankedItems(gfxKeyToItem, batch, kind = "table") { it.id to it.title }
@@ -553,6 +562,8 @@ object DecisionGates {
             recommendedRelatedTopics = recommendedRelated,
             needsDrugMonograph = !isDrugTopic && drugProb >= config.overviewDrugMonographThreshold,
             drugMonographProb = drugProb,
+            needsAdditionalSource = additionalSourceProb >= DecisionConfig.DEFAULT_ADDITIONAL_SOURCE_THRESHOLD,
+            additionalSourceProb = additionalSourceProb,
             ok = true,
             usage = batch.usage,
             latencyMs = batch.latencyMs
@@ -572,6 +583,8 @@ object DecisionGates {
         autoPrefetched: Boolean = false,
         needsDrugMonograph: Boolean = false,
         needsRelatedTopic: Boolean = false,
+        needsAdditionalSource: Boolean = false,
+        needsTableData: Boolean = false,
         promisingRelatedSummary: String? = null,
         prefetchedPreview: String? = null
     ): String {
@@ -633,7 +646,12 @@ object DecisionGates {
             val note = if (!promisingRelatedSummary.isNullOrBlank()) ": $promisingRelatedSummary" else ""
             hintParts.add("Dedicated specialty related topic likely needed$note.")
         }
-        if (rerank.requiresTableData) {
+        if (needsAdditionalSource) {
+            hintParts.add("Current topic does not fully cover all parts of the question; run another searchTopics or getGraphicContent call for missing details.")
+        }
+        if (needsTableData) {
+            hintParts.add("Structured table data still needed (not yet retrieved—search for the relevant table or call getGraphicContent).")
+        } else if (rerank.requiresTableData) {
             hintParts.add("Structured table data likely needed.")
         }
 
@@ -671,6 +689,8 @@ object DecisionGates {
                 }
                 put("needsDrugMonograph", needsDrugMonograph)
                 put("needsRelatedTopic", needsRelatedTopic)
+                put("needsAdditionalSource", needsAdditionalSource)
+                put("needsTableData", needsTableData)
                 if (!prefetchedPreview.isNullOrBlank()) {
                     put("prefetchedPreview", prefetchedPreview)
                 }
@@ -739,6 +759,9 @@ object DecisionGates {
         }
         if (rerank.needsDrugMonograph) {
             hintParts.add("Consider checking a dedicated Lexidrug monograph if exact dosing is required.")
+        }
+        if (rerank.needsAdditionalSource) {
+            hintParts.add("Current topic leaves part of the question uncovered; run another searchTopics or getGraphicContent call for missing details.")
         }
         if (needsRelatedTopic) {
             hintParts.add("Dedicated specialty related topic likely needed.")
