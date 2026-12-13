@@ -26,6 +26,7 @@ class DatabaseManager(
     val isConfiguredFlow: StateFlow<Boolean> = _isConfigured.asStateFlow()
 
     companion object {
+        const val FTS_DB_FILE = "clinref_fts5.db"
         val DB_FILES = listOf(
             "unidex.en.sqlite",
             "utdtoc.db",
@@ -82,6 +83,18 @@ class DatabaseManager(
     fun getTocDb(): SQLiteConnection = getConnection("utdtoc.db")
     fun getFsearchDb(): SQLiteConnection = getConnection("fsearch.db")
     fun getAssetsDb(): SQLiteConnection = getConnection("utdasset.sqlite")
+
+    fun hasFtsDb(): Boolean {
+        val dir = dbDirectory ?: return false
+        return fileSystem.exists(fileSystem.joinPath(dir, FTS_DB_FILE))
+    }
+
+    fun getFtsDbOrNull(): SQLiteConnection? {
+        val dir = dbDirectory ?: return null
+        val dbPath = fileSystem.joinPath(dir, FTS_DB_FILE)
+        if (!fileSystem.exists(dbPath)) return null
+        return getConnection(FTS_DB_FILE)
+    }
 
     fun closeAll() {
         synchronized(connections) {

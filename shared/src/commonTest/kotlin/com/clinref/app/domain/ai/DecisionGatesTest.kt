@@ -1,5 +1,7 @@
 package com.clinref.app.domain.ai
 
+import com.clinref.app.data.MatchedSectionHint
+import com.clinref.app.data.MatchedTableHint
 import com.clinref.app.data.OutlineGraphicItem
 import com.clinref.app.data.OutlineSectionItem
 import com.clinref.app.data.RelatedTopicItem
@@ -694,5 +696,45 @@ class DecisionGatesTest {
 
         assertTrue(res.ok)
         assertEquals(listOf("H_SR"), res.recommendedSectionIds)
+    }
+
+    @Test
+    fun `rankSearchCandidates includes matchedTables and matchedSections hints in candidate context`() = runTest {
+        var capturedPrompt = ""
+        val transport = DecisionTransport { reqJson ->
+            capturedPrompt = reqJson
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                put("requires_drug_monograph", buildJsonObject { put("type", "noul"); put("noul", 0.1); put("confidence", 0.9) })
+                put("requires_table_data", buildJsonObject { put("type", "noul"); put("noul", 0.9); put("confidence", 0.9) })
+                qs.keys.filter { it.startsWith("topic_") }.forEach { key ->
+                    put(key, buildJsonObject {
+                        put("type", "score")
+                        put("score", 2.8)
+                        put("legend", buildJsonObject { put("0", "0"); put("1", "1"); put("2", "2"); put("3", "3") })
+                        put("confidence", 0.9)
+                    })
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+
+        val res = DecisionGates.rankSearchCandidates(
+            client = DecisionClient(transport),
+            question = "Fiber foods for constipation in pregnancy?",
+            patientProfileText = "",
+            query = "fiber foods",
+            candidates = listOf(SearchResultTopicItem("2636", "Management of chronic constipation in adults")),
+            matchedSections = listOf(
+                MatchedSectionHint("2636", "Management of chronic constipation in adults", "H3894129084", "High-fiber foods")
+            ),
+            matchedTables = listOf(
+                MatchedTableHint("122822", "Amount of fiber in different foods", "2636", "Management of chronic constipation in adults")
+            )
+        )
+
+        assertTrue(res.ok)
+        assertTrue(capturedPrompt.contains("table [122822] Amount of fiber in different foods"))
+        assertTrue(capturedPrompt.contains("section [H3894129084] High-fiber foods"))
     }
 }

@@ -16,6 +16,36 @@ data class SearchResultTopicItem(
 )
 
 /**
+ * Concise FTS5 section hit hint surfaced inside searchTopics when content search triggers.
+ */
+@Serializable
+data class MatchedSectionHint(
+    @JsonNames("topic_id", "topicId")
+    val topicId: String = "",
+    @JsonNames("topic_title", "topicTitle")
+    val topicTitle: String = "",
+    @JsonNames("section_id", "sectionId")
+    val sectionId: String = "",
+    val heading: String = "",
+    val snippet: String = ""
+)
+
+/**
+ * Concise FTS5 graphic table hit hint surfaced inside searchTopics when content search triggers.
+ */
+@Serializable
+data class MatchedTableHint(
+    @JsonNames("graphic_id", "graphicId")
+    val graphicId: String = "",
+    val title: String = "",
+    @JsonNames("parent_topic_id", "parentTopicId")
+    val parentTopicId: String? = null,
+    @JsonNames("parent_topic_title", "parentTopicTitle")
+    val parentTopicTitle: String? = null,
+    val snippet: String = ""
+)
+
+/**
  * Strongly-typed result for searchTopics tool.
  */
 @Serializable
@@ -32,6 +62,10 @@ data class SearchTopicsResponse(
     val matchType: String? = null,
     @JsonNames("dropped_tokens", "droppedTokens")
     val droppedTokens: List<String> = emptyList(),
+    @JsonNames("matched_sections", "matchedSections")
+    val matchedSections: List<MatchedSectionHint> = emptyList(),
+    @JsonNames("matched_tables", "matchedTables")
+    val matchedTables: List<MatchedTableHint> = emptyList(),
     val error: String? = null
 )
 

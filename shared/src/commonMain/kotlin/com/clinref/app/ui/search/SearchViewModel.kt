@@ -27,10 +27,28 @@ class SearchViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
+    enum class SearchMode(val label: String) {
+        TOPICS("Topics"),
+        FULL_TEXT("Full Text & Tables")
+    }
+
     companion object {
         private const val KEY_QUERY = "search_query"
         private const val KEY_AUDIENCE = "selected_audience"
+        private const val KEY_SEARCH_MODE = "selected_search_mode"
     }
+
+    val isFullTextAvailable: Boolean
+        get() = searchRepository.hasFtsDatabase()
+
+    private val searchModeNameFlow = savedStateHandle.getMutableStateFlow(KEY_SEARCH_MODE, SearchMode.TOPICS.name)
+    val selectedSearchMode: StateFlow<SearchMode> = searchModeNameFlow
+        .map { name -> SearchMode.entries.firstOrNull { it.name == name } ?: SearchMode.TOPICS }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            SearchMode.entries.firstOrNull { it.name == searchModeNameFlow.value } ?: SearchMode.TOPICS
+        )
 
     private val _suggestions = MutableStateFlow<List<String>>(emptyList())
     val suggestions: StateFlow<List<String>> = _suggestions
@@ -96,6 +114,7 @@ class SearchViewModel(
         if (query.isBlank()) return
         searchQueryState.value = query
         val currentAudience = Audience.entries.firstOrNull { it.name == audienceNameFlow.value } ?: Audience.ALL
+        val currentMode = SearchMode.entries.firstOrNull { it.name == searchModeNameFlow.value } ?: SearchMode.TOPICS
         activeSearchJob?.cancel()
         _searchResults.value = emptyList()
         _searchNotice.value = null
@@ -104,7 +123,7 @@ class SearchViewModel(
         activeSearchJob = viewModelScope.launch {
             try {
                 val (results, notice) = withContext(ioDispatcher) {
-                    executeSearchWithFallback(query, currentAudience)
+                    executeSearchWithFallback(query, currentAudience, currentMode)
                 }
                 _searchResults.value = results
                 _searchNotice.value = notice
@@ -119,7 +138,15 @@ class SearchViewModel(
         }
     }
 
-    private fun executeSearchWithFallback(query: String, audience: Audience): Pair<List<SearchResult>, String?> {
+    private fun executeSearchWithFallback(
+        query: String,
+        audience: Audience,
+        mode: SearchMode = SearchMode.TOPICS
+    ): Pair<List<SearchResult>, String?> {
+        if (mode == SearchMode.FULL_TEXT) {
+            val ftsResults = searchRepository.searchFullText(query, audience)
+            return ftsResults to null
+        }
         val detailed = searchRepository.searchTopicsWithMeta(query, audience)
         val isUnstubbedMockOutcome = detailed.results.isEmpty() && detailed.effectiveQuery.isBlank()
         val outcome = if (isUnstubbedMockOutcome || detailed.matchType == SearchDao.SearchMatchType.UNSET) {
@@ -162,6 +189,13 @@ class SearchViewModel(
 
     fun onAudienceChanged(audience: Audience) {
         audienceNameFlow.value = audience.name
+        if (searchQueryState.value.isNotEmpty()) {
+            search(searchQueryState.value)
+        }
+    }
+
+    fun onSearchModeChanged(mode: SearchMode) {
+        searchModeNameFlow.value = mode.name
         if (searchQueryState.value.isNotEmpty()) {
             search(searchQueryState.value)
         }

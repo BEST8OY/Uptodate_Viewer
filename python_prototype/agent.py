@@ -299,7 +299,7 @@ def create_clinical_agent(
         )
         tc.tool_results.append(result_content)
 
-        # Track candidate topic titles from searchTopics
+        # Track candidate topic titles and FTS matched section/table hints from searchTopics
         if _tool_key(name) == "searchtopics":
             for item in (raw_dict.get("results") or []):
                 item_dict = _to_dict(item)
@@ -307,6 +307,33 @@ def create_clinical_agent(
                 title = str(item_dict.get("title") or "").strip()
                 if tid and title and not title.isdigit():
                     tc.topic_titles[tid] = title
+            for sec in (raw_dict.get("matchedSections") or raw_dict.get("matched_sections") or []):
+                sec_d = _to_dict(sec)
+                tid = str(sec_d.get("topicId") or sec_d.get("topic_id") or "").strip()
+                ttitle = str(sec_d.get("topicTitle") or sec_d.get("topic_title") or "").strip()
+                sid = str(sec_d.get("sectionId") or sec_d.get("section_id") or "").strip()
+                heading = str(sec_d.get("heading") or "").strip()
+                if tid:
+                    if ttitle and not ttitle.isdigit() and tid not in tc.topic_titles:
+                        tc.topic_titles[tid] = ttitle
+                    if sid and heading:
+                        tc.outline_sections.setdefault(tid, {}).setdefault(sid, heading)
+            for tbl in (raw_dict.get("matchedTables") or raw_dict.get("matched_tables") or []):
+                tbl_d = _to_dict(tbl)
+                gid = str(tbl_d.get("graphicId") or tbl_d.get("graphic_id") or "").strip()
+                gtitle = str(tbl_d.get("title") or "").strip()
+                pid = str(tbl_d.get("parentTopicId") or tbl_d.get("parent_topic_id") or "").strip()
+                ptitle = str(tbl_d.get("parentTopicTitle") or tbl_d.get("parent_topic_title") or "").strip()
+                if gid:
+                    clean_gid = _clean_graphic_id(gid)
+                    if gtitle:
+                        tc.graphic_titles.setdefault(gid, gtitle)
+                        tc.graphic_titles.setdefault(clean_gid, gtitle)
+                    if pid:
+                        tc.graphic_to_topic[gid] = pid
+                        tc.graphic_to_topic[clean_gid] = pid
+                        if ptitle and not ptitle.isdigit() and pid not in tc.topic_titles:
+                            tc.topic_titles[pid] = ptitle
 
         # Track topic overview bundling
         if _tool_key(name) == "gettopicoverview":
@@ -818,6 +845,12 @@ def create_clinical_agent(
             if not cand_dicts:
                 return result_content
 
+            matched_secs = [
+                _to_dict(s) for s in (raw_dict.get("matchedSections") or raw_dict.get("matched_sections") or [])
+            ]
+            matched_tbls = [
+                _to_dict(t) for t in (raw_dict.get("matchedTables") or raw_dict.get("matched_tables") or [])
+            ]
             rerank = rank_search_candidates(
                 decision_client,
                 user_question,
@@ -825,6 +858,8 @@ def create_clinical_agent(
                 query=query_str,
                 patient_profile=tc.patient_profile,
                 config=dec_cfg,
+                matched_sections=matched_secs,
+                matched_tables=matched_tbls,
             )
             if not rerank.ok and not rerank.ranked_topics:
                 # Truncate back to default 8 on fail-open

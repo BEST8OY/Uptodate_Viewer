@@ -595,4 +595,21 @@ class TestGetTopicOverviewIntegration:
         assert a1c_detail["match_type"] == "exact"
         assert a1c_detail["effective_query"] == "a1c"
 
+    def test_fts5_hybrid_section_and_table_hints_real_database(self, db):
+        import tools
+        if not db.has_fts_db():
+            pytest.skip("clinref_fts5.db not built")
+        tools.init_tools(db)
+
+        res = tools.search_topics.func(query="fiber foods")
+        assert res.results
+        assert res.matchedSections or res.matchedTables
+        assert any(s.topicId == "2636" for s in res.matchedSections)
+        assert any(t.graphicId in ("52349", "82094", "122822") for t in res.matchedTables)
+
+        res_preg = tools.search_topics.func(query="fiber constipation pregnancy")
+        assert res_preg.results
+        assert any(s.topicId in ("453", "112420", "111631") for s in res_preg.matchedSections)
+
+
 

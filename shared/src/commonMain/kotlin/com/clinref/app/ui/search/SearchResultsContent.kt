@@ -2,6 +2,7 @@ package com.clinref.app.ui.search
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -28,6 +29,7 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.clinref.app.domain.Audience
 import com.clinref.app.domain.SearchResult
@@ -48,7 +50,11 @@ fun SearchResultsContent(
     onTopicSelected: (String) -> Unit,
     onGraphicSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
-    searchNotice: String? = null
+    searchNotice: String? = null,
+    selectedSearchMode: SearchViewModel.SearchMode = SearchViewModel.SearchMode.TOPICS,
+    isFullTextAvailable: Boolean = false,
+    onSearchModeChanged: (SearchViewModel.SearchMode) -> Unit = {},
+    onTopicSectionSelected: (String, String?) -> Unit = { topicId, _ -> onTopicSelected(topicId) }
 ) {
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
     val bottomInsetPadding = rememberContentBottomPadding(16.dp)
@@ -60,19 +66,37 @@ fun SearchResultsContent(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             item {
-                FlowRow(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = adaptiveInfo.horizontalMargin, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Audience.entries.forEach { audience ->
-                        FilterChip(
-                            selected = selectedAudience == audience,
-                            onClick = { onAudienceChanged(audience) },
-                            label = { Text(audience.label) },
-                            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
-                        )
+                    if (isFullTextAvailable) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SearchViewModel.SearchMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = selectedSearchMode == mode,
+                                    onClick = { onSearchModeChanged(mode) },
+                                    label = { Text(mode.label) },
+                                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                )
+                            }
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Audience.entries.forEach { audience ->
+                            FilterChip(
+                                selected = selectedAudience == audience,
+                                onClick = { onAudienceChanged(audience) },
+                                label = { Text(audience.label) },
+                                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                            )
+                        }
                     }
                 }
             }
@@ -138,17 +162,31 @@ fun SearchResultsContent(
                 }
                 itemsIndexed(
                     items = searchResults,
-                    key = { _, result ->
+                    key = { idx, result ->
                         when (result) {
-                            is SearchResult.Topic -> "t_${result.topicId}"
-                            is SearchResult.Graphic -> "g_${result.graphicId}"
+                            is SearchResult.Topic -> "t_${result.topicId}_${result.sectionId.orEmpty()}_$idx"
+                            is SearchResult.Graphic -> "g_${result.graphicId}_$idx"
                         }
                     }
                 ) { idx, result ->
+                    val overlineText = when (result) {
+                        is SearchResult.Topic -> result.sectionTitle
+                        is SearchResult.Graphic -> buildString {
+                            append(if (result.subtype == "graphic_table") "Table" else "Graphic")
+                            if (!result.parentTopicTitle.isNullOrBlank()) {
+                                append(" • ")
+                                append(result.parentTopicTitle)
+                            }
+                        }
+                    }
+                    val snippetText = when (result) {
+                        is SearchResult.Topic -> result.snippet
+                        is SearchResult.Graphic -> result.snippet
+                    }
                     SegmentedListItem(
                         onClick = {
                             when (result) {
-                                is SearchResult.Topic -> onTopicSelected(result.topicId)
+                                is SearchResult.Topic -> onTopicSectionSelected(result.topicId, result.sectionId)
                                 is SearchResult.Graphic -> onGraphicSelected(result.graphicId)
                             }
                         },
@@ -156,7 +194,25 @@ fun SearchResultsContent(
                         modifier = Modifier
                             .padding(horizontal = adaptiveInfo.horizontalMargin)
                             .pointerHoverIcon(PointerIcon.Hand),
-                        content = { Text(result.title) }
+                        overlineContent = overlineText?.let { label ->
+                            {
+                                Text(
+                                    text = label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        },
+                        content = { Text(result.title) },
+                        supportingContent = snippetText?.let { snip ->
+                            {
+                                Text(
+                                    text = snip,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     )
                 }
             }

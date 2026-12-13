@@ -98,6 +98,7 @@ class ClinRefDatabase:
         self._toc_conn: Optional[sqlite3.Connection] = None
         self._asset_conn: Optional[sqlite3.Connection] = None
         self._unidex_conn: Optional[sqlite3.Connection] = None
+        self._fts_conn: Optional[sqlite3.Connection] = None
 
     def _get_conn(self, attr: str, filename: str) -> sqlite3.Connection:
         with self._lock:
@@ -121,11 +122,28 @@ class ClinRefDatabase:
 
     def close(self):
         with self._lock:
-            for attr in ("_toc_conn", "_asset_conn", "_unidex_conn"):
+            for attr in ("_toc_conn", "_asset_conn", "_unidex_conn", "_fts_conn"):
                 conn = getattr(self, attr)
                 if conn:
                     conn.close()
                     setattr(self, attr, None)
+
+    @property
+    def fts(self) -> Optional[sqlite3.Connection]:
+        """Optional connection to clinref_fts5.db (returns None if not built/present)."""
+        with self._lock:
+            if self._fts_conn is not None:
+                return self._fts_conn
+            path = self.db_dir / "clinref_fts5.db"
+            if not path.exists():
+                return None
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            self._fts_conn = conn
+            return conn
+
+    def has_fts_db(self) -> bool:
+        return (self.db_dir / "clinref_fts5.db").exists()
 
     # ── Search ──────────────────────────────────────────────────────────
 
@@ -261,116 +279,412 @@ class ClinRefDatabase:
         """Search topics using unidex with replac normalization, gap-tolerant multi-token, and weight anchoring."""
         return self.search_topics_detailed(query, limit=limit)["results"]
 
-    def search_topics_detailed(self, query: str, limit: int = 10) -> dict[str, Any]:
-        """Search topics and return results plus match_type, effective_query, and dropped_tokens."""
-        clean = query.strip().lower()
-        if not clean:
-            return {"results": [], "match_type": "empty", "effective_query": "", "dropped_tokens": []}
+    _TABLE_INTENT_TOKENS = frozenset({
+        "table", "tables", "food", "foods", "fiber", "score", "scores",
+        "criteria", "staging", "classification", "comparison", "chart", "regimen", "regimens"
+    })
+    _FTS_MIN_AND_HITS = 5
 
-        with self._lock:
-            # 1. Direct exact match (never perturb valid exact keys like "a1c")
-            valid = self._search_unidex_valid(clean)
+    @staticmethod
+    def _build_fts5_match_query(tokens: list[str], use_or: bool = False) -> str:
+        clean_terms: list[str] = []
+        seen: set[str] = set()
+        for raw in tokens:
+            for part in re.split(r"[^a-z0-9]+", raw.lower()):
+                if (len(part) >= 2 or (len(part) == 1 and part.isdigit())) and part not in seen:
+                    seen.add(part)
+                    clean_terms.append(part)
+                if len(clean_terms) >= 8:
+                    break
+            if len(clean_terms) >= 8:
+                break
+        if not clean_terms:
+            return ""
+        joiner = " OR " if use_or else " AND "
+        return joiner.join(f'"{t}"' for t in clean_terms)
+
+    def _should_trigger_fts(self, match_type: str, tokens: list[str]) -> bool:
+        if not self.has_fts_db() or not tokens:
+            return False
+        return (
+            match_type in ("empty", "anchor_fallback")
+            or len(tokens) >= 2
+            or any(t in self._TABLE_INTENT_TOKENS for t in tokens)
+        )
+
+    def _resolve_primary_parents_for_graphics(self, graphic_ids: list[str]) -> dict[str, tuple[str, str]]:
+        fts_conn = self.fts
+        if not fts_conn or not graphic_ids:
+            return {}
+        out: dict[str, tuple[str, str]] = {}
+        for i in range(0, len(graphic_ids), 200):
+            chunk = graphic_ids[i : i + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                rows = fts_conn.execute(
+                    f"""
+                    SELECT graphic_id, topic_id, topic_subtype
+                    FROM graphic_topics
+                    WHERE graphic_id IN ({placeholders})
+                    ORDER BY CASE topic_subtype
+                        WHEN 'medical_review' THEN 0
+                        WHEN 'medical_society_guidelines' THEN 1
+                        WHEN 'drug_general' THEN 2
+                        WHEN 'medical_patient' THEN 3
+                        WHEN 'medical_basics' THEN 4
+                        ELSE 5
+                    END ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    gid = str(r["graphic_id"])
+                    if gid not in out:
+                        tid = str(r["topic_id"])
+                        out[gid] = (tid, self.get_topic_title(tid) or tid)
+            except Exception:
+                pass
+        return out
+
+    def _execute_fts5_query(
+        self,
+        match_expr: str,
+        *,
+        include_media: bool = False,
+        include_snippets: bool = True,
+        limit: int = 25,
+        kinds_override: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        fts_conn = self.fts
+        if not fts_conn or not match_expr:
+            return []
+        kinds = kinds_override or ("d.kind IN (1, 2, 3, 4)" if include_media else "d.kind IN (1, 2, 3)")
+        snip_col = "snippet(clinref_fts, 2, '', '', '…', 18) AS snip" if include_snippets else "'' AS snip"
+        sql = f"""
+            SELECT
+                d.kind,
+                d.entity_id,
+                d.section_id,
+                d.topic_subtype,
+                d.topic_title,
+                d.heading,
+                bm25(clinref_fts, 10.0, 6.0, 1.0) * (
+                    CASE d.topic_subtype
+                        WHEN 'medical_review' THEN 1.35
+                        WHEN 'medical_society_guidelines' THEN 1.30
+                        WHEN 'calc_professional' THEN 1.25
+                        WHEN 'drug_general' THEN 1.20
+                        WHEN 'graphic_table' THEN 1.15
+                        WHEN 'drug_pediatric' THEN 1.10
+                        WHEN 'medical_basics' THEN 0.75
+                        WHEN 'medical_patient' THEN 0.70
+                        ELSE 1.0
+                    END
+                ) AS weighted_score,
+                {snip_col}
+            FROM clinref_fts
+            JOIN fts_docs d ON d.id = clinref_fts.rowid
+            WHERE {kinds} AND clinref_fts MATCH ?
+            ORDER BY weighted_score ASC
+            LIMIT ?
+        """
+        try:
+            rows = fts_conn.execute(sql, (match_expr, limit)).fetchall()
+        except Exception:
+            return []
+        hits = [
+            {
+                "kind": int(r["kind"]),
+                "entity_id": str(r["entity_id"]),
+                "section_id": str(r["section_id"]) if r["section_id"] is not None else None,
+                "topic_subtype": str(r["topic_subtype"]),
+                "topic_title": str(r["topic_title"]),
+                "heading": str(r["heading"]),
+                "score": float(r["weighted_score"]),
+                "snippet": str(r["snip"] or "").strip(),
+            }
+            for r in rows
+        ]
+        gids = list(dict.fromkeys(h["entity_id"] for h in hits if h["kind"] in (2, 4)))
+        parents = self._resolve_primary_parents_for_graphics(gids)
+        for h in hits:
+            if h["kind"] in (2, 4) and h["entity_id"] in parents:
+                pid, ptitle = parents[h["entity_id"]]
+                h["parent_topic_id"] = pid
+                h["parent_topic_title"] = ptitle
+        return hits
+
+    def _search_fts_with_and_fallback(
+        self,
+        tokens: list[str],
+        *,
+        include_media: bool = False,
+        include_snippets: bool = True,
+        limit: int = 25,
+        kinds_override: Optional[str] = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        and_expr = self._build_fts5_match_query(tokens, use_or=False)
+        if not and_expr:
+            return [], False
+        and_hits = self._execute_fts5_query(
+            and_expr,
+            include_media=include_media,
+            include_snippets=include_snippets,
+            limit=limit,
+            kinds_override=kinds_override,
+        )
+        if len(and_hits) >= self._FTS_MIN_AND_HITS or len(tokens) <= 1:
+            return and_hits, bool(and_hits)
+        or_expr = self._build_fts5_match_query(tokens, use_or=True)
+        if not or_expr or or_expr == and_expr:
+            return and_hits, bool(and_hits)
+        or_hits = self._execute_fts5_query(
+            or_expr,
+            include_media=include_media,
+            include_snippets=include_snippets,
+            limit=limit,
+            kinds_override=kinds_override,
+        )
+        seen: set[tuple[int, str, str]] = set()
+        merged: list[dict[str, Any]] = []
+        for h in and_hits + or_hits:
+            key = (h["kind"], h["entity_id"], h["section_id"] or "")
+            if key not in seen:
+                seen.add(key)
+                merged.append(h)
+            if len(merged) >= limit:
+                break
+        return merged, bool(and_hits)
+
+    def _search_unidex_cascade(
+        self,
+        clean: str,
+        rules: dict[str, Any],
+        fixed_tokens: list[str],
+        stopword_free: list[str],
+        filler_free: list[str],
+        limit: int,
+    ) -> dict[str, Any]:
+        # 1. Direct exact match (never perturb valid exact keys like "a1c")
+        valid = self._search_unidex_valid(clean)
+        if valid:
+            return {
+                "results": valid[:limit],
+                "match_type": "exact",
+                "effective_query": clean,
+                "dropped_tokens": [],
+            }
+
+        # 2. Replac normalization cascade (misspellings M, stopwords S, fillers F, synonyms =)
+        candidates: list[str] = []
+        seen_cand: set[str] = {clean, ""}
+        for cand in (
+            " ".join(fixed_tokens),
+            " ".join(stopword_free),
+            " ".join(filler_free),
+            rules["synonyms"].get(clean, ""),
+            rules["synonyms"].get(" ".join(stopword_free), ""),
+            " ".join(rules["synonyms"].get(t, t) for t in stopword_free),
+        ):
+            if cand not in seen_cand:
+                seen_cand.add(cand)
+                candidates.append(cand)
+
+        for cand in candidates:
+            valid = self._search_unidex_valid(cand)
             if valid:
                 return {
                     "results": valid[:limit],
-                    "match_type": "exact",
-                    "effective_query": clean,
+                    "match_type": "normalized",
+                    "effective_query": cand,
                     "dropped_tokens": [],
                 }
 
-            # 2. Replac normalization cascade (misspellings M, stopwords S, fillers F, synonyms =)
+        # 3. Gap-tolerant multi-token matching BEFORE single-token anchor fallback
+        tokens = filler_free or stopword_free
+        if len(tokens) >= 2:
+            weighted = self._rank_tokens_by_weight(tokens)
+            sig_tokens = [t for t, _ in weighted if len(t) >= 2]
+
+            all_tok_queries = list(dict.fromkeys(
+                self._find_queries_containing_tokens(sig_tokens, include_hidden=False)
+                + self._find_queries_containing_tokens(sig_tokens, include_hidden=True)
+            ))
+            for cq in all_tok_queries:
+                valid = self._search_unidex_valid(cq)
+                if valid:
+                    dropped = [t for t in sig_tokens if t not in cq.lower()]
+                    return {
+                        "results": valid[:limit],
+                        "match_type": "multi_token",
+                        "effective_query": cq,
+                        "dropped_tokens": dropped,
+                    }
+
+            if len(weighted) >= 3 and weighted[0][1] > 0:
+                anchor = weighted[0][0]
+                other_tokens = [t for t, _ in weighted[1:] if len(t) > 2]
+                for other in other_tokens:
+                    for cq in self._find_queries_containing_tokens([anchor, other], include_hidden=False):
+                        valid = self._search_unidex_valid(cq)
+                        if valid:
+                            dropped = [t for t in sig_tokens if t not in cq.lower()]
+                            return {
+                                "results": valid[:limit],
+                                "match_type": "multi_token",
+                                "effective_query": cq,
+                                "dropped_tokens": dropped,
+                            }
+
+            title_hits = self._filter_existing_topic_assets(self._find_topics_by_title_tokens(sig_tokens))
+            if title_hits:
+                return {
+                    "results": title_hits[:limit],
+                    "match_type": "multi_token",
+                    "effective_query": " ".join(sig_tokens),
+                    "dropped_tokens": [],
+                }
+
+        # 4. Single-token clinical-weight anchor fallback (explicitly surfaces dropped_tokens)
+        if tokens:
+            weighted = self._rank_tokens_by_weight(tokens)
+            if weighted and weighted[0][1] > 0:
+                anchor = weighted[0][0]
+                dropped = [t for t, _ in weighted[1:] if len(t) >= 2 and t != anchor]
+                for cq in self._find_queries_by_anchor(anchor):
+                    valid = self._search_unidex_valid(cq)
+                    if valid:
+                        return {
+                            "results": valid[:limit],
+                            "match_type": "anchor_fallback",
+                            "effective_query": cq,
+                            "dropped_tokens": dropped,
+                        }
+
+        return {"results": [], "match_type": "empty", "effective_query": clean, "dropped_tokens": []}
+
+    def search_topics_detailed(self, query: str, limit: int = 10) -> dict[str, Any]:
+        """Search topics via unidex + optional adaptive FTS5 section/table enrichment."""
+        clean = query.strip().lower()
+        if not clean:
+            return {
+                "results": [],
+                "match_type": "empty",
+                "effective_query": "",
+                "dropped_tokens": [],
+                "matched_sections": [],
+                "matched_tables": [],
+            }
+
+        with self._lock:
             rules = self._get_replac_rules()
             raw_tokens = [w for w in clean.replace("-", " ").split() if w]
             fixed_tokens = [rules["misspellings"].get(t, t) for t in raw_tokens]
             stopword_free = [t for t in fixed_tokens if t not in rules["stopwords"]]
             filler_free = [t for t in stopword_free if t not in rules["fillers"]]
+            sig_fts_tokens = list(dict.fromkeys(filler_free or stopword_free))
 
-            candidates: list[str] = []
-            seen_cand: set[str] = {clean, ""}
-            for cand in (
-                " ".join(fixed_tokens),
-                " ".join(stopword_free),
-                " ".join(filler_free),
-                rules["synonyms"].get(clean, ""),
-                rules["synonyms"].get(" ".join(stopword_free), ""),
-                " ".join(rules["synonyms"].get(t, t) for t in stopword_free),
-            ):
-                if cand not in seen_cand:
-                    seen_cand.add(cand)
-                    candidates.append(cand)
+            unidex_out = self._search_unidex_cascade(
+                clean, rules, fixed_tokens, stopword_free, filler_free, limit=limit
+            )
+            unidex_out.setdefault("matched_sections", [])
+            unidex_out.setdefault("matched_tables", [])
 
-            for cand in candidates:
-                valid = self._search_unidex_valid(cand)
-                if valid:
-                    return {
-                        "results": valid[:limit],
-                        "match_type": "normalized",
-                        "effective_query": cand,
-                        "dropped_tokens": [],
-                    }
+            if not self._should_trigger_fts(unidex_out["match_type"], sig_fts_tokens):
+                return unidex_out
 
-            # 3. Gap-tolerant multi-token matching BEFORE single-token anchor fallback
-            tokens = filler_free or stopword_free
-            if len(tokens) >= 2:
-                weighted = self._rank_tokens_by_weight(tokens)
-                sig_tokens = [t for t, _ in weighted if len(t) >= 2]
+            fts_hits, matched_all = self._search_fts_with_and_fallback(
+                sig_fts_tokens, include_media=False, include_snippets=True, limit=25
+            )
+            base_tables = [h for h in fts_hits if h["kind"] == 2]
+            if len(base_tables) < 2:
+                extra_tables, _ = self._search_fts_with_and_fallback(
+                    sig_fts_tokens,
+                    include_media=False,
+                    include_snippets=True,
+                    limit=4,
+                    kinds_override="d.kind = 2",
+                )
+                seen_tbl_ids = {h["entity_id"] for h in base_tables}
+                table_hits = base_tables + [h for h in extra_tables if h["entity_id"] not in seen_tbl_ids]
+            else:
+                table_hits = base_tables
 
-                all_tok_queries = list(dict.fromkeys(
-                    self._find_queries_containing_tokens(sig_tokens, include_hidden=False)
-                    + self._find_queries_containing_tokens(sig_tokens, include_hidden=True)
-                ))
-                for cq in all_tok_queries:
-                    valid = self._search_unidex_valid(cq)
-                    if valid:
-                        dropped = [t for t in sig_tokens if t not in cq.lower()]
-                        return {
-                            "results": valid[:limit],
-                            "match_type": "multi_token",
-                            "effective_query": cq,
-                            "dropped_tokens": dropped,
-                        }
+            if not fts_hits and not table_hits:
+                return unidex_out
 
-                if len(weighted) >= 3 and weighted[0][1] > 0:
-                    anchor = weighted[0][0]
-                    other_tokens = [t for t, _ in weighted[1:] if len(t) > 2]
-                    for other in other_tokens:
-                        for cq in self._find_queries_containing_tokens([anchor, other], include_hidden=False):
-                            valid = self._search_unidex_valid(cq)
-                            if valid:
-                                dropped = [t for t in sig_tokens if t not in cq.lower()]
-                                return {
-                                    "results": valid[:limit],
-                                    "match_type": "multi_token",
-                                    "effective_query": cq,
-                                    "dropped_tokens": dropped,
-                                }
+            # Extract valid topic rows from FTS hits
+            cand_topics: dict[str, dict] = {}
+            for h in fts_hits + table_hits:
+                if h["kind"] in (1, 3):
+                    tid = h["entity_id"]
+                    if tid not in cand_topics:
+                        cand_topics[tid] = {"id": tid, "title": h["topic_title"], "url": f"Topic-{tid}"}
+                elif h["kind"] == 2 and h.get("parent_topic_id"):
+                    pid = h["parent_topic_id"]
+                    if pid not in cand_topics:
+                        ptitle = h.get("parent_topic_title") or self.get_topic_title(pid) or pid
+                        cand_topics[pid] = {"id": pid, "title": ptitle, "url": f"Topic-{pid}"}
+            fts_topic_rows = self._filter_existing_topic_assets(list(cand_topics.values()))
 
-                title_hits = self._filter_existing_topic_assets(self._find_topics_by_title_tokens(sig_tokens))
-                if title_hits:
-                    return {
-                        "results": title_hits[:limit],
-                        "match_type": "multi_token",
-                        "effective_query": " ".join(sig_tokens),
-                        "dropped_tokens": [],
-                    }
+            primary_rows = list(unidex_out["results"])
+            if unidex_out["dropped_tokens"] and matched_all:
+                ordered_source = primary_rows[:2] + fts_topic_rows[:2] + primary_rows[2:] + fts_topic_rows[2:]
+            else:
+                ordered_source = primary_rows + fts_topic_rows
 
-            # 4. Single-token clinical-weight anchor fallback (explicitly surfaces dropped_tokens)
-            if tokens:
-                weighted = self._rank_tokens_by_weight(tokens)
-                if weighted and weighted[0][1] > 0:
-                    anchor = weighted[0][0]
-                    dropped = [t for t, _ in weighted[1:] if len(t) >= 2 and t != anchor]
-                    for cq in self._find_queries_by_anchor(anchor):
-                        valid = self._search_unidex_valid(cq)
-                        if valid:
-                            return {
-                                "results": valid[:limit],
-                                "match_type": "anchor_fallback",
-                                "effective_query": cq,
-                                "dropped_tokens": dropped,
-                            }
+            seen_ids: set[str] = set()
+            merged_rows: list[dict] = []
+            for r in ordered_source:
+                rid = str(r.get("id") or "")
+                if rid and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    merged_rows.append(r)
 
-            return {"results": [], "match_type": "empty", "effective_query": clean, "dropped_tokens": []}
+            matched_sections: list[dict[str, str]] = []
+            seen_secs: set[tuple[str, str]] = set()
+            for h in fts_hits:
+                if h["kind"] == 1 and h.get("section_id"):
+                    key = (h["entity_id"], h["section_id"])
+                    if key not in seen_secs:
+                        seen_secs.add(key)
+                        matched_sections.append({
+                            "topicId": h["entity_id"],
+                            "topicTitle": h["topic_title"],
+                            "sectionId": h["section_id"],
+                            "heading": h["heading"],
+                            "snippet": h["snippet"],
+                        })
+                    if len(matched_sections) >= 5:
+                        break
+
+            matched_tables: list[dict[str, Optional[str]]] = []
+            seen_tbls: set[str] = set()
+            for h in table_hits:
+                if h["entity_id"] not in seen_tbls:
+                    seen_tbls.add(h["entity_id"])
+                    matched_tables.append({
+                        "graphicId": h["entity_id"],
+                        "title": h["topic_title"],
+                        "parentTopicId": h.get("parent_topic_id"),
+                        "parentTopicTitle": h.get("parent_topic_title"),
+                        "snippet": h["snippet"],
+                    })
+                    if len(matched_tables) >= 4:
+                        break
+
+            final_match = unidex_out["match_type"]
+            if final_match == "empty" and merged_rows:
+                final_match = "fts_hybrid"
+
+            return {
+                "results": merged_rows[:limit],
+                "match_type": final_match,
+                "effective_query": unidex_out["effective_query"] or clean,
+                "dropped_tokens": unidex_out["dropped_tokens"],
+                "matched_sections": matched_sections,
+                "matched_tables": matched_tables,
+            }
 
     def _search_unidex(self, query: str) -> list[dict]:
         """Search unidex.en.sqlite for exact query → topic hits."""

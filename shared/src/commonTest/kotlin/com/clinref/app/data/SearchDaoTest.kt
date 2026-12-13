@@ -200,4 +200,146 @@ class SearchDaoTest {
         assertEquals(SearchDao.SearchMatchType.EMPTY, patientOutcome.matchType)
         assertTrue(patientOutcome.results.isEmpty())
     }
+
+    private fun createInMemoryFtsDb(): SQLiteConnection {
+        val ftsDb = BundledSQLiteDriver().open(":memory:")
+        ftsDb.useExecute(
+            """
+            CREATE TABLE fts_docs (
+                id INTEGER PRIMARY KEY,
+                kind INTEGER NOT NULL,
+                entity_id TEXT NOT NULL,
+                section_id TEXT,
+                topic_subtype TEXT NOT NULL,
+                topic_title TEXT NOT NULL,
+                heading TEXT NOT NULL,
+                body TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        ftsDb.useExecute(
+            """
+            CREATE VIRTUAL TABLE clinref_fts USING fts5(
+                topic_title,
+                heading,
+                body,
+                content='fts_docs',
+                content_rowid='id',
+                tokenize='porter unicode61 remove_diacritics 2'
+            )
+            """.trimIndent()
+        )
+        ftsDb.useExecute(
+            """
+            CREATE TABLE graphic_topics (
+                graphic_id TEXT NOT NULL,
+                topic_id TEXT NOT NULL,
+                table_label TEXT,
+                topic_subtype TEXT,
+                PRIMARY KEY (graphic_id, topic_id)
+            )
+            """.trimIndent()
+        )
+        return ftsDb
+    }
+
+    private fun insertFtsDoc(
+        ftsDb: SQLiteConnection,
+        id: Long,
+        kind: Int,
+        entityId: String,
+        sectionId: String?,
+        subtype: String,
+        title: String,
+        heading: String,
+        body: String
+    ) {
+        ftsDb.useExecute(
+            "INSERT INTO fts_docs (id, kind, entity_id, section_id, topic_subtype, topic_title, heading, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            bind = {
+                it.bindLong(1, id)
+                it.bindLong(2, kind.toLong())
+                it.bindText(3, entityId)
+                if (sectionId != null) it.bindText(4, sectionId) else it.bindNull(4)
+                it.bindText(5, subtype)
+                it.bindText(6, title)
+                it.bindText(7, heading)
+                it.bindText(8, body)
+            }
+        )
+        ftsDb.useExecute(
+            "INSERT INTO clinref_fts (rowid, topic_title, heading, body) VALUES (?, ?, ?, ?)",
+            bind = {
+                it.bindLong(1, id)
+                it.bindText(2, title)
+                it.bindText(3, heading)
+                it.bindText(4, body)
+            }
+        )
+    }
+
+    @Test
+    fun `fts5 fallback surfaces matchedSections and matchedTables and resolves graphic parent topics`() {
+        val ftsDb = createInMemoryFtsDb()
+        try {
+            insertTopic("2636", "Management of chronic constipation in adults")
+            insertTopic("112420", "Prenatal care: Patient education and safety")
+            insertFtsDoc(
+                ftsDb, 1L, 1, "2636", "H3894129084", "medical_review",
+                "Management of chronic constipation in adults",
+                "Optimizing fiber and fluid intake > High-fiber foods",
+                "Dietary fiber from fruits, prunes, and vegetables improves constipation."
+            )
+            insertFtsDoc(
+                ftsDb, 2L, 1, "112420", "H3652078498", "medical_review",
+                "Prenatal care: Patient education and safety",
+                "Constipation",
+                "Increasing dietary fiber and fluids is the preferred first-line treatment in pregnancy."
+            )
+            insertFtsDoc(
+                ftsDb, 3L, 2, "122822", null, "graphic_table",
+                "Amount of fiber in different foods",
+                "Amount of fiber in different foods",
+                "Apple (with skin) | 1 medium apple | 4.4 g\nPrunes | 1 cup | 12.4 g"
+            )
+            insertFtsDoc(
+                ftsDb, 4L, 4, "999001", null, "graphic_figure",
+                "Dietary fiber digestion diagram",
+                "Dietary fiber digestion diagram",
+                "Colonic transit illustration"
+            )
+            ftsDb.useExecute(
+                "INSERT INTO graphic_topics (graphic_id, topic_id, table_label, topic_subtype) VALUES ('122822', '2636', 'table 1', 'medical_review')"
+            )
+
+            val dbManager = mockk<DatabaseManager>(relaxed = true)
+            every { dbManager.getUnidexDb() } returns unidexDb
+            every { dbManager.getAssetsDb() } returns assetsDb
+            every { dbManager.hasFtsDb() } returns true
+            every { dbManager.getFtsDbOrNull() } returns ftsDb
+            val hybridDao = SearchDao(dbManager)
+
+            val outcome = hybridDao.searchTopicsDetailed("fiber foods")
+            assertEquals(SearchDao.SearchMatchType.FTS_HYBRID, outcome.matchType)
+            assertTrue(outcome.results.any { it["topic_id"] == "2636" })
+            assertTrue(outcome.matchedSections.any { it.topicId == "2636" && it.sectionId == "H3894129084" })
+            assertTrue(outcome.matchedTables.any { it.graphicId == "122822" && it.parentTopicId == "2636" })
+            // Non-table media (kind=4) must NOT leak into AI matchedTables
+            assertTrue(outcome.matchedTables.none { it.graphicId == "999001" })
+
+            // UI search (includeMedia = true) includes kind=4 media as well
+            val uiHits = hybridDao.searchFts("fiber", includeMedia = true, includeSnippets = true)
+            assertTrue(uiHits.any { it.kind == 4 && it.entityId == "999001" })
+
+            // Reverse graphic lookup
+            val parents = hybridDao.getTopicsForGraphic("122822")
+            assertEquals(listOf("2636"), parents.map { it["topic_id"] })
+
+            // Malformed FTS syntax query is safely sanitized without throwing
+            val weirdHits = hybridDao.searchFts("fiber: (\"foods\") OR NOT * ^")
+            assertTrue(weirdHits.isNotEmpty())
+        } finally {
+            ftsDb.close()
+        }
+    }
 }

@@ -57,6 +57,24 @@ class SearchResultTopicItem(BaseModel):
         return self.model_dump_json()
 
 
+class MatchedSectionHint(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    topicId: str = Field(default="", alias="topic_id")
+    topicTitle: str = Field(default="", alias="topic_title")
+    sectionId: str = Field(default="", alias="section_id")
+    heading: str = ""
+    snippet: str = ""
+
+
+class MatchedTableHint(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    graphicId: str = Field(default="", alias="graphic_id")
+    title: str = ""
+    parentTopicId: Optional[str] = Field(default=None, alias="parent_topic_id")
+    parentTopicTitle: Optional[str] = Field(default=None, alias="parent_topic_title")
+    snippet: str = ""
+
+
 class SearchTopicsResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
     query: str = ""
@@ -67,6 +85,8 @@ class SearchTopicsResponse(BaseModel):
     refinedQuery: Optional[str] = Field(default=None, alias="refined_query")
     matchType: Optional[str] = Field(default=None, alias="match_type")
     droppedTokens: List[str] = Field(default_factory=list, alias="dropped_tokens")
+    matchedSections: List[MatchedSectionHint] = Field(default_factory=list, alias="matched_sections")
+    matchedTables: List[MatchedTableHint] = Field(default_factory=list, alias="matched_tables")
     error: Optional[str] = None
 
     @property
@@ -511,11 +531,15 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
         match_type = detailed.get("match_type") or "exact"
         effective_query = detailed.get("effective_query") or clean_query
         dropped_tokens = list(detailed.get("dropped_tokens") or [])
+        matched_sections = [MatchedSectionHint(**s) for s in (detailed.get("matched_sections") or [])]
+        matched_tables = [MatchedTableHint(**t) for t in (detailed.get("matched_tables") or [])]
     else:
         results = _db.search_topics(clean_query, limit=effective_limit)
         match_type = "exact" if results else "empty"
         effective_query = clean_query
         dropped_tokens = []
+        matched_sections = []
+        matched_tables = []
 
     if results:
         formatted = [
@@ -536,6 +560,8 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
                 ),
                 matchType="anchor_fallback",
                 droppedTokens=dropped_tokens,
+                matchedSections=matched_sections,
+                matchedTables=matched_tables,
             )
 
         word_count = len(clean_query.split())
@@ -554,6 +580,8 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
             message="Success",
             matchType=match_type,
             droppedTokens=dropped_tokens,
+            matchedSections=matched_sections,
+            matchedTables=matched_tables,
         )
 
     # No direct hit: consult the typeahead vocabulary once, then retry its best terms.

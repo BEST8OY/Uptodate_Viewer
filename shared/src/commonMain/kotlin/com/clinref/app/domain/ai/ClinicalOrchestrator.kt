@@ -685,7 +685,9 @@ class ClinicalOrchestrator(
                                 patientProfileText = accumulator.getPatientProfile()?.toSystemBlock().orEmpty(),
                                 query = query,
                                 candidates = candidatePool,
-                                config = decisionConfig
+                                config = decisionConfig,
+                                matchedSections = resp.matchedSections,
+                                matchedTables = resp.matchedTables
                             )
                             onDecisionTokens(rerank.usage.totalInputTokens)
                             if (rerank.requiresTableData) {

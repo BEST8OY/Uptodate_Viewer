@@ -212,7 +212,9 @@ class MedicalDatabaseTools(
                     refine_with = anchorSuggestions,
                     message = "Partial anchor match on '${outcome.effectiveQuery}'$droppedNote. Check 'refine_with' or run separate searchTopics calls for unmatched entities.",
                     matchType = "anchor_fallback",
-                    droppedTokens = outcome.droppedTokens
+                    droppedTokens = outcome.droppedTokens,
+                    matchedSections = outcome.matchedSections,
+                    matchedTables = outcome.matchedTables
                 )
             }
 
@@ -237,7 +239,9 @@ class MedicalDatabaseTools(
                 refine_with = proactiveRefines,
                 message = "Success",
                 matchType = outcome.matchType.name.lowercase(),
-                droppedTokens = outcome.droppedTokens
+                droppedTokens = outcome.droppedTokens,
+                matchedSections = outcome.matchedSections,
+                matchedTables = outcome.matchedTables
             )
         }
 

@@ -357,6 +357,46 @@ class TurnContextAccumulator(
                     }
                 }
             }
+            for (sec in res.matchedSections) {
+                if (sec.topicId.isNotBlank()) {
+                    if (AiJsonUtils.isValidTopicTitle(sec.topicTitle) && !topicTitles.containsKey(sec.topicId)) {
+                        topicTitles[sec.topicId] = sec.topicTitle
+                    }
+                    if (!topicDiscoveryOrder.contains(sec.topicId)) {
+                        topicDiscoveryOrder.add(sec.topicId)
+                    }
+                    if (sec.sectionId.isNotBlank()) {
+                        val secMap = outlineSections[sec.topicId]?.toMutableMap() ?: mutableMapOf()
+                        val cleanHeading = AiJsonUtils.cleanSectionTitle(sec.heading)
+                        if (cleanHeading.isNotBlank() && !secMap.containsKey(sec.sectionId)) {
+                            secMap[sec.sectionId] = cleanHeading
+                            outlineSections[sec.topicId] = secMap
+                        }
+                    }
+                }
+            }
+            for (tbl in res.matchedTables) {
+                val cleanGid = AiJsonUtils.cleanGraphicId(tbl.graphicId)
+                if (cleanGid.isNotBlank()) {
+                    if (tbl.title.isNotBlank() && !graphicTitles.containsKey(cleanGid)) {
+                        graphicTitles[cleanGid] = tbl.title
+                    }
+                    if (!graphicDiscoveryOrder.contains(cleanGid)) {
+                        graphicDiscoveryOrder.add(cleanGid)
+                    }
+                    val parentId = tbl.parentTopicId?.trim().orEmpty()
+                    if (parentId.isNotBlank()) {
+                        graphicToTopic[cleanGid] = parentId
+                        if (tbl.graphicId != cleanGid) {
+                            graphicToTopic[tbl.graphicId] = parentId
+                        }
+                        val parentTitle = tbl.parentTopicTitle.orEmpty()
+                        if (AiJsonUtils.isValidTopicTitle(parentTitle) && !topicTitles.containsKey(parentId)) {
+                            topicTitles[parentId] = parentTitle
+                        }
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "parseSearchResults: ${e.message}")
         }

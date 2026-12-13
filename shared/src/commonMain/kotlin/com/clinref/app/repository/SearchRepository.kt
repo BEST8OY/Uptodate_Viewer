@@ -1,5 +1,7 @@
 package com.clinref.app.repository
 
+import com.clinref.app.data.MatchedSectionHint
+import com.clinref.app.data.MatchedTableHint
 import com.clinref.app.data.SearchDao
 import com.clinref.app.domain.Audience
 import com.clinref.app.domain.SearchResult
@@ -7,12 +9,16 @@ data class SearchRepositoryOutcome(
     val results: List<SearchResult> = emptyList(),
     val matchType: SearchDao.SearchMatchType = SearchDao.SearchMatchType.UNSET,
     val effectiveQuery: String = "",
-    val droppedTokens: List<String> = emptyList()
+    val droppedTokens: List<String> = emptyList(),
+    val matchedSections: List<MatchedSectionHint> = emptyList(),
+    val matchedTables: List<MatchedTableHint> = emptyList()
 )
 
 class SearchRepository(
     private val searchDao: SearchDao
 ) {
+    fun hasFtsDatabase(): Boolean = searchDao.hasFtsDatabase()
+
     fun getTopicTitle(topicId: String): String? {
         return searchDao.getTopicTitle(topicId)
     }
@@ -31,9 +37,46 @@ class SearchRepository(
             results = mapResults(outcome.results),
             matchType = outcome.matchType,
             effectiveQuery = outcome.effectiveQuery,
-            droppedTokens = outcome.droppedTokens
+            droppedTokens = outcome.droppedTokens,
+            matchedSections = outcome.matchedSections,
+            matchedTables = outcome.matchedTables
         )
     }
+
+    fun searchFullText(
+        query: String,
+        audience: Audience = Audience.ALL,
+        limit: Int = 30
+    ): List<SearchResult> {
+        val hits = searchDao.searchFts(
+            query = query,
+            preference = audience.code,
+            includeMedia = true,
+            includeSnippets = true,
+            limit = limit
+        )
+        return hits.map { hit ->
+            when (hit.kind) {
+                2, 4 -> SearchResult.Graphic(
+                    title = hit.topicTitle,
+                    graphicId = hit.entityId,
+                    subtype = hit.topicSubtype,
+                    parentTopicTitle = hit.parentTopicTitle,
+                    snippet = hit.snippet.takeIf { it.isNotBlank() }
+                )
+                else -> SearchResult.Topic(
+                    title = hit.topicTitle,
+                    topicId = hit.entityId,
+                    sectionId = hit.sectionId,
+                    sectionTitle = hit.heading.takeIf { it.isNotBlank() && it != hit.topicTitle },
+                    snippet = hit.snippet.takeIf { it.isNotBlank() }
+                )
+            }
+        }
+    }
+
+    fun getTopicsForGraphic(graphicId: String): List<SearchResult.Topic> =
+        mapResults(searchDao.getTopicsForGraphic(graphicId)).filterIsInstance<SearchResult.Topic>()
 
     private fun mapResults(raw: List<Map<String, String>>): List<SearchResult> =
         raw.map { map ->

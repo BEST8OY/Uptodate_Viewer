@@ -82,6 +82,7 @@ fun TocScreen(
     onGraphicSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
     reselectEvents: Flow<NavKey> = emptyFlow(),
+    onTopicSectionSelected: (String, String?) -> Unit = { topicId, _ -> onTopicSelected(topicId) },
     viewModel: TocViewModel = koinViewModel(),
     searchViewModel: SearchViewModel = koinViewModel()
 ) {
@@ -96,6 +97,8 @@ fun TocScreen(
     val suggestions by searchViewModel.suggestions.collectAsStateWithLifecycle()
     val searchResults by searchViewModel.searchResults.collectAsStateWithLifecycle()
     val selectedAudience by searchViewModel.selectedAudience.collectAsStateWithLifecycle()
+    val selectedSearchMode by searchViewModel.selectedSearchMode.collectAsStateWithLifecycle()
+    val isFullTextAvailable = searchViewModel.isFullTextAvailable
     val isSearchLoading by searchViewModel.isLoading.collectAsStateWithLifecycle()
     val searchNotice by searchViewModel.searchNotice.collectAsStateWithLifecycle()
     val searchError by searchViewModel.error.collectAsStateWithLifecycle()
@@ -292,7 +295,11 @@ fun TocScreen(
                     onAudienceChanged = searchViewModel::onAudienceChanged,
                     onTopicSelected = onTopicSelected,
                     onGraphicSelected = onGraphicSelected,
-                    searchNotice = searchNotice
+                    searchNotice = searchNotice,
+                    selectedSearchMode = selectedSearchMode,
+                    isFullTextAvailable = isFullTextAvailable,
+                    onSearchModeChanged = searchViewModel::onSearchModeChanged,
+                    onTopicSectionSelected = onTopicSectionSelected
                 )
             } else if (!expanded) {
                 when {

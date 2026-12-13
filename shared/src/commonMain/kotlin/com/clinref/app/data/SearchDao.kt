@@ -14,14 +14,30 @@ class SearchDao(
         NORMALIZED,
         MULTI_TOKEN,
         ANCHOR_FALLBACK,
+        FTS_HYBRID,
         EMPTY
     }
+
+    data class FtsSearchHit(
+        val kind: Int,
+        val entityId: String,
+        val sectionId: String?,
+        val topicSubtype: String,
+        val topicTitle: String,
+        val heading: String,
+        val score: Double,
+        val snippet: String = "",
+        val parentTopicId: String? = null,
+        val parentTopicTitle: String? = null
+    )
 
     data class SearchQueryOutcome(
         val results: List<Map<String, String>> = emptyList(),
         val matchType: SearchMatchType = SearchMatchType.UNSET,
         val effectiveQuery: String = "",
-        val droppedTokens: List<String> = emptyList()
+        val droppedTokens: List<String> = emptyList(),
+        val matchedSections: List<MatchedSectionHint> = emptyList(),
+        val matchedTables: List<MatchedTableHint> = emptyList()
     )
 
     private data class ReplacRules(
@@ -34,7 +50,15 @@ class SearchDao(
     private companion object {
         val WHITESPACE_REGEX = Regex("\\s+")
         val NUMERIC_ID_REGEX = Regex("""\d+""")
+        val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+        val TABLE_INTENT_TOKENS = setOf(
+            "table", "tables", "food", "foods", "fiber", "score", "scores",
+            "criteria", "staging", "classification", "comparison", "chart", "regimen", "regimens"
+        )
+        const val FTS_MIN_AND_HITS = 5
     }
+
+    fun hasFtsDatabase(): Boolean = dbManager.hasFtsDb()
     fun getTopicTitle(topicId: String): String? {
         val numericId = extractNumericId(topicId)
 
@@ -254,12 +278,128 @@ class SearchDao(
     fun searchTopics(query: String, preference: String = "X"): List<Map<String, String>> =
         searchTopicsDetailed(query, preference).results
 
+    private data class NormalizedQuery(
+        val rules: ReplacRules,
+        val fixedTokens: List<String>,
+        val stopwordFreeTokens: List<String>,
+        val fillerFreeTokens: List<String>,
+        val significantFtsTokens: List<String>
+    )
+
+    private fun normalizeQueryTokens(clean: String): NormalizedQuery {
+        val rules = getReplacRules()
+        val rawTokens = clean.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
+        val fixedTokens = rawTokens.map { rules.misspellings[it] ?: it }
+        val stopwordFreeTokens = fixedTokens.filter { it !in rules.stopwords }
+        val fillerFreeTokens = stopwordFreeTokens.filter { it !in rules.fillers }
+        val significantFtsTokens = (fillerFreeTokens.ifEmpty { stopwordFreeTokens }).distinct()
+        return NormalizedQuery(rules, fixedTokens, stopwordFreeTokens, fillerFreeTokens, significantFtsTokens)
+    }
+
     fun searchTopicsDetailed(query: String, preference: String = "X"): SearchQueryOutcome {
         val clean = query.trim().lowercase()
         if (clean.isEmpty()) {
             return SearchQueryOutcome(matchType = SearchMatchType.EMPTY)
         }
 
+        val norm = normalizeQueryTokens(clean)
+        val unidexOutcome = searchUnidexCascade(
+            clean = clean,
+            preference = preference,
+            rules = norm.rules,
+            fixedTokens = norm.fixedTokens,
+            stopwordFreeTokens = norm.stopwordFreeTokens,
+            fillerFreeTokens = norm.fillerFreeTokens
+        )
+
+        if (!shouldTriggerFts(unidexOutcome.matchType, norm.significantFtsTokens)) {
+            return unidexOutcome
+        }
+
+        val ftsOutcome = searchFtsWithAndFallback(
+            tokens = norm.significantFtsTokens,
+            preference = preference,
+            includeMedia = false,
+            includeSnippets = true,
+            limit = 25
+        )
+        val baseTableHits = ftsOutcome.hits.filter { it.kind == 2 }
+        val tableHits = if (baseTableHits.size >= 2) {
+            baseTableHits
+        } else {
+            val extraTables = searchFtsWithAndFallback(
+                tokens = norm.significantFtsTokens,
+                preference = preference,
+                includeMedia = false,
+                includeSnippets = true,
+                limit = 4,
+                kindsOverride = "d.kind = 2"
+            ).hits
+            (baseTableHits + extraTables).distinctBy { it.entityId }
+        }
+        if (ftsOutcome.hits.isEmpty() && tableHits.isEmpty()) {
+            return unidexOutcome
+        }
+
+        val allFtsHits = (ftsOutcome.hits + tableHits)
+            .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
+        val ftsTopicRows = extractTopicRowsFromFts(allFtsHits)
+        val interleaveFts = unidexOutcome.droppedTokens.isNotEmpty() && ftsOutcome.matchedAllTokens
+        val mergedRows = mergeUniqueTopicRows(unidexOutcome.results, ftsTopicRows, interleaveFts = interleaveFts)
+        val matchedSections = ftsOutcome.hits
+            .asSequence()
+            .filter { it.kind == 1 && !it.sectionId.isNullOrBlank() }
+            .distinctBy { it.entityId to it.sectionId }
+            .take(5)
+            .map { hit ->
+                MatchedSectionHint(
+                    topicId = hit.entityId,
+                    topicTitle = hit.topicTitle,
+                    sectionId = hit.sectionId.orEmpty(),
+                    heading = hit.heading,
+                    snippet = hit.snippet
+                )
+            }
+            .toList()
+        val matchedTables = tableHits
+            .asSequence()
+            .distinctBy { it.entityId }
+            .take(4)
+            .map { hit ->
+                MatchedTableHint(
+                    graphicId = hit.entityId,
+                    title = hit.topicTitle,
+                    parentTopicId = hit.parentTopicId,
+                    parentTopicTitle = hit.parentTopicTitle,
+                    snippet = hit.snippet
+                )
+            }
+            .toList()
+
+        val finalMatchType = when {
+            unidexOutcome.matchType == SearchMatchType.EMPTY && mergedRows.isNotEmpty() -> SearchMatchType.FTS_HYBRID
+            else -> unidexOutcome.matchType
+        }
+        val finalDropped = unidexOutcome.droppedTokens
+
+        return SearchQueryOutcome(
+            results = mergedRows,
+            matchType = finalMatchType,
+            effectiveQuery = unidexOutcome.effectiveQuery.ifBlank { clean },
+            droppedTokens = finalDropped,
+            matchedSections = matchedSections,
+            matchedTables = matchedTables
+        )
+    }
+
+    private fun searchUnidexCascade(
+        clean: String,
+        preference: String,
+        rules: ReplacRules,
+        fixedTokens: List<String>,
+        stopwordFreeTokens: List<String>,
+        fillerFreeTokens: List<String>
+    ): SearchQueryOutcome {
         // 1. Direct exact match (never perturb working exact keys like "a1c")
         val primaryFiltered = searchUnidexValid(clean, preference)
         if (primaryFiltered.isNotEmpty()) {
@@ -271,12 +411,6 @@ class SearchDao(
         }
 
         // 2. Replac normalization cascade: misspellings (M), stopwords (S), synonyms (=), fillers (F)
-        val rules = getReplacRules()
-        val rawTokens = clean.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
-        val fixedTokens = rawTokens.map { rules.misspellings[it] ?: it }
-        val stopwordFreeTokens = fixedTokens.filter { it !in rules.stopwords }
-        val fillerFreeTokens = stopwordFreeTokens.filter { it !in rules.fillers }
-
         val normalizedCandidates = linkedSetOf<String>()
         normalizedCandidates.add(fixedTokens.joinToString(" "))
         normalizedCandidates.add(stopwordFreeTokens.joinToString(" "))
@@ -382,6 +516,274 @@ class SearchDao(
         }
 
         return SearchQueryOutcome(matchType = SearchMatchType.EMPTY, effectiveQuery = clean)
+    }
+
+    private data class FtsExecutionResult(
+        val hits: List<FtsSearchHit>,
+        val matchedAllTokens: Boolean
+    )
+
+    private fun shouldTriggerFts(matchType: SearchMatchType, tokens: List<String>): Boolean {
+        if (!dbManager.hasFtsDb() || tokens.isEmpty()) return false
+        return matchType == SearchMatchType.EMPTY ||
+            matchType == SearchMatchType.ANCHOR_FALLBACK ||
+            tokens.size >= 2 ||
+            tokens.any { it in TABLE_INTENT_TOKENS }
+    }
+
+    fun searchFts(
+        query: String,
+        preference: String = "X",
+        includeMedia: Boolean = true,
+        includeSnippets: Boolean = true,
+        limit: Int = 30
+    ): List<FtsSearchHit> {
+        val clean = query.trim().lowercase()
+        if (clean.isEmpty() || !dbManager.hasFtsDb()) return emptyList()
+
+        val tokens = normalizeQueryTokens(clean).significantFtsTokens
+        return searchFtsWithAndFallback(
+            tokens = tokens,
+            preference = preference,
+            includeMedia = includeMedia,
+            includeSnippets = includeSnippets,
+            limit = limit
+        ).hits
+    }
+
+    fun getTopicsForGraphic(graphicId: String): List<Map<String, String>> {
+        val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
+        val cleanId = graphicId.trim().removePrefix("Graphic-").removePrefix("graphic-")
+        if (cleanId.isEmpty()) return emptyList()
+
+        val topicIds = try {
+            ftsDb.useQuery(
+                "SELECT topic_id FROM graphic_topics WHERE graphic_id = ?",
+                bind = { it.bindText(1, cleanId) }
+            ) { stmt -> stmt.getText(0) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (topicIds.isEmpty()) return emptyList()
+
+        val resolved = topicIds.map { tid ->
+            mapOf(
+                "topic_id" to tid,
+                "title" to (getTopicTitle(tid) ?: tid)
+            )
+        }
+        return filterExistingTopicAssets(resolved)
+    }
+
+    private fun searchFtsWithAndFallback(
+        tokens: List<String>,
+        preference: String,
+        includeMedia: Boolean,
+        includeSnippets: Boolean,
+        limit: Int,
+        kindsOverride: String? = null
+    ): FtsExecutionResult {
+        val andQuery = buildFts5MatchQuery(tokens, useOr = false)
+        if (andQuery.isEmpty()) return FtsExecutionResult(emptyList(), matchedAllTokens = false)
+
+        val andHits = executeFts5Query(andQuery, preference, includeMedia, includeSnippets, limit, kindsOverride)
+        if (andHits.size >= FTS_MIN_AND_HITS || tokens.size <= 1) {
+            return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
+        }
+
+        val orQuery = buildFts5MatchQuery(tokens, useOr = true)
+        if (orQuery.isEmpty() || orQuery == andQuery) {
+            return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
+        }
+        val orHits = executeFts5Query(orQuery, preference, includeMedia, includeSnippets, limit, kindsOverride)
+        val merged = (andHits + orHits)
+            .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
+            .take(limit)
+        return FtsExecutionResult(merged, matchedAllTokens = andHits.isNotEmpty())
+    }
+
+    internal fun buildFts5MatchQuery(tokens: List<String>, useOr: Boolean): String {
+        val cleanTerms = tokens.flatMap { raw ->
+            raw.lowercase()
+                .split(NON_ALNUM_REGEX)
+                .filter { it.length >= 2 || (it.length == 1 && it[0].isDigit()) }
+        }.distinct().take(8)
+        if (cleanTerms.isEmpty()) return ""
+        val joiner = if (useOr) " OR " else " AND "
+        return cleanTerms.joinToString(joiner) { term -> "\"$term\"" }
+    }
+
+    private fun executeFts5Query(
+        matchExpr: String,
+        preference: String,
+        includeMedia: Boolean,
+        includeSnippets: Boolean,
+        limit: Int,
+        kindsOverride: String? = null
+    ): List<FtsSearchHit> {
+        val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
+        val kindsClause = kindsOverride ?: if (includeMedia) "d.kind IN (1, 2, 3, 4)" else "d.kind IN (1, 2, 3)"
+        val audienceClause = when (preference.uppercase()) {
+            "I" -> "AND d.topic_subtype IN ('medical_patient', 'medical_basics', 'drug_patient', 'calc_patient', 'graphic_table', 'graphic_figure', 'graphic_picture')"
+            "A" -> "AND d.topic_subtype NOT IN ('medical_patient', 'medical_basics', 'drug_patient', 'calc_patient', 'drug_pediatric')"
+            "P" -> "AND d.topic_subtype NOT IN ('medical_patient', 'medical_basics', 'drug_patient', 'calc_patient')"
+            else -> ""
+        }
+        val snippetSelect = if (includeSnippets) {
+            "snippet(clinref_fts, 2, '', '', '…', 18) AS snip"
+        } else {
+            "'' AS snip"
+        }
+
+        val sql = """
+            SELECT
+                d.kind,
+                d.entity_id,
+                d.section_id,
+                d.topic_subtype,
+                d.topic_title,
+                d.heading,
+                bm25(clinref_fts, 10.0, 6.0, 1.0) * (
+                    CASE d.topic_subtype
+                        WHEN 'medical_review' THEN 1.35
+                        WHEN 'medical_society_guidelines' THEN 1.30
+                        WHEN 'calc_professional' THEN 1.25
+                        WHEN 'drug_general' THEN 1.20
+                        WHEN 'graphic_table' THEN 1.15
+                        WHEN 'drug_pediatric' THEN 1.10
+                        WHEN 'medical_basics' THEN 0.75
+                        WHEN 'medical_patient' THEN 0.70
+                        ELSE 1.0
+                    END
+                ) AS weighted_score,
+                $snippetSelect
+            FROM clinref_fts
+            JOIN fts_docs d ON d.id = clinref_fts.rowid
+            WHERE $kindsClause $audienceClause AND clinref_fts MATCH ?
+            ORDER BY weighted_score ASC
+            LIMIT ?
+        """.trimIndent()
+
+        val rawHits = try {
+            ftsDb.useQuery(
+                sql,
+                bind = { stmt ->
+                    stmt.bindText(1, matchExpr)
+                    stmt.bindLong(2, limit.toLong())
+                }
+            ) { stmt ->
+                FtsSearchHit(
+                    kind = stmt.getLong(0).toInt(),
+                    entityId = stmt.getText(1),
+                    sectionId = if (stmt.isNull(2)) null else stmt.getText(2),
+                    topicSubtype = stmt.getText(3),
+                    topicTitle = stmt.getText(4),
+                    heading = stmt.getText(5),
+                    score = stmt.getDouble(6),
+                    snippet = stmt.getText(7).trim()
+                )
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        if (rawHits.isEmpty()) return emptyList()
+        val graphicIds = rawHits.filter { it.kind == 2 || it.kind == 4 }.map { it.entityId }.distinct()
+        val parentMap = resolvePrimaryParentsForGraphics(ftsDb, graphicIds)
+
+        return rawHits.map { hit ->
+            if (hit.kind == 2 || hit.kind == 4) {
+                val parent = parentMap[hit.entityId]
+                hit.copy(parentTopicId = parent?.first, parentTopicTitle = parent?.second)
+            } else {
+                hit
+            }
+        }
+    }
+
+    private fun resolvePrimaryParentsForGraphics(
+        ftsDb: SQLiteConnection,
+        graphicIds: List<String>
+    ): Map<String, Pair<String, String>> {
+        if (graphicIds.isEmpty()) return emptyMap()
+        val result = HashMap<String, Pair<String, String>>(graphicIds.size)
+        for (chunk in graphicIds.chunked(200)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            try {
+                ftsDb.useQuery(
+                    """
+                    SELECT graphic_id, topic_id, topic_subtype
+                    FROM graphic_topics
+                    WHERE graphic_id IN ($placeholders)
+                    ORDER BY CASE topic_subtype
+                        WHEN 'medical_review' THEN 0
+                        WHEN 'medical_society_guidelines' THEN 1
+                        WHEN 'drug_general' THEN 2
+                        WHEN 'medical_patient' THEN 3
+                        WHEN 'medical_basics' THEN 4
+                        ELSE 5
+                    END ASC
+                    """.trimIndent(),
+                    bind = { stmt ->
+                        chunk.forEachIndexed { idx, gid -> stmt.bindText(idx + 1, gid) }
+                    }
+                ) { stmt ->
+                    val gid = stmt.getText(0)
+                    if (!result.containsKey(gid)) {
+                        val tid = stmt.getText(1)
+                        result[gid] = tid to (getTopicTitle(tid) ?: tid)
+                    }
+                }
+            } catch (_: Exception) {
+                // Best-effort parent attribution
+            }
+        }
+        return result
+    }
+
+    private fun extractTopicRowsFromFts(hits: List<FtsSearchHit>): List<Map<String, String>> {
+        val candidates = LinkedHashMap<String, Map<String, String>>()
+        for (hit in hits) {
+            when (hit.kind) {
+                1, 3 -> if (!candidates.containsKey(hit.entityId)) {
+                    candidates[hit.entityId] = mapOf(
+                        "topic_id" to hit.entityId,
+                        "title" to hit.topicTitle
+                    )
+                }
+                2 -> {
+                    val parentId = hit.parentTopicId ?: continue
+                    if (!candidates.containsKey(parentId)) {
+                        candidates[parentId] = mapOf(
+                            "topic_id" to parentId,
+                            "title" to (hit.parentTopicTitle ?: getTopicTitle(parentId) ?: parentId)
+                        )
+                    }
+                }
+            }
+        }
+        return filterExistingTopicAssets(candidates.values.toList())
+    }
+
+    private fun mergeUniqueTopicRows(
+        primary: List<Map<String, String>>,
+        secondary: List<Map<String, String>>,
+        interleaveFts: Boolean = false
+    ): List<Map<String, String>> {
+        if (secondary.isEmpty()) return primary
+        if (primary.isEmpty()) return secondary
+        val orderedSource = if (interleaveFts) {
+            primary.take(2) + secondary.take(2) + primary.drop(2) + secondary.drop(2)
+        } else {
+            primary + secondary
+        }
+        val seen = HashSet<String>(primary.size + secondary.size)
+        val merged = ArrayList<Map<String, String>>(primary.size + secondary.size)
+        for (row in orderedSource) {
+            val id = row["topic_id"] ?: continue
+            if (seen.add(id)) merged.add(row)
+        }
+        return merged
     }
 
     private fun searchUnidexValid(query: String, preference: String): List<Map<String, String>> =

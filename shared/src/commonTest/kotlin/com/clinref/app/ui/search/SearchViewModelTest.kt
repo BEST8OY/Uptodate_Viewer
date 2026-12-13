@@ -223,4 +223,37 @@ class SearchViewModelTest {
         assertEquals(ibuprofenResults, viewModel.searchResults.value)
         assertEquals("Showing results for 'ibuprofen' (unmatched: warfarin)", viewModel.searchNotice.value)
     }
+
+    @Test
+    fun `onSearchModeChanged switches to FULL_TEXT and queries searchFullText with snippets`() = runTest(testDispatcher) {
+        val ftsResults = listOf(
+            SearchResult.Topic(
+                title = "Management of chronic constipation in adults",
+                topicId = "2636",
+                sectionId = "H3894129084",
+                sectionTitle = "High-fiber foods",
+                snippet = "Dietary fiber from fruits and prunes..."
+            ),
+            SearchResult.Graphic(
+                title = "Amount of fiber in different foods",
+                graphicId = "122822",
+                subtype = "graphic_table",
+                parentTopicTitle = "Management of chronic constipation in adults",
+                snippet = "Prunes | 1 cup | 12.4 g"
+            )
+        )
+        every { searchRepository.hasFtsDatabase() } returns true
+        every { searchRepository.searchFullText("fiber foods", Audience.ALL) } returns ftsResults
+
+        val viewModel = createViewModel()
+        assertTrue(viewModel.isFullTextAvailable)
+
+        viewModel.searchQueryState.value = "fiber foods"
+        viewModel.onSearchModeChanged(SearchViewModel.SearchMode.FULL_TEXT)
+        advanceUntilIdle()
+
+        assertEquals(SearchViewModel.SearchMode.FULL_TEXT, viewModel.selectedSearchMode.value)
+        assertEquals(ftsResults, viewModel.searchResults.value)
+        verify(exactly = 1) { searchRepository.searchFullText("fiber foods", Audience.ALL) }
+    }
 }

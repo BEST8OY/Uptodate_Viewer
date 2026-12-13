@@ -163,7 +163,10 @@ fun NavGraph(
                     onGraphicSelected = { graphicId ->
                         selectedGraphicId = graphicId
                     },
-                    reselectEvents = navigator.reselectEvents
+                    reselectEvents = navigator.reselectEvents,
+                    onTopicSectionSelected = { topicId, sectionId ->
+                        navigator.navigate(ContentRoute(topicId, sectionId))
+                    }
                 )
             }
             entry<HistoryRoute>(metadata = metadata { put(RouteKeyMetadata, HistoryRoute) }) {

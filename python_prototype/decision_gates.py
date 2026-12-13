@@ -222,6 +222,26 @@ class OverviewRerankResult(BaseModel):
     input_tokens: int = 0
 
 
+def _build_topic_match_hint_map(
+    matched_sections: Optional[list[dict[str, Any]]] = None,
+    matched_tables: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, str]:
+    per_topic: dict[str, list[str]] = {}
+    for tbl in matched_tables or []:
+        pid = str(tbl.get("parentTopicId") or tbl.get("parent_topic_id") or "").strip()
+        if pid:
+            gid = str(tbl.get("graphicId") or tbl.get("graphic_id") or "").strip()
+            title = str(tbl.get("title") or "").strip()
+            per_topic.setdefault(pid, []).append(f"table [{gid}] {title}")
+    for sec in matched_sections or []:
+        tid = str(sec.get("topicId") or sec.get("topic_id") or "").strip()
+        sid = str(sec.get("sectionId") or sec.get("section_id") or "").strip()
+        if tid and sid:
+            heading = str(sec.get("heading") or "").strip()
+            per_topic.setdefault(tid, []).append(f"section [{sid}] {heading}")
+    return {tid: "; ".join(dict.fromkeys(items))[:200] for tid, items in per_topic.items()}
+
+
 def rank_search_candidates(
     client: DecisionClient,
     question: str,
@@ -230,17 +250,22 @@ def rank_search_candidates(
     query: str = "",
     patient_profile: Optional[Union[PatientProfile, dict, str]] = None,
     config: Optional[DecisionConfig] = None,
+    matched_sections: Optional[list[dict[str, Any]]] = None,
+    matched_tables: Optional[list[dict[str, Any]]] = None,
 ) -> SearchRerankResult:
     """Score searchTopics candidate topics and detect drug-monograph / table intent in one pass."""
     cfg = config or DecisionConfig()
     if not candidates:
         return SearchRerankResult(ok=True)
 
-    candidate_lines = [
-        f"- [{c.get('id', '')}] {c.get('title', '')} ({c.get('type', 'medical')})"
-        for c in candidates
-        if c.get("id")
-    ]
+    hint_map = _build_topic_match_hint_map(matched_sections, matched_tables)
+    candidate_lines = []
+    for c in candidates:
+        cid = str(c.get("id", ""))
+        if not cid:
+            continue
+        hint = f" — {hint_map[cid]}" if cid in hint_map else ""
+        candidate_lines.append(f"- [{cid}] {c.get('title', '')} ({c.get('type', 'medical')}){hint}")
     if not candidate_lines:
         return SearchRerankResult(ok=True)
 

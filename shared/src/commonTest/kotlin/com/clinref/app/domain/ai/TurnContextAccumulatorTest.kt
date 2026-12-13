@@ -1034,5 +1034,36 @@ class TurnContextAccumulatorTest {
         assertFalse(inventory.contains("[Graphic-118967]"))
         assertFalse(inventory.contains("Chest Radiograph Figure"))
     }
+
+    @Test
+    fun `searchTopics matchedTables attributes parent topic even when getTopicOverview is skipped`() {
+        val searchJson = """{
+            "query": "fiber foods",
+            "results": [{"id": "2636", "title": "Management of chronic constipation in adults", "type": "medical"}],
+            "matchedSections": [
+                {"topicId": "2636", "topicTitle": "Management of chronic constipation in adults", "sectionId": "H3894129084", "heading": "High-fiber foods", "snippet": "..."}
+            ],
+            "matchedTables": [
+                {"graphicId": "122822", "title": "Amount of fiber in different foods", "parentTopicId": "2636", "parentTopicTitle": "Management of chronic constipation in adults", "snippet": "..."}
+            ]
+        }"""
+        accumulator.onToolCallStarting("call-1", """{"query":"fiber foods"}""")
+        accumulator.onToolCallCompleted("call-1", "searchTopics", searchJson, true)
+
+        val graphicResult = """{
+            "graphicId": "122822",
+            "title": "Amount of fiber in different foods",
+            "markdown": "### Graphic Table: Amount of fiber in different foods\n\n| Food | Fiber |\n|---|---|\n| Prunes | 12.4 g |"
+        }"""
+        accumulator.onToolCallStarting("call-2", """{"graphicId":"122822"}""")
+        accumulator.onToolCallCompleted("call-2", "getGraphicContent", graphicResult, true)
+
+        val ctx = accumulator.buildTurnContext("Eat prunes for fiber.")
+        assertEquals(1, ctx.fetchedGraphics.size)
+        assertEquals("2636", ctx.fetchedGraphics[0].topicId)
+        assertEquals("Management of chronic constipation in adults", ctx.fetchedGraphics[0].topicTitle)
+        assertTrue(ctx.topicRefs.any { it.topicId == "2636" })
+        assertTrue(ctx.graphicRefs.any { it.graphicId == "122822" && it.topicId == "2636" })
+    }
 }
 

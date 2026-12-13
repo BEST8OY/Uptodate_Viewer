@@ -1,5 +1,7 @@
 package com.clinref.app.domain.ai
 
+import com.clinref.app.data.MatchedSectionHint
+import com.clinref.app.data.MatchedTableHint
 import com.clinref.app.data.OutlineGraphicItem
 import com.clinref.app.data.OutlineSectionItem
 import com.clinref.app.data.RelatedTopicItem
@@ -191,14 +193,20 @@ object DecisionGates {
         patientProfileText: String,
         query: String,
         candidates: List<SearchResultTopicItem>,
-        config: DecisionConfig = DecisionConfig()
+        config: DecisionConfig = DecisionConfig(),
+        matchedSections: List<MatchedSectionHint> = emptyList(),
+        matchedTables: List<MatchedTableHint> = emptyList()
     ): SearchRerankResult {
         if (!config.enableRetrievalRerank || candidates.isEmpty()) {
             return SearchRerankResult(ok = true)
         }
 
+        val topicHintMap = buildTopicMatchHintMap(matchedSections, matchedTables)
         val candidateLines = candidates.take(DecisionClient.MAX_QUESTIONS_PER_REQUEST - 2)
-            .joinToString("\n") { "- [${it.id}] ${it.title} (${it.type})" }
+            .joinToString("\n") { cand ->
+                val hint = topicHintMap[cand.id]?.let { " — $it" }.orEmpty()
+                "- [${cand.id}] ${cand.title} (${cand.type})$hint"
+            }
         val taskInstruction = "TASK: Score each candidate's relevance to answering QUESTION" +
             if (patientProfileText.isNotBlank()) " for PATIENT PROFILE." else "."
         val blocks = makeTextBlocks(
@@ -233,8 +241,9 @@ object DecisionGates {
                 index = idx
             )
             keyToCandidate.add(key to candidate)
+            val hintSuffix = topicHintMap[candidate.id]?.let { " ($it)" }.orEmpty()
             questions[key] = scoreQuestion(
-                instructions = "Relevance of topic '${candidate.title}' (${candidate.type})",
+                instructions = "Relevance of topic '${candidate.title}' (${candidate.type})$hintSuffix",
                 criteria = RELEVANCE_RUBRIC
             )
         }
@@ -279,6 +288,25 @@ object DecisionGates {
             usage = batch.usage,
             latencyMs = batch.latencyMs
         )
+    }
+
+    private fun buildTopicMatchHintMap(
+        matchedSections: List<MatchedSectionHint>,
+        matchedTables: List<MatchedTableHint>
+    ): Map<String, String> {
+        if (matchedSections.isEmpty() && matchedTables.isEmpty()) return emptyMap()
+        val perTopic = HashMap<String, MutableList<String>>()
+        for (tbl in matchedTables) {
+            val pid = tbl.parentTopicId?.takeIf { it.isNotBlank() } ?: continue
+            perTopic.getOrPut(pid) { mutableListOf() }
+                .add("table [${tbl.graphicId}] ${tbl.title}")
+        }
+        for (sec in matchedSections) {
+            if (sec.topicId.isBlank() || sec.sectionId.isBlank()) continue
+            perTopic.getOrPut(sec.topicId) { mutableListOf() }
+                .add("section [${sec.sectionId}] ${sec.heading}")
+        }
+        return perTopic.mapValues { (_, items) -> items.distinct().take(3).joinToString("; ") }
     }
 
     suspend fun rankOverviewItems(
