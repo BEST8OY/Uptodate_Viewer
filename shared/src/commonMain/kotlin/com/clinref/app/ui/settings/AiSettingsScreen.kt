@@ -521,7 +521,7 @@ fun AiSettingsContent(
                             )
                     ) {
                         Text(
-                            text = "Uses Gemini Decisions (gemini-decision-1) during search and topic overview " +
+                            text = "Uses Gemini Decisions (gemini-decision-2) during search and topic overview " +
                                 "inspection to score candidate topics, sections, and clinical tables.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

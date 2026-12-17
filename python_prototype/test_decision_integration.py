@@ -1,4 +1,4 @@
-"""Comprehensive tests for Gemini Decisions API (`gemini-decision-1`) integration.
+"""Comprehensive tests for Gemini Decisions API (`gemini-decision-2`) integration.
 
 Uses deterministic mock `sdk_client` responses alongside live SQLite DB tools
 and full LangGraph workflows — no live Google API key or network access needed.
@@ -24,12 +24,18 @@ from agent import (
 )
 from database import ClinRefDatabase
 from decision_client import (
+    DECISION_MODEL_ID,
     DecisionClient,
+    audio_block,
     choice_question,
+    document_block,
+    image_block,
     make_text_blocks,
     noul_question,
     sanitize_question_key,
     score_question,
+    text_block,
+    video_block,
 )
 from decision_gates import (
     DecisionConfig,
@@ -199,7 +205,73 @@ class TestDecisionClient:
         sc = batch.get_score("grade")
         assert sc is not None
         assert abs(sc.normalized_score() - (2.4 / 3.0)) < 1e-6
+        assert abs(sc.top_level_probability() - 0.7) < 1e-6
         assert batch.get_noul("ok_flag").is_true(0.9)
+
+    def test_v2_default_model_multimodal_bounds_and_validation(self):
+        captured: list[dict[str, Any]] = []
+
+        def handler(call):
+            captured.append(call)
+            return SimpleNamespace(
+                answers={
+                    "is_damaged": _noul(0.997, 0.997),
+                    "is_minor": _noul(0.004, 0.996),
+                    "severity": {
+                        "type": "score",
+                        "score": 1.12,
+                        "legend": {"0": "Cosmetic", "1": "Workaround", "2": "Blocked"},
+                        "probabilities": {"0": 0.03, "1": 0.83, "2": 0.14},
+                        "confidence": 0.73,
+                    },
+                },
+                usage={
+                    "total_input_tokens": 580,
+                    "input_tokens_by_modality": [
+                        {"modality": "text", "tokens": 60},
+                        {"modality": "image", "tokens": 520},
+                    ],
+                    "total_output_tokens": 0,
+                    "total_tokens": 580,
+                },
+            )
+
+        client = DecisionClient(sdk_client=FakeSdkClient(handler), fail_open=False)
+        assert DECISION_MODEL_ID == "gemini-decision-2"
+        batch = client.decide(
+            [
+                text_block("Inspect product photo and invoice."),
+                image_block("image/jpeg", data="b64img", resolution="ultra_high"),
+                document_block(uri="https://example.com/invoice.pdf", resolution="low"),
+                audio_block("audio/wav", uri="https://example.com/call.wav"),
+                video_block("video/mp4", uri="https://example.com/clip.mp4", resolution="high"),
+            ],
+            {
+                "is_damaged": noul_question("Is item damaged?"),
+                "is_minor": noul_question("Is damage cosmetic?"),
+                "severity": score_question("Severity", ["Cosmetic", "Workaround", "Blocked"]),
+            },
+        )
+        assert captured[0]["model"] == "gemini-decision-2"
+        assert batch.get_noul("is_damaged").noul == pytest.approx(0.997)
+        assert batch.get_noul("is_minor").noul == pytest.approx(0.004)
+        sev = batch.get_score("severity")
+        assert sev.confidence == pytest.approx(0.73)
+        assert sev.top_level_probability() == pytest.approx(0.83)
+        assert len(batch.usage.input_tokens_by_modality) == 2
+
+        # Validation constraints
+        with pytest.raises(ValueError, match="gs://"):
+            document_block(uri="gs://bucket/file.pdf")
+        with pytest.raises(ValueError, match="ultra_high"):
+            video_block("video/mp4", uri="https://example.com/v.mp4", resolution="ultra_high")
+        with pytest.raises(ValueError, match="octet-stream"):
+            image_block("application/octet-stream", data="abc")
+        with pytest.raises(ValueError, match="non-ASCII"):
+            choice_question("Dept", {"bad\u00a0key": "A", "other": "B"})
+        # Internal ASCII space is allowed
+        valid_choice = choice_question("Dept", {"billing dept": "Billing", "tech support": "Tech"})
+        assert valid_choice["type"] == "choice"
 
     def test_fail_open_and_fail_closed(self):
         def failing_handler(call):

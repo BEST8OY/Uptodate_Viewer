@@ -22,15 +22,104 @@ import kotlin.math.roundToInt
 import kotlin.time.TimeSource
 
 /**
- * Typed representation of a single block inside the Decisions API `input` array.
+ * Typed representation of a single block inside the Decisions API `input` payload.
  *
- * Official REST format: `{"type": "text", "text": "..."}`.
+ * Official REST format supports `text`, `image`, `audio`, `video`, and `document` (`application/pdf`) blocks:
+ * - `text`: `{"type": "text", "text": "..."}`
+ * - `image`: `{"type": "image", "data"|"uri": "...", "mime_type": "image/jpeg", "resolution"?: "low"|"medium"|"high"|"ultra_high"}`
+ * - `audio`: `{"type": "audio", "data"|"uri": "...", "mime_type": "audio/wav"}`
+ * - `video`: `{"type": "video", "data"|"uri": "...", "mime_type": "video/mp4", "resolution"?: "low"|"medium"|"high"}`
+ * - `document`: `{"type": "document", "data"|"uri": "...", "mime_type": "application/pdf", "resolution"?: "low"|"medium"|"high", "processing"?: {...}}`
  */
 @Serializable
 data class DecisionInputBlock(
     val type: String = "text",
-    val text: String
-)
+    val text: String? = null,
+    val data: String? = null,
+    val uri: String? = null,
+    @SerialName("mime_type")
+    val mimeType: String? = null,
+    val resolution: String? = null,
+    val processing: JsonObject? = null
+) {
+    fun toJsonObject(): JsonObject {
+        val normalizedType = type.trim().lowercase()
+        require(normalizedType in VALID_BLOCK_TYPES) {
+            "Unsupported Decisions input block type '$type' (expected one of $VALID_BLOCK_TYPES)"
+        }
+        return when (normalizedType) {
+            "text" -> {
+                val content = text ?: ""
+                require(resolution == null) { "Text input blocks do not support resolution" }
+                require(processing == null) { "Text input blocks do not support processing" }
+                buildJsonObject {
+                    put("type", "text")
+                    put("text", content)
+                }
+            }
+            else -> {
+                val hasData = !data.isNullOrBlank()
+                val hasUri = !uri.isNullOrBlank()
+                require(hasData || hasUri) {
+                    "Decisions '$normalizedType' input block requires non-blank 'data' or 'uri'"
+                }
+                require(!(hasData && hasUri)) {
+                    "Decisions '$normalizedType' input block must specify either 'data' or 'uri', not both"
+                }
+                val cleanMime = mimeType?.trim().orEmpty()
+                require(cleanMime.isNotEmpty()) {
+                    "Decisions '$normalizedType' input block requires 'mime_type'"
+                }
+                require(!cleanMime.equals("application/octet-stream", ignoreCase = true)) {
+                    "Decisions API rejects generic 'application/octet-stream' mime_type; specify the real format"
+                }
+                if (normalizedType == "document") {
+                    require(cleanMime.equals("application/pdf", ignoreCase = true)) {
+                        "Decisions 'document' input block requires mime_type 'application/pdf', got '$cleanMime'"
+                    }
+                }
+                val cleanUri = uri?.trim()
+                if (!cleanUri.isNullOrEmpty()) {
+                    require(!cleanUri.startsWith("gs://", ignoreCase = true)) {
+                        "Decisions API does not support direct Cloud Storage (gs://) URIs; use Files API or HTTPS URL"
+                    }
+                }
+                val cleanResolution = resolution?.trim()?.lowercase()
+                if (cleanResolution != null) {
+                    when (normalizedType) {
+                        "audio" -> throw IllegalArgumentException("Decisions 'audio' input blocks do not support 'resolution'")
+                        "image" -> require(cleanResolution in IMAGE_RESOLUTIONS) {
+                            "Invalid image resolution '$resolution' (expected one of $IMAGE_RESOLUTIONS)"
+                        }
+                        "video", "document" -> require(cleanResolution in VIDEO_DOCUMENT_RESOLUTIONS) {
+                            "Invalid $normalizedType resolution '$resolution' (expected one of $VIDEO_DOCUMENT_RESOLUTIONS; ultra_high is not supported)"
+                        }
+                    }
+                }
+                if (processing != null) {
+                    require(normalizedType == "document") {
+                        "Decisions 'processing' option is only supported on 'document' blocks"
+                    }
+                }
+                val cleanData = data?.trim()
+                buildJsonObject {
+                    put("type", normalizedType)
+                    if (!cleanData.isNullOrEmpty()) put("data", cleanData)
+                    if (!cleanUri.isNullOrEmpty()) put("uri", cleanUri)
+                    put("mime_type", cleanMime)
+                    cleanResolution?.let { put("resolution", it) }
+                    processing?.let { put("processing", it) }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private val VALID_BLOCK_TYPES = setOf("text", "image", "audio", "video", "document")
+        private val IMAGE_RESOLUTIONS = setOf("low", "medium", "high", "ultra_high")
+        private val VIDEO_DOCUMENT_RESOLUTIONS = setOf("low", "medium", "high")
+    }
+}
 
 /**
  * Base hierarchy for the three typed Decisions API question kinds (`noul`, `choice`, `score`).
@@ -41,7 +130,7 @@ sealed interface DecisionQuestion {
     fun toJsonObject(): JsonObject
 
     /**
-     * Binary/truth-value probability question returning a calibrated confidence in `[0.01, 0.99]`.
+     * Binary/truth-value probability question returning a calibrated probability in `[0.0, 1.0]`.
      */
     data class Noul(
         override val instructions: String,
@@ -83,11 +172,20 @@ sealed interface DecisionQuestion {
                 require(key.length in 1..DecisionClient.MAX_CHOICE_KEY_LEN) {
                     "Choice option key must be 1..${DecisionClient.MAX_CHOICE_KEY_LEN} chars: '$key'"
                 }
-                require(key == key.trim()) {
-                    "Choice option key must not contain leading or trailing whitespace: '$key'"
+                require(key.first() != ' ' && key.last() != ' ' && key.trim() == key) {
+                    "Choice option key must not contain leading or trailing spaces: '$key'"
                 }
-                require(key.none { it.code in 0..31 || it.code == 127 }) {
-                    "Choice option key must not contain control characters: '$key'"
+                require(key.none { ch ->
+                    ch.code < 32 ||
+                        ch.code in 127..159 ||
+                        (ch != ' ' && (
+                            ch.isWhitespace() ||
+                                ch.category == CharCategory.SPACE_SEPARATOR ||
+                                ch.category == CharCategory.LINE_SEPARATOR ||
+                                ch.category == CharCategory.PARAGRAPH_SEPARATOR
+                            ))
+                }) {
+                    "Choice option key must not contain control characters or non-ASCII spaces: '$key'"
                 }
                 require(key.encodeToByteArray().size <= DecisionClient.MAX_CHOICE_KEY_BYTES) {
                     "Choice option key exceeds ${DecisionClient.MAX_CHOICE_KEY_BYTES} UTF-8 bytes: '$key'"
@@ -146,7 +244,7 @@ data class DecisionNoulAnswer(
     val noul: Double,
     override val confidence: Double = 0.0
 ) : DecisionAnswer {
-    val pFalse: Double get() = 1.0 - noul
+    val pFalse: Double get() = (1.0 - noul).coerceIn(0.0, 1.0)
     fun isTrue(threshold: Double = 0.5): Boolean = noul >= threshold
 }
 
@@ -157,6 +255,12 @@ data class DecisionChoiceAnswer(
     override val confidence: Double = 0.0
 ) : DecisionAnswer
 
+/**
+ * Answer for an ordinal `score` question.
+ *
+ * `confidence` reflects how tightly predictions cluster around `score` (spread-aware).
+ * Use [topLevelProbability] to read `max(probabilities.values)` directly.
+ */
 @Serializable
 data class DecisionScoreAnswer(
     val score: Double,
@@ -164,11 +268,14 @@ data class DecisionScoreAnswer(
     val probabilities: Map<String, Double> = emptyMap(),
     override val confidence: Double = 0.0
 ) : DecisionAnswer {
-    val levelCount: Int get() = legend.size
-    val maxScore: Int get() = maxOf(legend.size - 1, 1)
+    val levelCount: Int get() = if (legend.isNotEmpty()) legend.size else probabilities.size
+    val maxScore: Int get() = maxOf(levelCount - 1, 1)
 
     val normalizedScore: Double
-        get() = if (legend.size <= 1) 0.0 else (score / (legend.size - 1)).coerceIn(0.0, 1.0)
+        get() = if (levelCount <= 1) 0.0 else (score / (levelCount - 1)).coerceIn(0.0, 1.0)
+
+    val topLevelProbability: Double
+        get() = probabilities.values.maxOrNull() ?: 0.0
 
     val topLevel: Pair<Int, String>
         get() {
@@ -215,12 +322,33 @@ data class DecisionBatchResult(
     val usage: DecisionUsage = DecisionUsage(),
     val ok: Boolean = true,
     val error: String? = null,
+    val errorCode: String? = null,
     val latencyMs: Double = 0.0
 ) {
+    val isSafetyBlocked: Boolean
+        get() = errorCode in SAFETY_ERROR_CODES
+
     fun getNoul(key: String): DecisionNoulAnswer? = answers[key] as? DecisionNoulAnswer
     fun getChoice(key: String): DecisionChoiceAnswer? = answers[key] as? DecisionChoiceAnswer
     fun getScore(key: String): DecisionScoreAnswer? = answers[key] as? DecisionScoreAnswer
+
+    companion object {
+        val SAFETY_ERROR_CODES = setOf(
+            "safety",
+            "prohibited_content",
+            "blocklist",
+            "image_safety",
+            "content_blocked"
+        )
+    }
 }
+
+class DecisionsApiException(
+    message: String,
+    val errorCode: String? = null,
+    val statusCode: Int? = null,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 data class DecisionUsageSummary(
     val totalCalls: Int,
@@ -291,7 +419,7 @@ class KoogDecisionTransport(
                 )
             )
         } catch (e: KoogHttpClientException) {
-            throw IllegalStateException(formatHttpError(e.statusCode, e.errorBody, e.message), e)
+            throw buildHttpException(e.statusCode, e.errorBody, e.message, e)
         }
     }
 
@@ -306,7 +434,12 @@ class KoogDecisionTransport(
         }
     }
 
-    private fun formatHttpError(statusCode: Int?, errorBody: String?, fallback: String?): String {
+    private fun buildHttpException(
+        statusCode: Int?,
+        errorBody: String?,
+        fallback: String?,
+        cause: Throwable
+    ): DecisionsApiException {
         val codeLabel = statusCode?.toString() ?: "error"
         val rawBody = errorBody?.trim().orEmpty()
         if (rawBody.isNotEmpty()) {
@@ -314,18 +447,31 @@ class KoogDecisionTransport(
                 val obj = json.parseToJsonElement(rawBody).jsonObject
                 val errObj = obj["error"]?.jsonObject
                 if (errObj != null) {
-                    val errCode = errObj["code"]?.jsonPrimitive?.contentOrNull
+                    val errCode = errObj["code"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     val errMsg = errObj["message"]?.jsonPrimitive?.contentOrNull
                     if (!errMsg.isNullOrBlank()) {
-                        val codePart = if (!errCode.isNullOrBlank()) " ($errCode)" else ""
-                        return "Decisions API HTTP $codeLabel$codePart: $errMsg"
+                        val codePart = if (errCode != null) " ($errCode)" else ""
+                        return DecisionsApiException(
+                            message = "Decisions API HTTP $codeLabel$codePart: $errMsg",
+                            errorCode = errCode,
+                            statusCode = statusCode,
+                            cause = cause
+                        )
                     }
                 }
             } catch (_: Throwable) {
             }
-            return "Decisions API HTTP $codeLabel: ${rawBody.take(500)}"
+            return DecisionsApiException(
+                message = "Decisions API HTTP $codeLabel: ${rawBody.take(500)}",
+                statusCode = statusCode,
+                cause = cause
+            )
         }
-        return "Decisions API HTTP $codeLabel: ${fallback ?: "Request failed"}"
+        return DecisionsApiException(
+            message = "Decisions API HTTP $codeLabel: ${fallback ?: "Request failed"}",
+            statusCode = statusCode,
+            cause = cause
+        )
     }
 }
 
@@ -360,6 +506,61 @@ fun makeTextBlocks(blocks: List<String>): List<DecisionInputBlock> {
     }
 }
 
+fun textInputBlock(text: String): DecisionInputBlock =
+    DecisionInputBlock(type = "text", text = text)
+
+fun imageInputBlock(
+    mimeType: String,
+    data: String? = null,
+    uri: String? = null,
+    resolution: String? = null
+): DecisionInputBlock = DecisionInputBlock(
+    type = "image",
+    data = data,
+    uri = uri,
+    mimeType = mimeType,
+    resolution = resolution
+)
+
+fun audioInputBlock(
+    mimeType: String,
+    data: String? = null,
+    uri: String? = null
+): DecisionInputBlock = DecisionInputBlock(
+    type = "audio",
+    data = data,
+    uri = uri,
+    mimeType = mimeType
+)
+
+fun videoInputBlock(
+    mimeType: String,
+    data: String? = null,
+    uri: String? = null,
+    resolution: String? = null
+): DecisionInputBlock = DecisionInputBlock(
+    type = "video",
+    data = data,
+    uri = uri,
+    mimeType = mimeType,
+    resolution = resolution
+)
+
+fun documentInputBlock(
+    mimeType: String = "application/pdf",
+    data: String? = null,
+    uri: String? = null,
+    resolution: String? = null,
+    processing: JsonObject? = null
+): DecisionInputBlock = DecisionInputBlock(
+    type = "document",
+    data = data,
+    uri = uri,
+    mimeType = mimeType,
+    resolution = resolution,
+    processing = processing
+)
+
 fun noulQuestion(
     instructions: String,
     trueDescription: String? = null,
@@ -390,24 +591,25 @@ private val KEY_INVALID_CHAR_REGEX = Regex("[^A-Za-z0-9_-]+")
 private val KEY_VALID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
 
 /**
- * Kotlin Multiplatform client for Google's Gemini Decisions API (`gemini-decision-1`).
+ * Kotlin Multiplatform client for Google's Gemini Decisions API (`gemini-decision-2`).
  *
- * Supports batching up to 1,000 questions per HTTP request (with automatic multi-chunk
- * execution when larger), typed `noul`/`choice`/`score` response decoding, token accounting,
- * and configurable fail-open behavior so upstream clinical retrieval never breaks on transient errors.
+ * Supports multimodal inputs (`text`, `image`, `audio`, `video`, `document`), batching up to
+ * 1,000 questions per HTTP request (with automatic multi-chunk execution when larger), typed
+ * `noul`/`choice`/`score` response decoding, token accounting, and configurable fail-open
+ * behavior so upstream clinical retrieval never breaks on transient errors.
  */
 class DecisionClient(
     private val transport: DecisionTransport,
-    val model: String = DECISION_MODEL_ID,
     val failOpen: Boolean = true,
     private val onUsage: ((DecisionUsage, Double) -> Unit)? = null,
     private val json: Json = AiJsonUtils.json
 ) : AutoCloseable {
 
+    val model: String get() = DECISION_MODEL_ID
+
     constructor(
         apiKey: String,
         httpClientFactory: KoogHttpClient.Factory = SafeKoogHttpClientFactory(),
-        model: String = DECISION_MODEL_ID,
         timeoutMs: Long = 30_000L,
         failOpen: Boolean = true,
         onUsage: ((DecisionUsage, Double) -> Unit)? = null
@@ -417,19 +619,19 @@ class DecisionClient(
             httpClientFactory = httpClientFactory,
             timeoutMs = timeoutMs
         ),
-        model = model,
         failOpen = failOpen,
         onUsage = onUsage
     )
 
     companion object {
         private const val TAG = "DecisionClient"
-        const val DECISION_MODEL_ID = "gemini-decision-1"
+        const val DECISION_MODEL_ID = "gemini-decision-2"
         const val DECISIONS_API_VERSION = "v1beta"
         const val DECISIONS_BASE_URL = "https://generativelanguage.googleapis.com"
         const val DECISIONS_PATH = "/v1beta/decisions"
         const val DECISIONS_ENDPOINT = "$DECISIONS_BASE_URL$DECISIONS_PATH"
         const val MAX_QUESTIONS_PER_REQUEST = 1000
+        const val MAX_CONTEXT_TOKENS = 262_144
         const val MAX_CHOICE_OPTIONS = 255
         const val MAX_SCORE_LEVELS = 255
         const val MAX_QUESTION_KEY_LEN = 64
@@ -461,40 +663,76 @@ class DecisionClient(
 
     suspend fun decide(
         input: String,
-        questions: Map<String, DecisionQuestion>,
-        model: String = this.model
+        questions: Map<String, DecisionQuestion>
     ): DecisionBatchResult = decideInternal(
         inputJson = JsonPrimitive(input),
-        questions = questions,
-        model = model
+        questions = questions
     )
 
     suspend fun decide(
-        input: List<DecisionInputBlock>,
-        questions: Map<String, DecisionQuestion>,
-        model: String = this.model
-    ): DecisionBatchResult {
-        val inputArray = buildJsonArray {
-            input.forEach { block ->
-                add(
-                    buildJsonObject {
-                        put("type", block.type)
-                        put("text", block.text)
-                    }
-                )
-            }
-        }
-        return decideInternal(
-            inputJson = inputArray,
-            questions = questions,
-            model = model
+        input: DecisionInputBlock,
+        questions: Map<String, DecisionQuestion>
+    ): DecisionBatchResult = try {
+        decideInternal(
+            inputJson = input.toJsonObject(),
+            questions = questions
         )
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        handleValidationFailure(e)
+    }
+
+    suspend fun decide(
+        input: List<DecisionInputBlock>,
+        questions: Map<String, DecisionQuestion>
+    ): DecisionBatchResult = try {
+        val inputArray = buildJsonArray {
+            input.forEach { block -> add(block.toJsonObject()) }
+        }
+        decideInternal(
+            inputJson = inputArray,
+            questions = questions
+        )
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        handleValidationFailure(e)
+    }
+
+    private fun handleValidationFailure(e: Exception): DecisionBatchResult {
+        val msg = e.message ?: e::class.simpleName ?: "Decision API request failed"
+        val errCode = (e as? DecisionsApiException)?.errorCode
+        synchronized(statsLock) {
+            _lastError = msg
+        }
+        Log.w(TAG, "Decisions API input validation failed (failOpen=$failOpen): $msg")
+        if (!failOpen) throw e
+        return DecisionBatchResult(
+            answers = emptyMap(),
+            usage = DecisionUsage(),
+            ok = false,
+            error = msg,
+            errorCode = errCode,
+            latencyMs = 0.0
+        )
+    }
+
+    private fun isBlockBlank(element: JsonElement): Boolean {
+        val obj = element as? JsonObject ?: return true
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "text"
+        return if (type == "text") {
+            obj["text"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+        } else {
+            val hasData = !obj["data"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+            val hasUri = !obj["uri"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+            !hasData && !hasUri
+        }
     }
 
     private suspend fun decideInternal(
         inputJson: JsonElement,
-        questions: Map<String, DecisionQuestion>,
-        model: String
+        questions: Map<String, DecisionQuestion>
     ): DecisionBatchResult {
         val startMark = TimeSource.Monotonic.markNow()
         val entries = questions.entries.toList()
@@ -520,10 +758,8 @@ class DecisionClient(
 
             val isBlankInput = when (inputJson) {
                 is JsonPrimitive -> inputJson.content.isBlank()
-                is JsonArray -> inputJson.isEmpty() || inputJson.all { element ->
-                    (element as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull.isNullOrBlank()
-                }
-                else -> false
+                is JsonObject -> isBlockBlank(inputJson)
+                is JsonArray -> inputJson.isEmpty() || inputJson.all { isBlockBlank(it) }
             }
             require(!isBlankInput) { "Decisions input cannot be empty" }
 
@@ -535,7 +771,7 @@ class DecisionClient(
 
             for (chunk in chunks) {
                 val requestObj = buildJsonObject {
-                    put("model", model)
+                    put("model", DECISION_MODEL_ID)
                     put("input", inputJson)
                     put(
                         "questions",
@@ -596,6 +832,7 @@ class DecisionClient(
         } catch (e: Exception) {
             val elapsedMs = startMark.elapsedNow().inWholeMicroseconds / 1000.0
             val msg = e.message ?: e::class.simpleName ?: "Decision API request failed"
+            val errCode = (e as? DecisionsApiException)?.errorCode
             if (attemptedCalls > 0) {
                 synchronized(statsLock) {
                     _totalCalls += attemptedCalls
@@ -614,6 +851,7 @@ class DecisionClient(
                 usage = DecisionUsage(),
                 ok = false,
                 error = msg,
+                errorCode = errCode,
                 latencyMs = elapsedMs
             )
         }
@@ -623,11 +861,11 @@ class DecisionClient(
         val root = json.parseToJsonElement(raw).jsonObject
         root["error"]?.let { errElement ->
             val errObj = errElement as? JsonObject
-            val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull
+            val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             val message = errObj?.get("message")?.jsonPrimitive?.contentOrNull
             val detail = message ?: errElement.toString()
-            val prefix = if (!code.isNullOrBlank()) "Decisions API error ($code): " else "Decisions API error: "
-            throw IllegalStateException("$prefix$detail")
+            val prefix = if (code != null) "Decisions API error ($code): " else "Decisions API error: "
+            throw DecisionsApiException("$prefix$detail", errorCode = code)
         }
 
         val answersElement = root["answers"] as? JsonObject

@@ -224,7 +224,7 @@ def _resolve_decision_runtime(
     token_tracker,
     decision_client=None,
 ):
-    """Build optional (DecisionClient, DecisionConfig) for `gemini-decision-1` retrieval reranking."""
+    """Build optional (DecisionClient, DecisionConfig) for `gemini-decision-2` retrieval reranking."""
     mode = (decision_mode or "off").strip().lower()
     if mode == "off" and decision_client is None:
         return None, None
@@ -707,7 +707,7 @@ def main():
         "--decision-mode",
         choices=["off", "rerank"],
         default="off",
-        help="Optional gemini-decision-1 mode for search result and topic outline reranking: off or rerank",
+        help="Optional gemini-decision-2 mode for search result and topic outline reranking: off or rerank",
     )
     parser.add_argument(
         "--decision-prefetch",

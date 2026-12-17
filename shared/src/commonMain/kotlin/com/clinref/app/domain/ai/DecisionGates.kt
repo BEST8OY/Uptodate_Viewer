@@ -101,7 +101,7 @@ data class OverviewRerankResult(
 )
 
 /**
- * Phase-1 retrieval reranking and triage gates powered by Gemini Decisions (`gemini-decision-1`).
+ * Phase-1 retrieval reranking and triage gates powered by Gemini Decisions (`gemini-decision-2`).
  */
 object DecisionGates {
 
@@ -246,7 +246,7 @@ object DecisionGates {
             keyToCandidate.add(key to candidate)
             val hintSuffix = topicHintMap[candidate.id]?.let { " ($it)" }.orEmpty()
             questions[key] = scoreQuestion(
-                instructions = "Relevance of topic '${candidate.title}' (${candidate.type})$hintSuffix",
+                instructions = "Relevance of topic '${candidate.title}' (id=${candidate.id}, type=${candidate.type})$hintSuffix to answering QUESTION.",
                 criteria = RELEVANCE_RUBRIC
             )
         }
@@ -457,7 +457,7 @@ object DecisionGates {
             )
         }
         questions["needs_additional_source"] = noulQuestion(
-            instructions = "Does topic '${overview.title}' leave a distinct sub-question or reference table in QUESTION uncovered by its own outline?",
+            instructions = "Does answering QUESTION require an additional topic or table search beyond what is in '${overview.title}'?",
             trueDescription = "Yes — another topic or table search is needed to cover a separate clinical aspect, reference table, or cross-referenced topic not in this outline.",
             falseDescription = "No — this topic's sections and tables cover the full inquiry."
         )
@@ -473,7 +473,7 @@ object DecisionGates {
                 if (snip.isNotEmpty()) " [FTS match: \"$snip\"]" else " [FTS match]"
             }.orEmpty()
             questions[key] = scoreQuestion(
-                instructions = "Relevance of section '$hierarchicalLabel'$ftsHint",
+                instructions = "Relevance of section '$hierarchicalLabel'$ftsHint to answering QUESTION.",
                 criteria = RELEVANCE_RUBRIC
             )
         }
@@ -486,7 +486,7 @@ object DecisionGates {
                 if (snip.isNotEmpty()) " [FTS match: \"$snip\"]" else " [FTS match]"
             }.orEmpty()
             questions[key] = scoreQuestion(
-                instructions = "Relevance of table '${gfx.title}'$ftsHint",
+                instructions = "Relevance of table '${gfx.title}'$ftsHint to answering QUESTION.",
                 criteria = RELEVANCE_RUBRIC
             )
         }
@@ -496,7 +496,7 @@ object DecisionGates {
             val key = uniqueKey(questions, "rel_${idx}_${rel.id}", "rel", idx)
             relKeyToItem.add(key to rel)
             questions[key] = scoreQuestion(
-                instructions = "Relevance of linked topic '${rel.title}'",
+                instructions = "Relevance of linked topic '${rel.title}' to answering QUESTION.",
                 criteria = RELATED_TOPIC_RUBRIC
             )
         }

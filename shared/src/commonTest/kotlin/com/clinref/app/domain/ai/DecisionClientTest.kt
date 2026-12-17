@@ -146,7 +146,7 @@ class DecisionClientTest {
         assertNull(res.error)
         assertEquals(1, capturedBodies.size)
         val reqObj = capturedBodies.first()
-        assertEquals("gemini-decision-1", reqObj["model"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("gemini-decision-2", reqObj["model"]?.jsonPrimitive?.contentOrNull)
         assertTrue(reqObj["input"] is JsonArray)
         val qs = reqObj["questions"]!!.jsonObject
         assertEquals("noul", qs["requires_drug"]!!.jsonObject["type"]?.jsonPrimitive?.contentOrNull)
@@ -170,6 +170,7 @@ class DecisionClientTest {
         assertEquals(2.45, score!!.score, 1e-6)
         assertEquals(3, score.maxScore)
         assertEquals(2.45 / 3.0, score.normalizedScore, 1e-6)
+        assertEquals(0.57, score.topLevelProbability, 1e-6)
         assertEquals(3 to "Essential", score.topLevel)
 
         assertEquals(1500, res.usage.totalInputTokens)
@@ -335,6 +336,112 @@ class DecisionClientTest {
         assertFalse(errRes.ok)
         assertTrue(errRes.error?.contains("400") == true)
         assertTrue(errRes.error?.contains("Invalid input block") == true)
+        assertEquals("BAD_REQUEST", errRes.errorCode)
+        assertFalse(errRes.isSafetyBlocked)
         client.close()
+    }
+
+    @Test
+    fun `decide supports multimodal blocks full 0 to 1 noul bounds and safety error codes`() = runTest {
+        val capturedBodies = mutableListOf<JsonObject>()
+        val transport = DecisionTransport { reqJson ->
+            val reqObj = json.parseToJsonElement(reqJson).jsonObject
+            capturedBodies.add(reqObj)
+            """
+            {
+              "answers": {
+                "has_fracture": { "type": "noul", "noul": 0.997, "confidence": 0.997 },
+                "is_artifact": { "type": "noul", "noul": 0.004, "confidence": 0.996 },
+                "severity": {
+                  "type": "score",
+                  "score": 1.12,
+                  "legend": { "0": "Mild", "1": "Moderate", "2": "Severe" },
+                  "probabilities": { "0": 0.03, "1": 0.83, "2": 0.14 },
+                  "confidence": 0.73
+                }
+              },
+              "usage": {
+                "total_input_tokens": 580,
+                "input_tokens_by_modality": [
+                  { "modality": "text", "tokens": 60 },
+                  { "modality": "image", "tokens": 520 }
+                ],
+                "total_output_tokens": 0,
+                "total_tokens": 580
+              }
+            }
+            """.trimIndent()
+        }
+
+        val client = DecisionClient(transport = transport, failOpen = false)
+        val res = client.decide(
+            input = listOf(
+                textInputBlock("Evaluate radiograph and invoice PDF."),
+                imageInputBlock(mimeType = "image/jpeg", data = "base64img", resolution = "ultra_high"),
+                documentInputBlock(uri = "https://example.com/report.pdf", resolution = "low"),
+                audioInputBlock(mimeType = "audio/wav", uri = "https://example.com/call.wav")
+            ),
+            questions = linkedMapOf(
+                "has_fracture" to noulQuestion("Is a fracture visible?"),
+                "is_artifact" to noulQuestion("Is this an imaging artifact?"),
+                "severity" to scoreQuestion("Severity", listOf("Mild", "Moderate", "Severe"))
+            )
+        )
+
+        assertTrue(res.ok)
+        val inputArr = capturedBodies.single()["input"]!!.jsonArray
+        assertEquals(4, inputArr.size)
+        assertEquals("image", inputArr[1].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("ultra_high", inputArr[1].jsonObject["resolution"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("application/pdf", inputArr[2].jsonObject["mime_type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("low", inputArr[2].jsonObject["resolution"]?.jsonPrimitive?.contentOrNull)
+
+        assertEquals(0.997, res.getNoul("has_fracture")!!.noul, 1e-6)
+        assertEquals(0.004, res.getNoul("is_artifact")!!.noul, 1e-6)
+        assertEquals(0.003, res.getNoul("has_fracture")!!.pFalse, 1e-6)
+
+        val sev = res.getScore("severity")!!
+        assertEquals(0.73, sev.confidence, 1e-6)
+        assertEquals(0.83, sev.topLevelProbability, 1e-6)
+
+        // Single Content block
+        val singleBlockRes = client.decide(
+            input = videoInputBlock(mimeType = "video/mp4", uri = "https://example.com/clip.mp4", resolution = "low"),
+            questions = mapOf("has_fracture" to noulQuestion("Visible?"))
+        )
+        assertTrue(singleBlockRes.ok)
+        assertTrue(capturedBodies[1]["input"] is JsonObject)
+        assertEquals("gemini-decision-2", capturedBodies[1]["model"]?.jsonPrimitive?.contentOrNull)
+
+        // Multimodal validation rules (failOpen = true)
+        val openClient = DecisionClient(transport = transport, failOpen = true)
+        assertFalse(openClient.decide(documentInputBlock(uri = "gs://bucket/doc.pdf"), mapOf("q" to noulQuestion("Check?"))).ok)
+        assertFalse(openClient.decide(videoInputBlock(mimeType = "video/mp4", uri = "https://x.com/v.mp4", resolution = "ultra_high"), mapOf("q" to noulQuestion("Check?"))).ok)
+        assertFalse(openClient.decide(imageInputBlock(mimeType = "application/octet-stream", data = "abc"), mapOf("q" to noulQuestion("Check?"))).ok)
+
+        // Safety error code surfacing
+        val safetyClient = DecisionClient(
+            transport = DecisionTransport { """{"error":{"code":"safety","message":"Request blocked"}}""" },
+            failOpen = true
+        )
+        val safetyRes = safetyClient.decide("Unsafe input", mapOf("q" to noulQuestion("Check?")))
+        assertFalse(safetyRes.ok)
+        assertEquals("safety", safetyRes.errorCode)
+        assertTrue(safetyRes.isSafetyBlocked)
+    }
+
+    @Test
+    fun `choiceQuestion allows internal ASCII spaces and rejects non-ASCII spaces`() {
+        val valid = choiceQuestion(
+            "Pick department",
+            mapOf("billing dept" to "Billing", "tech support" to "Tech")
+        )
+        assertEquals("choice", valid.toJsonObject()["type"]?.jsonPrimitive?.contentOrNull)
+
+        try {
+            choiceQuestion("Pick", mapOf("bad\u00A0key" to "A", "good" to "B"))
+            fail("Expected IllegalArgumentException for non-ASCII space in choice key")
+        } catch (_: IllegalArgumentException) {
+        }
     }
 }

@@ -1,4 +1,4 @@
-"""ClinRef Phase 1 retrieval reranking via `gemini-decision-1`.
+"""ClinRef Phase 1 retrieval reranking via `gemini-decision-2`.
 
 Uses calibrated scoring over titles and outline headings to accelerate Phase 1
 tool discovery:
@@ -510,7 +510,7 @@ def rank_overview_items(
             false_description="This topic (or its sections/tables) likely contains sufficient information without an external drug monograph.",
         )
     questions["needs_additional_source"] = noul_question(
-        f"Does topic '{topic_title}' leave a distinct sub-question or reference table in QUESTION uncovered by its own outline?",
+        f"Does answering QUESTION require an additional topic or table search beyond what is in '{topic_title}'?",
         true_description="Yes — another topic or table search is needed to cover a separate clinical aspect, reference table, or cross-referenced topic not in this outline.",
         false_description="No — this topic's sections and tables cover the full inquiry.",
     )
@@ -530,7 +530,7 @@ def rank_overview_items(
             snip = fts_sec_snippets[sid]
             fts_hint = f' [FTS match: "{snip}"]' if snip else " [FTS match]"
         questions[q_key] = score_question(
-            f"Relevance of section '{hierarchical_label}'{fts_hint}",
+            f"Relevance of section '{hierarchical_label}'{fts_hint} to answering QUESTION.",
             _RELEVANCE_RUBRIC,
         )
 
@@ -545,7 +545,7 @@ def rank_overview_items(
             snip = fts_tbl_snippets[gid]
             fts_hint = f' [FTS match: "{snip}"]' if snip else " [FTS match]"
         questions[q_key] = score_question(
-            f"Relevance of table '{gtitle}'{fts_hint}",
+            f"Relevance of table '{gtitle}'{fts_hint} to answering QUESTION.",
             _RELEVANCE_RUBRIC,
         )
 
@@ -556,7 +556,7 @@ def rank_overview_items(
         q_key = sanitize_question_key(f"rel_{idx}_{rid}", prefix="rel", index=idx)
         rel_map[q_key] = (rid, rtitle)
         questions[q_key] = score_question(
-            f"Relevance of linked topic '{rtitle}'",
+            f"Relevance of linked topic '{rtitle}' to answering QUESTION.",
             _RELATED_TOPIC_RUBRIC,
         )
 

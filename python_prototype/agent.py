@@ -166,7 +166,7 @@ def create_clinical_agent(
         max_premature_retries: Max premature interception retries
         llm_with_tools: LangChain chat model with tools bound (Stage 1: Evidence Gathering)
         llm_tool_free: LangChain chat model with zero tools bound (Stage 2: Clinical Synthesis)
-        decision_client: Optional DecisionClient for `gemini-decision-1` retrieval reranking
+        decision_client: Optional DecisionClient for `gemini-decision-2` retrieval reranking
         decision_config: Optional DecisionConfig controlling active Stage 1 reranking options
     """
     dec_cfg = decision_config or DecisionConfig()
@@ -805,7 +805,7 @@ def create_clinical_agent(
         user_question: str,
         telemetry: dict[str, Any],
     ) -> str:
-        """Use `gemini-decision-1` for 3-tier chaining, Option A related-topic gating, and prefetch."""
+        """Use `gemini-decision-2` for 3-tier chaining, Option A related-topic gating, and prefetch."""
         if decision_client is None or not dec_cfg.enable_retrieval_rerank or raw is None:
             return result_content
 

@@ -469,7 +469,7 @@ def main() -> int:
         "--decision-agent",
         choices=["off", "rerank"],
         default="off",
-        help="Enable gemini-decision-1 search & outline reranking during --mode agent.",
+        help="Enable gemini-decision-2 search & outline reranking during --mode agent.",
     )
     parser.add_argument(
         "--decision-prefetch",
