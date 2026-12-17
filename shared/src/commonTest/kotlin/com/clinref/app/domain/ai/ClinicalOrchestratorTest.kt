@@ -3319,7 +3319,7 @@ class ClinicalOrchestratorTest {
             providerParams = null,
             streamingManager = streamingManager,
             decisionClient = decisionClient,
-            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true, topKSections = 8)
         )
 
         assertEquals("Overflow section 9 clinical detail.", result.content)
@@ -3391,7 +3391,7 @@ class ClinicalOrchestratorTest {
             providerParams = null,
             streamingManager = streamingManager,
             decisionClient = makeOverflowDecisionClient(),
-            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true, topKSections = 8)
         )
 
         assertEquals("Direct overflow detail.", result.content)

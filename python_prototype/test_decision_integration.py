@@ -649,7 +649,7 @@ class TestRunAndEvalIntegration:
 
 def test_rank_overview_default_section_and_table_limits():
     cfg = DecisionConfig()
-    assert cfg.top_k_sections == 8
+    assert cfg.top_k_sections == 10
     assert cfg.top_k_tables == 4
 
     def handler(call):
@@ -677,7 +677,7 @@ def test_rank_overview_default_section_and_table_limits():
         config=cfg,
     )
     assert res.ok
-    assert len(res.recommended_section_ids) == 8
+    assert len(res.recommended_section_ids) == 10
     assert len(res.recommended_graphic_ids) == 4
 
 
@@ -1134,7 +1134,7 @@ def test_rank_search_candidates_no_low_score_fallback_and_summary_recs_plus_one(
             ans[k] = _score(1.2 if "summary and recommendations" in q["instructions"].lower() else 2.5)
         return _resp(ans)
 
-    sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 11)]
+    sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 13)]
     sections.append({"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1})
     ov_res = rank_overview_items(
         DecisionClient(sdk_client=FakeSdkClient(ov_handler)),
@@ -1146,7 +1146,7 @@ def test_rank_search_candidates_no_low_score_fallback_and_summary_recs_plus_one(
         graphics=[],
         related_topics=[],
     )
-    assert len(ov_res.recommended_section_ids) == 9
+    assert len(ov_res.recommended_section_ids) == 11
     assert ov_res.recommended_section_ids[-1] == "H_SR"
 
 
@@ -1163,7 +1163,7 @@ def test_rank_overview_items_keeps_top_k_non_sr_plus_sr_when_sr_ranks_first():
         return _resp(ans)
 
     sections = [{"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1}]
-    sections.extend({"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 11))
+    sections.extend({"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 13))
     ov_res = rank_overview_items(
         DecisionClient(sdk_client=FakeSdkClient(ov_handler)),
         "Treatment?",
@@ -1174,8 +1174,8 @@ def test_rank_overview_items_keeps_top_k_non_sr_plus_sr_when_sr_ranks_first():
         graphics=[],
         related_topics=[],
     )
-    assert len(ov_res.recommended_section_ids) == 9
-    assert ov_res.recommended_section_ids == [f"H{i}" for i in range(1, 9)] + ["H_SR"]
+    assert len(ov_res.recommended_section_ids) == 11
+    assert ov_res.recommended_section_ids == [f"H{i}" for i in range(1, 11)] + ["H_SR"]
 
 
 def test_rank_overview_items_returns_sr_when_only_sr_passes_threshold():
@@ -1344,9 +1344,9 @@ def test_rank_overview_level3_multi_leaf_rollup_topic_453():
 
 
 def test_rank_overview_overflow_section_ids_excludes_summary_beyond_top_k():
-    sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 12)]
+    sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 14)]
     sections.append({"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1})
-    scores = {f"H{i}": 2.5 for i in range(1, 12)}
+    scores = {f"H{i}": 2.5 for i in range(1, 14)}
     scores["H_SR"] = 2.5
     res = rank_overview_items(
         DecisionClient(sdk_client=FakeSdkClient(_overview_score_handler(scores))),
@@ -1360,8 +1360,8 @@ def test_rank_overview_overflow_section_ids_excludes_summary_beyond_top_k():
         config=DecisionConfig(),
     )
     assert res.ok
-    assert res.recommended_section_ids == [f"H{i}" for i in range(1, 9)] + ["H_SR"]
-    assert [item.id for item in res.overflow_section_ids] == ["H9", "H10", "H11"]
+    assert res.recommended_section_ids == [f"H{i}" for i in range(1, 11)] + ["H_SR"]
+    assert [item.id for item in res.overflow_section_ids] == ["H11", "H12", "H13"]
     for item in res.overflow_section_ids:
         assert item.title == f"Body {item.id[1:]}"
         assert item.score == 2.5

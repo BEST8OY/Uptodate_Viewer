@@ -45,7 +45,7 @@ data class DecisionConfig(
         const val DEFAULT_SECTION_THRESHOLD = 1.8
         const val DEFAULT_TABLE_THRESHOLD = 1.7
         const val DEFAULT_TOPIC_THRESHOLD = 1.5
-        const val DEFAULT_TOP_K_SECTIONS = 8
+        const val DEFAULT_TOP_K_SECTIONS = 10
         const val DEFAULT_MAX_OVERFLOW_SECTIONS = 12
         const val DEFAULT_TOP_K_TABLES = 4
         const val DEFAULT_TOP_K_TOPICS = 5

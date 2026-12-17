@@ -304,7 +304,7 @@ class DecisionGatesTest {
     }
 
     @Test
-    fun `rankOverviewItems default limits allow up to 8 sections and 4 tables`() = runTest {
+    fun `rankOverviewItems default limits allow up to 10 sections and 4 tables`() = runTest {
         val transport = DecisionTransport { reqJson ->
             val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
             val answers = buildJsonObject {
@@ -349,10 +349,10 @@ class DecisionGatesTest {
         )
 
         assertTrue(res.ok)
-        assertEquals(8, res.recommendedSectionIds.size)
+        assertEquals(10, res.recommendedSectionIds.size)
         assertEquals(4, res.recommendedGraphicIds.size)
-        assertEquals((9..20).map { "S$it" }, res.overflowSectionIds.map { it.id })
-        assertEquals("Section 9", res.overflowSectionIds.first().title)
+        assertEquals((11..22).map { "S$it" }, res.overflowSectionIds.map { it.id })
+        assertEquals("Section 11", res.overflowSectionIds.first().title)
         assertEquals(2.6, res.overflowSectionIds.first().score, 0.001)
     }
 
@@ -564,7 +564,7 @@ class DecisionGatesTest {
                         "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.90); put("confidence", 0.9) })
                         "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
                         else -> {
-                            // 10 body sections pass >= 1.8 (capped at 8); Summary & Recommendations scores 1.2
+                            // 12 body sections pass >= 1.8 (capped at 10); Summary & Recommendations scores 1.2
                             val score = if (k.contains("H_SR")) 1.2 else 2.5
                             put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
                         }
@@ -580,7 +580,7 @@ class DecisionGatesTest {
             )
         }
 
-        val sections = (1..10).map { idx ->
+        val sections = (1..12).map { idx ->
             OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1)
         } + OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
 
@@ -600,14 +600,14 @@ class DecisionGatesTest {
         )
 
         assertTrue(res.ok)
-        assertEquals(9, res.recommendedSectionIds.size)
+        assertEquals(11, res.recommendedSectionIds.size)
         assertEquals("H_SR", res.recommendedSectionIds.last())
         assertTrue(capturedInput.contains("Summary and Recommendations:\nWe suggest systemic glucocorticoids (See 'Glucocorticoids' above)."))
         assertFalse(capturedInput.contains("=== Section: H_SR ==="))
     }
 
     @Test
-    fun `rankOverviewItems keeps top 8 non-summary sections plus Summary and Recommendations even when S&R ranks first`() = runTest {
+    fun `rankOverviewItems keeps top 10 non-summary sections plus Summary and Recommendations even when S&R ranks first`() = runTest {
         val transport = DecisionTransport { reqJson ->
             val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
             val answers = buildJsonObject {
@@ -616,7 +616,7 @@ class DecisionGatesTest {
                         "is_topic_relevant" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.95); put("confidence", 0.9) })
                         "needs_drug_monograph" -> put(k, buildJsonObject { put("type", "noul"); put("noul", 0.10); put("confidence", 0.9) })
                         else -> {
-                            // Summary & Recommendations scores highest (3.0); 10 body sections also pass >= 1.8
+                            // Summary & Recommendations scores highest (3.0); 12 body sections also pass >= 1.8
                             val score = if (k.contains("H_SR")) 3.0 else 2.5
                             put(k, buildJsonObject { put("type", "score"); put("score", score); put("confidence", 0.9) })
                         }
@@ -633,7 +633,7 @@ class DecisionGatesTest {
         }
 
         val sections = listOf(OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)) +
-            (1..10).map { idx -> OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1) }
+            (1..12).map { idx -> OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1) }
 
         val overview = TopicOverviewResponse(
             topicId = "Med-2",
@@ -650,8 +650,8 @@ class DecisionGatesTest {
         )
 
         assertTrue(res.ok)
-        assertEquals(9, res.recommendedSectionIds.size)
-        assertEquals((1..8).map { "H$it" } + "H_SR", res.recommendedSectionIds)
+        assertEquals(11, res.recommendedSectionIds.size)
+        assertEquals((1..10).map { "H$it" } + "H_SR", res.recommendedSectionIds)
     }
 
     @Test
@@ -1290,7 +1290,7 @@ class DecisionGatesTest {
             topicId = "Med-Overflow",
             title = "Overflow topic",
             topicType = "medical",
-            sections = (1..11).map { idx ->
+            sections = (1..13).map { idx ->
                 OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1)
             } + OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
         )
@@ -1304,9 +1304,9 @@ class DecisionGatesTest {
         )
 
         assertTrue(res.ok)
-        assertEquals((1..8).map { "H$it" } + "H_SR", res.recommendedSectionIds)
-        assertEquals(listOf("H9", "H10", "H11"), res.overflowSectionIds.map { it.id })
-        assertEquals(listOf("Body Section 9", "Body Section 10", "Body Section 11"), res.overflowSectionIds.map { it.title })
+        assertEquals((1..10).map { "H$it" } + "H_SR", res.recommendedSectionIds)
+        assertEquals(listOf("H11", "H12", "H13"), res.overflowSectionIds.map { it.id })
+        assertEquals(listOf("Body Section 11", "Body Section 12", "Body Section 13"), res.overflowSectionIds.map { it.title })
         res.overflowSectionIds.forEach { item ->
             assertEquals(2.5, item.score, 0.001)
             assertEquals("section", item.kind)

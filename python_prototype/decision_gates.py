@@ -270,7 +270,7 @@ class DecisionConfig(BaseModel):
     table_score_threshold: float = 1.7
     topic_score_threshold: float = 1.5
 
-    top_k_sections: int = 8
+    top_k_sections: int = 10
     top_k_tables: int = 4
     top_k_topics: int = 5
 
