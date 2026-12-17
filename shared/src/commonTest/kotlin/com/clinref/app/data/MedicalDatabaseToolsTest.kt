@@ -56,7 +56,7 @@ class MedicalDatabaseToolsTest {
         every { searchRepository.searchTopics("aspirin") } returns listOf(
             SearchResult.Topic("Aspirin Overview", "123")
         )
-        every { searchRepository.getSuggestions("aspirin") } returns listOf("aspirin dose")
+        every { searchRepository.getSuggestions("aspirin", any()) } returns listOf("aspirin dose")
 
         val res = tools.searchTopics("aspirin")
         val results = res.results
@@ -68,17 +68,17 @@ class MedicalDatabaseToolsTest {
     }
 
     @Test
-    fun `searchTopics auto-retries when first query has no results`() {
+    fun `searchTopics returns empty with refine_with suggestions when first query has no results`() {
         every { searchRepository.searchTopics("asprn") } returns emptyList()
-        every { searchRepository.getSuggestions("asprn") } returns listOf("aspirin", "ibuprofen")
-        every { searchRepository.searchTopics("aspirin") } returns listOf(
-            SearchResult.Topic("Aspirin", "123")
-        )
+        every { searchRepository.getSuggestions("asprn", any()) } returns listOf("aspirin", "ibuprofen")
 
         val res = tools.searchTopics("asprn")
-        assertEquals("aspirin", res.query)
-        assertTrue(res.message.contains("Auto-refined"))
-        assertEquals(1, res.results.size)
+        assertEquals("asprn", res.query)
+        assertEquals("empty", res.matchType)
+        assertTrue(res.results.isEmpty())
+        assertEquals(listOf("aspirin", "ibuprofen"), res.refine_with)
+        assertTrue(res.message.contains("refine_with"))
+        verify(exactly = 0) { searchRepository.searchTopics("aspirin") }
     }
 
     @Test
@@ -117,7 +117,7 @@ class MedicalDatabaseToolsTest {
 
     @Test
     fun `getTopicOverview handles calculator topic with empty outlineHtml`() {
-        every { contentRepository.getTopicContent("148929") } returns ContentRepository.TopicContent(outlineHtml = "", bodyHtml = "<div>Calculator Input</div>")
+        every { contentRepository.getTopicContent("148929") } returns ContentRepository.TopicContent(topicType = "calc", outlineHtml = "", bodyHtml = "<div>Calculator Input</div>")
         every { contentRepository.getTopicTitle("148929") } returns "AHA PREVENT Calculator"
 
         val res = tools.getTopicOverview("148929")
@@ -130,7 +130,7 @@ class MedicalDatabaseToolsTest {
 
     @Test
     fun `getTopicSectionsText renders full bodyHtml for calculator topics or FULL section`() {
-        every { contentRepository.getTopicContent("148929") } returns ContentRepository.TopicContent(outlineHtml = "", bodyHtml = "<p>Age input and risk options</p>")
+        every { contentRepository.getTopicContent("148929") } returns ContentRepository.TopicContent(topicType = "calc", outlineHtml = "", bodyHtml = "<p>Age input and risk options</p>")
         every { contentRepository.getTopicTitle("148929") } returns "AHA PREVENT Calculator"
 
         val res = tools.getTopicSectionsText("148929", listOf("FULL"))
@@ -343,6 +343,29 @@ class MedicalDatabaseToolsTest {
     }
 
     @Test
+    fun `getTopicSectionsText converts UpToDate heading spans to natural markdown heading levels`() {
+        val bodyHtml = """
+            <p class="headingAnchor" id="H1"><span class="h1">Overview</span><span class="headingEndMark">—</span>Intro.</p>
+            <p class="headingAnchor" id="H2"><span class="h2">Treatment</span><span class="headingEndMark">—</span>Treat.</p>
+            <p class="headingAnchor" id="H3"><span class="h3">Subsection</span><span class="headingEndMark">—</span>Detail.</p>
+            <p class="headingAnchor" id="H4"><span class="h4">Deep</span><span class="headingEndMark">—</span>Deep detail.</p>
+        """.trimIndent()
+
+        every { contentRepository.getTopicContent("405") } returns ContentRepository.TopicContent(outlineHtml = "", bodyHtml = bodyHtml)
+        every { contentRepository.getTopicTitle("405") } returns "Topic 405"
+
+        val md = tools.getTopicSectionsText("405", listOf("FULL")).markdown
+        val lines = md.lines()
+        assertTrue(lines.contains("# Overview"))
+        assertTrue(lines.contains("## Treatment"))
+        assertTrue(lines.contains("### Subsection"))
+        assertTrue(lines.contains("#### Deep"))
+        assertFalse(lines.contains("## Overview"))
+        assertFalse(lines.contains("### Treatment"))
+        assertFalse(md.contains("—"))
+    }
+
+    @Test
     fun `getTopicSectionsText avoids duplicate text when both parent and child sections are requested`() {
         val outlineHtml = """
             <ul id="innerOutline">
@@ -385,6 +408,120 @@ class MedicalDatabaseToolsTest {
         // The text "Vancomycin 15 to 20 mg/kg IV" should appear EXACTLY once in the whole response
         val occurrences = Regex("Vancomycin 15 to 20 mg/kg IV").findAll(md).count()
         assertEquals(1, occurrences)
+    }
+
+    @Test
+    fun `getTopicSectionsText injects top-down ancestor context, dedupes siblings and parent+child, caps 2000 chars, and preserves hierarchy paths`() {
+        val longProse = (1..420).joinToString(" ") { "word$it" }
+        val outlineHtml = """
+            <ul id="innerOutline">
+                <li><a href="appAction({&quot;section&quot;:&quot;H1&quot;})">APPROACH</a>
+                    <ul>
+                        <li><a href="appAction({&quot;section&quot;:&quot;H2_LEAF&quot;})">Mild disease</a></li>
+                        <li><a href="appAction({&quot;section&quot;:&quot;H2_NEST&quot;})">Antibiotic selection</a>
+                            <ul>
+                                <li><a href="appAction({&quot;section&quot;:&quot;H3_1&quot;})">Macrolide</a></li>
+                                <li><a href="appAction({&quot;section&quot;:&quot;H3_2&quot;})">Doxycycline</a></li>
+                            </ul>
+                        </li>
+                    </ul>
+                </li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H1_EMPTY&quot;})">MONITORING</a>
+                    <ul>
+                        <li><a href="appAction({&quot;section&quot;:&quot;H2_EMPTY&quot;})">Follow-up</a>
+                            <ul>
+                                <li><a href="appAction({&quot;section&quot;:&quot;H3_M1&quot;})">Early reassessment</a></li>
+                            </ul>
+                        </li>
+                    </ul>
+                </li>
+            </ul>
+        """.trimIndent()
+        val bodyHtml = """
+            <p class="headingAnchor" id="H1"><span class="h1">APPROACH</span><span class="headingEndMark">—</span>$longProse</p>
+            <p class="headingAnchor" id="H2_LEAF"><span class="h2">Mild disease</span><span class="headingEndMark">—</span>Give oral amoxicillin 500 mg TID.</p>
+            <p class="headingAnchor" id="H2_NEST"><span class="h2">Antibiotic selection</span><span class="headingEndMark">—</span>Drain infected wounds before selecting therapy.</p>
+            <p class="headingAnchor" id="H3_1"><span class="h3">Macrolide</span><span class="headingEndMark">—</span>Give azithromycin 500 mg daily.</p>
+            <p class="headingAnchor" id="H3_2"><span class="h3">Doxycycline</span><span class="headingEndMark">—</span>Give doxycycline 100 mg BID.</p>
+            <p class="headingAnchor" id="H1_EMPTY"><span class="h1">MONITORING</span></p>
+            <p class="headingAnchor" id="H2_EMPTY"><span class="h2">Follow-up</span></p>
+            <p class="headingAnchor" id="H3_M1"><span class="h3">Early reassessment</span><span class="headingEndMark">—</span>Reassess in 48 hours.</p>
+        """.trimIndent()
+        every { contentRepository.getTopicContent("403") } returns ContentRepository.TopicContent(outlineHtml = outlineHtml, bodyHtml = bodyHtml)
+        every { contentRepository.getTopicTitle("403") } returns "Topic 403"
+
+        // H2 leaf gets bounded H1 lead-in prose without sibling H2_NEST
+        val leafRes = tools.getTopicSectionsText("403", listOf("H2_LEAF"))
+        assertTrue(leafRes.markdown.contains("[Parent context — APPROACH]:\nword1"))
+        assertTrue(leafRes.markdown.contains("…"))
+        assertFalse(leafRes.markdown.contains("word420"))
+        assertFalse(leafRes.markdown.contains("Antibiotic selection"))
+
+        // H3 siblings receive H1 + H2 top-down, each emitted once without dragging unselected H2_LEAF
+        val siblingRes = tools.getTopicSectionsText("403", listOf("H3_1", "H3_2"))
+        val h1Idx = siblingRes.markdown.indexOf("[Parent context — APPROACH]:")
+        val h2Idx = siblingRes.markdown.indexOf("[Parent context — Antibiotic selection]:")
+        assertTrue(h1Idx >= 0 && h2Idx > h1Idx)
+        assertEquals(1, Regex("""\[Parent context — APPROACH\]""").findAll(siblingRes.markdown).count())
+        assertEquals(1, Regex("""\[Parent context — Antibiotic selection\]""").findAll(siblingRes.markdown).count())
+        assertTrue(siblingRes.markdown.contains("azithromycin 500 mg daily"))
+        assertTrue(siblingRes.markdown.contains("doxycycline 100 mg BID"))
+
+        // Empty-prose ancestor stack collapses cleanly into a single [Parent section: A > B] line
+        val emptyPathRes = tools.getTopicSectionsText("403", listOf("H3_M1"))
+        assertTrue(emptyPathRes.markdown.contains("[Parent section: MONITORING > Follow-up]"))
+        assertFalse(emptyPathRes.markdown.contains("[Parent context — Monitoring]:\n"))
+        assertTrue(emptyPathRes.markdown.contains("Reassess in 48 hours"))
+
+        // Parent + child co-requested: child is subsumed and does not re-emit [Parent context — H2_NEST]
+        val subsumedRes = tools.getTopicSectionsText("403", listOf("H2_NEST", "H3_1"))
+        assertTrue(subsumedRes.markdown.contains("=== Section: H3_1 ===\n(Content included in section [H2_NEST] above)"))
+        assertEquals(0, Regex("""\[Parent context — Antibiotic selection\]""").findAll(subsumedRes.markdown).count())
+        assertEquals(1, Regex("""\[Parent context — APPROACH\]""").findAll(subsumedRes.markdown).count())
+    }
+
+    @Test
+    fun `parseOutlineSections ignores sr-button shortcuts and clears deeper parents on skipped heading levels`() {
+        val outlineHtml = """
+            <ul id="innerOutline">
+                <li class="sr-button"><a href="appAction({&quot;section&quot;:&quot;H_SR&quot;})">Summary and Recommendations</a></li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H1_A&quot;})">Branch A</a>
+                    <ul>
+                        <li><a href="appAction({&quot;section&quot;:&quot;H2_A&quot;})">Sub A</a></li>
+                    </ul>
+                </li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H1_B&quot;})">Branch B</a>
+                    <ul>
+                        <li><ul><li><a href="appAction({&quot;section&quot;:&quot;H3_SKIP&quot;})">Skipped L2</a></li></ul></li>
+                    </ul>
+                </li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H_SR&quot;})">Summary and Recommendations</a></li>
+            </ul>
+        """.trimIndent()
+        every { contentRepository.getTopicContent("405") } returns ContentRepository.TopicContent(
+            topicType = "medical",
+            outlineHtml = outlineHtml,
+            bodyHtml = "<p>Body</p>"
+        )
+        every { contentRepository.getTopicTitle("405") } returns "Skipped Outline Topic"
+
+        val ov = tools.getTopicOverview("405")
+        val byId = ov.sections.associateBy { it.id }
+        assertNull(byId["H_SR"]?.parentId)
+        assertEquals("H1_A", byId["H2_A"]?.parentId)
+        assertNull("H3_SKIP must not inherit stale H2_A from Branch A", byId["H3_SKIP"]?.parentId)
+
+        // Blank outline on narrative topic must stay narrative in overview and emit FULL (not Calculator) in sections
+        every { contentRepository.getTopicContent("406") } returns ContentRepository.TopicContent(
+            topicType = "narrative",
+            outlineHtml = "",
+            bodyHtml = "<p>Narrative prose.</p>"
+        )
+        every { contentRepository.getTopicTitle("406") } returns "Narrative Topic"
+        val narOv = tools.getTopicOverview("406")
+        assertEquals("narrative", narOv.topicType)
+        val narSec = tools.getTopicSectionsText("406", listOf("FULL"))
+        assertTrue(narSec.markdown.startsWith("=== Section: FULL ==="))
     }
 
     @Test
@@ -572,6 +709,7 @@ class MedicalDatabaseToolsTest {
     @Test
     fun `getTopicOverview correctly handles calculator topics with synthetic FULL section`() {
         every { contentRepository.getTopicContent("148929") } returns ContentRepository.TopicContent(
+            topicType = "calc",
             outlineHtml = "",
             bodyHtml = "<div>PREVENT Risk Calculator Inputs</div>"
         )
@@ -768,7 +906,7 @@ class MedicalDatabaseToolsTest {
             matchType = SearchDao.SearchMatchType.EXACT,
             effectiveQuery = "asthma"
         )
-        every { searchRepository.getSuggestions("asthma") } returns listOf(
+        every { searchRepository.getSuggestions("asthma", any()) } returns listOf(
             "asthma",
             "asthma exacerbation",
             "asthma treatment"
@@ -788,8 +926,8 @@ class MedicalDatabaseToolsTest {
             effectiveQuery = "ibuprofen",
             droppedTokens = listOf("warfarin")
         )
-        every { searchRepository.getSuggestions("warfarin ibuprofen") } returns listOf("ibuprofen", "ibuprofen pediatric")
-        every { searchRepository.getSuggestions("warfarin") } returns listOf("warfarin", "warfarin interactions")
+        every { searchRepository.getSuggestions("warfarin ibuprofen", any()) } returns listOf("ibuprofen", "ibuprofen pediatric")
+        every { searchRepository.getSuggestions("warfarin", any()) } returns listOf("warfarin", "warfarin interactions")
 
         val res = tools.searchTopics("warfarin ibuprofen")
         assertEquals("anchor_fallback", res.matchType)

@@ -351,6 +351,9 @@ class DecisionGatesTest {
         assertTrue(res.ok)
         assertEquals(8, res.recommendedSectionIds.size)
         assertEquals(4, res.recommendedGraphicIds.size)
+        assertEquals((9..20).map { "S$it" }, res.overflowSectionIds.map { it.id })
+        assertEquals("Section 9", res.overflowSectionIds.first().title)
+        assertEquals(2.6, res.overflowSectionIds.first().score, 0.001)
     }
 
     @Test
@@ -811,5 +814,506 @@ class DecisionGatesTest {
         assertTrue(capturedPrompt.contains("FTS Query Matches Inside This Topic:"))
         assertTrue(capturedPrompt.contains("[FTS match: \\\"First, try adding more fiber"))
         assertTrue(capturedPrompt.contains("[FTS match: \\\"Prunes | 1 cup | 12.4 g"))
+    }
+
+    @Test
+    fun `rankOverviewItems builds full 4-level breadcrumbs and rolls L3+ FTS hints up to H2`() = runTest {
+        var capturedPrompt = ""
+        val transport = DecisionTransport { reqJson ->
+            capturedPrompt = reqJson
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when (k) {
+                        "is_topic_relevant", "needs_drug_monograph", "needs_additional_source" ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        else ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.0); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+
+        val overview = TopicOverviewResponse(
+            topicId = "1031",
+            title = "Atrial fibrillation in adults: Use of oral anticoagulants",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "SPECIFIC PATIENT GROUPS", level = 1),
+                OutlineSectionItem("H2", "Chronic kidney disease", level = 2, parentId = "H1"),
+                OutlineSectionItem("H3", "Choice of anticoagulant", level = 3, parentId = "H2"),
+                OutlineSectionItem("H4", "Stage G4 or G5", level = 4, parentId = "H3")
+            )
+        )
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "Apixaban in CKD stage 4?",
+            patientProfileText = "",
+            overview = overview,
+            matchedSections = listOf(
+                MatchedSectionHint(
+                    topicId = "1031",
+                    topicTitle = overview.title,
+                    sectionId = "H4",
+                    heading = "SPECIFIC PATIENT GROUPS > Chronic kidney disease > Choice of anticoagulant > Stage G4 or G5",
+                    snippet = "Apixaban is preferred when CrCl < 25 mL/min."
+                )
+            )
+        )
+
+        assertTrue(res.ok)
+        assertTrue(capturedPrompt.contains("SPECIFIC PATIENT GROUPS > Chronic kidney disease > Choice of anticoagulant > Stage G4 or G5"))
+        assertTrue(capturedPrompt.contains("Relevance of section 'SPECIFIC PATIENT GROUPS > Chronic kidney disease' [FTS match in 'Stage G4 or G5':"))
+    }
+
+    @Test
+    fun `rankOverviewItems drills down on partial H2 coverage and retains H2 when 75pct+ direct children tie`() = runTest {
+        val compactOverview = TopicOverviewResponse(
+            topicId = "T-Compact",
+            title = "AFib",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "APPROACH", level = 1),
+                OutlineSectionItem("H2_INIT", "Initiation", level = 2, parentId = "H1"),
+                OutlineSectionItem("H3_DOAC", "DOAC", level = 3, parentId = "H2_INIT"),
+                OutlineSectionItem("H3_VKA", "Vitamin K antagonist", level = 3, parentId = "H2_INIT")
+            )
+        )
+
+        // <75% direct children pass (1/2): penalizes H2_INIT -> drills to H3_DOAC
+        val drillDownTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        k.contains("H2_INIT") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.2); put("confidence", 0.9) })
+                        k.contains("H3_DOAC") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.6); put("confidence", 0.9) })
+                        k.contains("H3_VKA") -> put(k, buildJsonObject { put("type", "score"); put("score", 1.5); put("confidence", 0.9) })
+                        else -> put(k, buildJsonObject { put("type", "score"); put("score", 0.5); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val drilled = DecisionGates.rankOverviewItems(
+            client = DecisionClient(drillDownTransport),
+            question = "How to initiate anticoagulation?",
+            patientProfileText = "",
+            overview = compactOverview
+        )
+        assertEquals(listOf("H3_DOAC"), drilled.recommendedSectionIds)
+
+        // >=75% direct children pass AND tie with parent score (2.6 == 2.6): H2_INIT must still be retained!
+        val equalTieRetainTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        k.contains("H2_INIT") || k.contains("H3_DOAC") || k.contains("H3_VKA") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.6); put("confidence", 0.9) })
+                        else -> put(k, buildJsonObject { put("type", "score"); put("score", 0.5); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val retained = DecisionGates.rankOverviewItems(
+            client = DecisionClient(equalTieRetainTransport),
+            question = "Compare DOAC vs VKA?",
+            patientProfileText = "",
+            overview = compactOverview
+        )
+        assertEquals(listOf("H2_INIT"), retained.recommendedSectionIds)
+
+        // Deep H2 (5 children): <75% drills cleanly to H3_L1
+        val deepOverview = TopicOverviewResponse(
+            topicId = "T-Deep",
+            title = "Prenatal care",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "DIAGNOSIS", level = 1),
+                OutlineSectionItem("H2_LABS", "Laboratory tests", level = 2, parentId = "H1")
+            ) + (1..5).map { idx ->
+                OutlineSectionItem("H3_L$idx", "Lab $idx", level = 3, parentId = "H2_LABS")
+            }
+        )
+        val deepTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        k.contains("H2_LABS") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.9); put("confidence", 0.9) })
+                        k.contains("H3_L1") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.5); put("confidence", 0.9) })
+                        k.contains("H3_L2") -> put(k, buildJsonObject { put("type", "score"); put("score", 1.3); put("confidence", 0.9) })
+                        else -> put(k, buildJsonObject { put("type", "score"); put("score", 0.4); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val deepRes = DecisionGates.rankOverviewItems(
+            client = DecisionClient(deepTransport),
+            question = "Lab 1 test?",
+            patientProfileText = "",
+            overview = deepOverview
+        )
+        assertEquals(listOf("H3_L1"), deepRes.recommendedSectionIds)
+    }
+
+    @Test
+    fun `enrichOverviewForOffMode strips boilerplate preserves nested clinical Disclosures and normalizes topicId`() {
+        val overview = TopicOverviewResponse(
+            topicId = "Topic-106358",
+            title = "Disclosure of errors",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "DISCLOSURES, APOLOGIES, AND RELATED CONCERNS", level = 1),
+                OutlineSectionItem("H2_DISC", "Disclosures", level = 2, parentId = "H1"),
+                OutlineSectionItem("H2_APOL", "Apologies", level = 2, parentId = "H1"),
+                OutlineSectionItem("H1_REF", "REFERENCES", level = 1),
+                OutlineSectionItem("H1_PAT", "INFORMATION FOR PATIENTS", level = 1)
+            )
+        )
+        val raw = json.encodeToString(overview)
+        val enriched = DecisionGates.enrichOverviewForOffMode(
+            toolJson = raw,
+            overview = overview,
+            matchedSections = listOf(
+                MatchedSectionHint(
+                    topicId = "106358",
+                    topicTitle = overview.title,
+                    sectionId = "H2_DISC",
+                    heading = "DISCLOSURES, APOLOGIES, AND RELATED CONCERNS > Disclosures",
+                    snippet = "Prompt disclosure reduces malpractice claims."
+                ),
+                MatchedSectionHint(
+                    topicId = "106358",
+                    topicTitle = overview.title,
+                    sectionId = "H1_PAT",
+                    heading = "INFORMATION FOR PATIENTS",
+                    snippet = "Patient info boilerplate should be filtered."
+                )
+            ),
+            json = json
+        )
+        val obj = json.parseToJsonElement(enriched).jsonObject
+        val kept = obj["sections"]!!.jsonArray
+        assertEquals(listOf("H1", "H2_DISC", "H2_APOL"), kept.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
+        assertEquals(2, kept[0].jsonObject["descendantCount"]?.jsonPrimitive?.contentOrNull?.toInt())
+        assertTrue(kept[0].jsonObject["ftsMatch"]?.jsonPrimitive?.contentOrNull?.contains("in 'Disclosures'") == true)
+        assertTrue(kept[1].jsonObject["ftsMatch"]?.jsonPrimitive?.contentOrNull?.contains("Prompt disclosure") == true)
+        assertNull(kept[1].jsonObject["breadcrumb"])
+        assertNull(obj["ftsMatches"])
+        assertNull(obj["outlineHint"])
+    }
+
+    @Test
+    fun `rankOverviewItems directChildren coalescing ignores nested grandchild inflate and preserves 75pct deep branch`() = runTest {
+        // 3 total descendants (H3_A irrelevant <1.0, H3_B + H4_B1 >= 2.0): only 1 direct child qualifies -> drills down
+        val nestedCompact = TopicOverviewResponse(
+            topicId = "T-Nested",
+            title = "AFib",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "MANAGEMENT", level = 1),
+                OutlineSectionItem("H2", "Anticoagulation", level = 2, parentId = "H1"),
+                OutlineSectionItem("H3_A", "Surgical closure", level = 3, parentId = "H2"),
+                OutlineSectionItem("H3_B", "DOAC choice", level = 3, parentId = "H2"),
+                OutlineSectionItem("H4_B1", "CKD adjustment", level = 4, parentId = "H3_B")
+            )
+        )
+        val nestedTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        k.contains("H4_B1") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.9); put("confidence", 0.9) })
+                        k.contains("H3_B") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.5); put("confidence", 0.9) })
+                        k.contains("H2") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.3); put("confidence", 0.9) })
+                        else -> put(k, buildJsonObject { put("type", "score"); put("score", 0.4); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val nestedRes = DecisionGates.rankOverviewItems(
+            client = DecisionClient(nestedTransport),
+            question = "DOAC adjustment in CKD?",
+            patientProfileText = "",
+            overview = nestedCompact
+        )
+        assertTrue(nestedRes.recommendedSectionIds.first() in setOf("H3_B", "H4_B1"))
+        assertTrue("H2" !in nestedRes.recommendedSectionIds)
+
+        // Deep branch (4 direct children >= 4) where 3 of 4 (75%) pass >= threshold -> retains H2 directly
+        val broadPassOverview = TopicOverviewResponse(
+            topicId = "T-75pct",
+            title = "Electrolytes",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "TREATMENT", level = 1),
+                OutlineSectionItem("H2_BROAD", "Regimens", level = 2, parentId = "H1")
+            ) + (1..4).map { idx ->
+                OutlineSectionItem("H3_R$idx", "Regimen $idx", level = 3, parentId = "H2_BROAD")
+            }
+        )
+        val broadTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        k.contains("H2_BROAD") -> put(k, buildJsonObject { put("type", "score"); put("score", 2.9); put("confidence", 0.9) })
+                        k.contains("H3_R1") || k.contains("H3_R2") || k.contains("H3_R3") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.1); put("confidence", 0.9) })
+                        else -> put(k, buildJsonObject { put("type", "score"); put("score", 0.4); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val broadRes = DecisionGates.rankOverviewItems(
+            client = DecisionClient(broadTransport),
+            question = "Regimens overview?",
+            patientProfileText = "",
+            overview = broadPassOverview
+        )
+        assertEquals("H2_BROAD", broadRes.recommendedSectionIds.first())
+    }
+
+    @Test
+    fun `rankOverviewItems rolls up all-leaf H1 at 75 percent or more direct children passing`() = runTest {
+        fun overviewFor(childCount: Int) = TopicOverviewResponse(
+            topicId = "Topic-Rollup-$childCount",
+            title = "Topic",
+            topicType = "medical",
+            sections = listOf(OutlineSectionItem("H1", "DIETARY REQUIREMENTS", level = 1)) +
+                (1..childCount).map { idx ->
+                    OutlineSectionItem("H2_$idx", "Leaf $idx", level = 2, parentId = "H1")
+                }
+        )
+
+        suspend fun rankCase(childCount: Int, passingCount: Int): List<String> {
+            val passing = (1..passingCount).map { "H2_$it" }.toSet()
+            val transport = DecisionTransport { reqJson ->
+                val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+                val answers = buildJsonObject {
+                    qs.keys.forEach { k ->
+                        when {
+                            k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                            k.endsWith("_H1") ->
+                                put(k, buildJsonObject { put("type", "score"); put("score", 0.5); put("confidence", 0.9) })
+                            passing.any { id -> k.endsWith("_$id") } ->
+                                put(k, buildJsonObject { put("type", "score"); put("score", 2.5); put("confidence", 0.9) })
+                            else ->
+                                put(k, buildJsonObject { put("type", "score"); put("score", 0.4); put("confidence", 0.9) })
+                        }
+                    }
+                }
+                json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+            }
+            return DecisionGates.rankOverviewItems(
+                client = DecisionClient(transport),
+                question = "Dietary requirements?",
+                patientProfileText = "",
+                overview = overviewFor(childCount)
+            ).recommendedSectionIds
+        }
+
+        // 5 leaf children, 4 passing (80%) -> roll up to H1
+        assertEquals(listOf("H1"), rankCase(5, 4))
+        // 2 leaf children, 2 passing -> roll up to H1
+        assertEquals(listOf("H1"), rankCase(2, 2))
+        // 4 leaf children, 3 passing (75%) -> roll up to H1
+        assertEquals(listOf("H1"), rankCase(4, 3))
+        // 4 leaf children, 2 passing (50%) -> no roll-up, keep passing children
+        assertEquals(listOf("H2_1", "H2_2"), rankCase(4, 2))
+
+        // Nested grandchildren guard: H1 -> H2 -> H3 leaves must NOT collapse to H1
+        val nestedOverview = TopicOverviewResponse(
+            topicId = "Topic-NestedGuard",
+            title = "Nested",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "DIETARY REQUIREMENTS", level = 1),
+                OutlineSectionItem("H2_MID", "Subgroup", level = 2, parentId = "H1"),
+                OutlineSectionItem("H3_A", "Leaf A", level = 3, parentId = "H2_MID"),
+                OutlineSectionItem("H3_B", "Leaf B", level = 3, parentId = "H2_MID")
+            )
+        )
+        val nestedTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.5); put("confidence", 0.9) })
+                        k.endsWith("_H1") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 0.5); put("confidence", 0.9) })
+                        k.endsWith("_H2_MID") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.5); put("confidence", 0.9) })
+                        k.endsWith("_H3_A") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.6); put("confidence", 0.9) })
+                        k.endsWith("_H3_B") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.4); put("confidence", 0.9) })
+                        else ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 0.4); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val nestedRes = DecisionGates.rankOverviewItems(
+            client = DecisionClient(nestedTransport),
+            question = "Nested?",
+            patientProfileText = "",
+            overview = nestedOverview
+        )
+        assertFalse(nestedRes.recommendedSectionIds.contains("H1"))
+        assertEquals(listOf("H3_A", "H3_B"), nestedRes.recommendedSectionIds)
+    }
+
+    @Test
+    fun `rankOverviewItems reports passing non-summary sections beyond topK as overflowSectionIds`() = runTest {
+        val transport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k == "is_topic_relevant" ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.9); put("confidence", 0.9) })
+                        k in setOf("needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.1); put("confidence", 0.9) })
+                        k.endsWith("_H_SR") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 1.2); put("confidence", 0.9) })
+                        else ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.5); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+
+        val overview = TopicOverviewResponse(
+            topicId = "Med-Overflow",
+            title = "Overflow topic",
+            topicType = "medical",
+            sections = (1..11).map { idx ->
+                OutlineSectionItem(id = "H$idx", title = "Body Section $idx", level = 1)
+            } + OutlineSectionItem(id = "H_SR", title = "SUMMARY AND RECOMMENDATIONS", level = 1)
+        )
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "Management?",
+            patientProfileText = "",
+            overview = overview,
+            summaryContent = "=== Section: H_SR ===\nWe suggest treatment."
+        )
+
+        assertTrue(res.ok)
+        assertEquals((1..8).map { "H$it" } + "H_SR", res.recommendedSectionIds)
+        assertEquals(listOf("H9", "H10", "H11"), res.overflowSectionIds.map { it.id })
+        assertEquals(listOf("Body Section 9", "Body Section 10", "Body Section 11"), res.overflowSectionIds.map { it.title })
+        res.overflowSectionIds.forEach { item ->
+            assertEquals(2.5, item.score, 0.001)
+            assertEquals("section", item.kind)
+        }
+    }
+
+    @Test
+    fun `injectOverviewRerankIntoJson emits overflow JSON and hint and retains overflow when pruning`() {
+        val overview = TopicOverviewResponse(
+            topicId = "T_Overflow",
+            title = "Overflow Topic",
+            sections = (1..20).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx") }
+        )
+        val overviewJson = json.encodeToString(overview)
+        val overflow = listOf(
+            RankedItem(id = "S4", title = "Section 4", score = 1.91, kind = "section"),
+            RankedItem(id = "S5", title = "Section 5", score = 1.85, kind = "section")
+        )
+        val rerank = OverviewRerankResult(
+            topicId = "T_Overflow",
+            topicTitle = "Overflow Topic",
+            rankedSections = listOf(
+                RankedItem(id = "S1", title = "Section 1", score = 2.5),
+                RankedItem(id = "S2", title = "Section 2", score = 2.4),
+                RankedItem(id = "S3", title = "Section 3", score = 2.3)
+            ) + (4..20).map { idx -> RankedItem(id = "S$idx", title = "Section $idx", score = 0.4) },
+            recommendedSectionIds = listOf("S1", "S2", "S3"),
+            overflowSectionIds = overflow,
+            ok = true
+        )
+
+        val enriched = DecisionGates.injectOverviewRerankIntoJson(
+            toolJson = overviewJson,
+            rerank = rerank,
+            autoPrefetched = false,
+            json = json
+        )
+        val parsed = json.parseToJsonElement(enriched).jsonObject
+        val block = parsed["decisionRerank"]!!.jsonObject
+        val hint = block["hint"]!!.jsonPrimitive.contentOrNull.orEmpty()
+        assertTrue(hint.contains("Additional relevant sections (overflowSectionIds): S4, S5."))
+        assertTrue(block.containsKey("needsAdditionalSource"))
+
+        val overflowArr = block["overflowSectionIds"]!!.jsonArray
+        assertEquals(listOf("S4", "S5"), overflowArr.map { it.jsonObject["id"]!!.jsonPrimitive.contentOrNull })
+        assertEquals(listOf("Section 4", "Section 5"), overflowArr.map { it.jsonObject["title"]!!.jsonPrimitive.contentOrNull })
+        assertEquals(1.91, overflowArr[0].jsonObject["score"]!!.jsonPrimitive.doubleOrNull ?: 0.0, 0.001)
+        assertEquals(1.85, overflowArr[1].jsonObject["score"]!!.jsonPrimitive.doubleOrNull ?: 0.0, 0.001)
+
+        val keptIds = parsed["sections"]!!.jsonArray.mapNotNull { it.jsonObject["id"]!!.jsonPrimitive.contentOrNull }
+        assertEquals(listOf("S1", "S2", "S3", "S4", "S5"), keptIds)
+
+        // overflowSectionIds is always present, even when empty
+        val emptyOverflowRerank = OverviewRerankResult(
+            topicId = "T_Overflow",
+            topicTitle = "Overflow Topic",
+            rankedSections = listOf(RankedItem(id = "S1", title = "Section 1", score = 2.5)),
+            recommendedSectionIds = listOf("S1"),
+            ok = true
+        )
+        val enrichedEmpty = DecisionGates.injectOverviewRerankIntoJson(
+            toolJson = overviewJson,
+            rerank = emptyOverflowRerank,
+            json = json
+        )
+        val emptyBlock = json.parseToJsonElement(enrichedEmpty).jsonObject["decisionRerank"]!!.jsonObject
+        assertTrue(emptyBlock.containsKey("overflowSectionIds"))
+        assertEquals(0, emptyBlock["overflowSectionIds"]!!.jsonArray.size)
+
+        // Overflow-only result must not hit the early return
+        val overflowOnlyRerank = OverviewRerankResult(
+            topicId = "T_Overflow",
+            topicTitle = "Overflow Topic",
+            rankedSections = listOf(RankedItem(id = "S4", title = "Section 4", score = 1.9)),
+            overflowSectionIds = listOf(RankedItem(id = "S4", title = "Section 4", score = 1.9)),
+            ok = true
+        )
+        val overflowOnlyEnriched = DecisionGates.injectOverviewRerankIntoJson(
+            toolJson = overviewJson,
+            rerank = overflowOnlyRerank,
+            autoPrefetched = false,
+            json = json
+        )
+        assertTrue(overflowOnlyEnriched != overviewJson)
+        val onlyBlock = json.parseToJsonElement(overflowOnlyEnriched).jsonObject["decisionRerank"]!!.jsonObject
+        assertEquals(0, onlyBlock["recommendedSectionIds"]!!.jsonArray.size)
+        assertEquals(listOf("S4"), onlyBlock["overflowSectionIds"]!!.jsonArray.map { it.jsonObject["id"]!!.jsonPrimitive.contentOrNull })
+        assertTrue(onlyBlock["hint"]!!.jsonPrimitive.contentOrNull.orEmpty().contains("overflowSectionIds): S4."))
     }
 }

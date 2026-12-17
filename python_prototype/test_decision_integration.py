@@ -43,6 +43,7 @@ from decision_gates import (
     RankedItem,
     SearchRerankResult,
     build_prefetched_digest,
+    enrich_overview_for_off_mode,
     inject_overview_rerank_into_json,
     inject_rerank_into_tool_json,
     inject_search_rerank_into_json,
@@ -53,7 +54,7 @@ import run as run_module
 from router import CANNED_SMALL_TALK_REPLY
 from system_prompt import RETRIEVAL_RERANK_SYSTEM_PROMPT, build_system_prompt
 from token_tracker import TokenTracker
-from tools import DEFAULT_SEARCH_RESULTS, init_tools
+from tools import DEFAULT_SEARCH_RESULTS, RERANK_SEARCH_RESULTS, init_tools
 
 
 DB_DIR = Path(__file__).parent.parent
@@ -1019,7 +1020,7 @@ def test_agent_rerank_pool_25_to_8_prompt_pending_monograph_and_budget():
         # Search result in Round 1 sliced back to top 8 despite pooling up to 25, promoting tail candidate
         search_res_1 = json.loads(final["turn_context"]["tool_results"][0])
         search_items_1 = search_res_1.get("topics") or search_res_1.get("results") or []
-        assert len(search_items_1) <= DEFAULT_SEARCH_RESULTS
+        assert len(search_items_1) <= RERANK_SEARCH_RESULTS
         assert any(str(t["id"]) == reranked_tail_id for t in search_items_1)
         assert "decisionRerank" in search_res_1
         # Both rounds ran (pending_drug_monograph prevented short-circuit after Round 1!)
@@ -1206,6 +1207,293 @@ def test_rank_overview_items_returns_sr_when_only_sr_passes_threshold():
     assert ov_res.recommended_section_ids == ["H_SR"]
 
 
+def _overview_score_handler(scores_by_id: dict[str, float], default_score: float = 0.5):
+    def handler(call):
+        ans = {
+            "is_topic_relevant": _noul(0.95),
+            "needs_drug_monograph": _noul(0.10),
+            "needs_additional_source": _noul(0.10),
+        }
+        for k in call["questions"]:
+            if k in ans:
+                continue
+            if k.startswith("sec_"):
+                sid = k.split("_", 2)[2]
+                ans[k] = _score(scores_by_id.get(sid, default_score), 0.9)
+            else:
+                ans[k] = _score(0.5, 0.9)
+        return _resp(ans)
+    return handler
+
+
+@pytest.mark.parametrize(
+    "child_scores, expected_rec",
+    [
+        ({"C1": 2.5, "C2": 2.5, "C3": 2.5, "C4": 2.5, "C5": 0.5}, ["H1"]),  # 4/5
+        ({"C1": 2.5, "C2": 2.5}, ["H1"]),  # 2/2
+        ({"C1": 2.5, "C2": 2.5, "C3": 2.5, "C4": 0.5}, ["H1"]),  # 3/4
+        ({"C1": 2.5, "C2": 2.5, "C3": 0.5, "C4": 0.5}, ["C1", "C2"]),  # 2/4 -> no roll-up
+    ],
+)
+def test_rank_overview_h1_all_leaf_rollup_thresholds(child_scores, expected_rec):
+    sections = [{"id": "H1", "title": "DIETARY REQUIREMENTS", "level": 1}] + [
+        {"id": f"C{i}", "title": f"Child {i}", "level": 2, "parentId": "H1"}
+        for i in range(1, len(child_scores) + 1)
+    ]
+    res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(_overview_score_handler(child_scores))),
+        "What are the dietary requirements?",
+        topic_id="453",
+        topic_title="Dietary requirements",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert res.ok
+    assert res.recommended_section_ids == expected_rec
+    assert [item.id for item in res.overflow_section_ids] == []
+
+
+def test_rank_overview_h1_rollup_skips_nested_grandchildren():
+    sections = [
+        {"id": "H1", "title": "DIETARY REQUIREMENTS", "level": 1},
+        {"id": "H2_A", "title": "Direct leaf A", "level": 2, "parentId": "H1"},
+        {"id": "H2_B", "title": "Nested B", "level": 2, "parentId": "H1"},
+        {"id": "H3_B1", "title": "Grandchild 1", "level": 3, "parentId": "H2_B"},
+        {"id": "H3_B2", "title": "Grandchild 2", "level": 3, "parentId": "H2_B"},
+    ]
+    scores = {"H2_A": 2.5, "H2_B": 2.5, "H3_B1": 2.5, "H3_B2": 2.5}
+    res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(_overview_score_handler(scores))),
+        "What are the dietary requirements?",
+        topic_id="453",
+        topic_title="Dietary requirements",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert res.ok
+    assert "H1" not in res.recommended_section_ids
+    assert set(res.recommended_section_ids) == {"H2_B", "H2_A"}
+
+
+def test_rank_overview_overflow_section_ids_excludes_summary_beyond_top_k():
+    sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 12)]
+    sections.append({"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1})
+    scores = {f"H{i}": 2.5 for i in range(1, 12)}
+    scores["H_SR"] = 2.5
+    res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(_overview_score_handler(scores))),
+        "Treatment?",
+        topic_id="100",
+        topic_title="Disease X",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+        config=DecisionConfig(),
+    )
+    assert res.ok
+    assert res.recommended_section_ids == [f"H{i}" for i in range(1, 9)] + ["H_SR"]
+    assert [item.id for item in res.overflow_section_ids] == ["H9", "H10", "H11"]
+    for item in res.overflow_section_ids:
+        assert item.title == f"Body {item.id[1:]}"
+        assert item.score == 2.5
+        assert item.confidence == 0.9
+        assert item.kind == "section"
+
+
+def test_inject_overview_rerank_emits_overflow_hint_and_prunes_retaining_overflow():
+    sections = [
+        {"id": f"S{i}", "title": f"Section {i}", "level": 1}
+        for i in range(1, 19)
+    ]
+    raw = json.dumps({
+        "topicId": "T1",
+        "title": "Large Topic",
+        "topicType": "medical",
+        "sections": sections,
+    })
+    overflow_item = RankedItem(id="S17", title="Section 17", score=0.4, confidence=0.9, kind="section")
+    rerank = OverviewRerankResult(
+        ok=True,
+        topic_id="T1",
+        topic_title="Large Topic",
+        section_scores=[RankedItem(id="S1", title="Section 1", score=2.8, confidence=0.9, kind="section")]
+        + [
+            RankedItem(id=f"S{i}", title=f"Section {i}", score=0.3, confidence=0.9, kind="section")
+            for i in range(2, 19)
+        ],
+        recommended_section_ids=["S1"],
+        overflow_section_ids=[overflow_item],
+    )
+    parsed = json.loads(inject_overview_rerank_into_json(raw, rerank, auto_prefetched=False))
+    decision = parsed["decisionRerank"]
+    assert decision["overflowSectionIds"] == [{"id": "S17", "title": "Section 17", "score": 0.4}]
+    assert "Additional relevant sections (overflowSectionIds): S17." in decision["hint"]
+    retained_ids = [s["id"] for s in parsed["sections"]]
+    assert "S1" in retained_ids
+    assert "S17" in retained_ids
+    assert "S2" not in retained_ids
+
+    empty_rerank = OverviewRerankResult(
+        ok=True,
+        topic_id="T1",
+        topic_title="Large Topic",
+        section_scores=[RankedItem(id="S1", title="Section 1", score=2.8, confidence=0.9, kind="section")],
+        recommended_section_ids=["S1"],
+    )
+    parsed_empty = json.loads(inject_overview_rerank_into_json(raw, empty_rerank, auto_prefetched=False))
+    assert parsed_empty["decisionRerank"]["overflowSectionIds"] == []
+
+    overflow_only_rerank = OverviewRerankResult(
+        ok=True,
+        topic_id="T1",
+        topic_title="Large Topic",
+        section_scores=[RankedItem(id="S17", title="Section 17", score=1.9, confidence=0.9, kind="section")],
+        overflow_section_ids=[RankedItem(id="S17", title="Section 17", score=1.9, confidence=0.9, kind="section")],
+    )
+    parsed_only = json.loads(inject_overview_rerank_into_json(raw, overflow_only_rerank, auto_prefetched=False))
+    assert parsed_only["decisionRerank"]["recommendedSectionIds"] == []
+    assert parsed_only["decisionRerank"]["overflowSectionIds"] == [{"id": "S17", "title": "Section 17", "score": 1.9}]
+
+
+def _make_overflow_sdk_handler(target_topic_id: str, max_pass_idx: int = 12):
+    def sdk_handler(call):
+        qs = call["questions"]
+        input_blocks = call.get("input") or []
+        block_text = "\n".join(b.get("text", "") for b in input_blocks if isinstance(b, dict)) if isinstance(input_blocks, list) else str(input_blocks)
+        if "SEARCH CANDIDATES:" in block_text:
+            ans = {"requires_drug_monograph": _noul(0.10), "requires_table_data": _noul(0.10)}
+            for k, q in qs.items():
+                if k in ans:
+                    continue
+                ans[k] = _score(2.9, 0.95) if f"id={target_topic_id}" in q["instructions"].lower() else _score(0.5, 0.85)
+            return _resp(ans)
+
+        ans = {"is_topic_relevant": _noul(0.95), "needs_drug_monograph": _noul(0.10), "needs_additional_source": _noul(0.10)}
+        for k in qs:
+            if k in ans:
+                continue
+            if k.startswith("sec_"):
+                try:
+                    idx = int(k.split("_")[1])
+                except (IndexError, ValueError):
+                    idx = 999
+                ans[k] = _score(2.9 if idx <= max_pass_idx else 0.5, 0.9)
+            else:
+                ans[k] = _score(0.5, 0.9)
+        return _resp(ans)
+    return sdk_handler
+
+
+def test_agent_chained_search_overflow_exposes_to_stage1_and_clears_when_fetched():
+    db = ClinRefDatabase(DB_DIR)
+    try:
+        tools = init_tools(db)
+        target_topic_id = "1461"
+        ov_secs = db.get_topic_asset(target_topic_id)
+        assert ov_secs is not None
+        from html_parser import extract_outline_sections
+        all_sids = [s["id"] for s in extract_outline_sections(ov_secs.get("outlineHtml") or "") if s.get("id")]
+        dec_client = DecisionClient(sdk_client=FakeSdkClient(_make_overflow_sdk_handler(target_topic_id)))
+        cfg = DecisionConfig(
+            enable_retrieval_rerank=True,
+            auto_prefetch=True,
+            top_k_sections=2,
+            max_prefetched_topics_per_turn=3,
+        )
+        # Round 2 fetches the overflow IDs from searchTopics; compact overview after cannot stay latched
+        phase1_llm = ScriptedChatLLM([
+            AIMessage(content="", tool_calls=[{"name": "searchTopics", "args": {"query": "copd exacerbation"}, "id": "c1"}]),
+            AIMessage(content="", tool_calls=[{"name": "getTopicSectionsText", "args": {"topic_id": target_topic_id, "section_ids": all_sids[:12]}, "id": "c2"}]),
+            AIMessage(content="Evidence gathered."),
+        ])
+        phase2_llm = ScriptedChatLLM([
+            AIMessage(content="**Treat COPD exacerbations with systemic glucocorticoids.**"),
+        ])
+        system_prompt = build_system_prompt(rerank_active=True)
+        agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=phase1_llm,
+            llm_tool_free=phase2_llm,
+            decision_client=dec_client,
+            decision_config=cfg,
+        )
+        final = agent.invoke(
+            create_initial_state("How do I manage an acute COPD exacerbation?", system_prompt)
+        )
+        # Round 1 searchTopics blocked short-circuit and MUST expose overflowSectionIds in its ToolMessage
+        assert len(phase1_llm.invocations) == 3
+        search_call = next(c for c in final["turn_context"]["tool_calls"] if c["tool_name"] == "searchTopics")
+        search_rerank = json.loads(search_call["result"])["decisionRerank"]
+        assert search_rerank["overflowSectionIds"]
+        assert all(item["topicId"] == target_topic_id for item in search_rerank["overflowSectionIds"])
+        assert "overflowSectionIds" in search_rerank["hint"]
+        assert not final["decision_telemetry"]["pending_overflow_by_topic"]
+
+        # Control: when all sections fit within top_k_sections, Round 1 short-circuits in 1 invocation
+        compact_client = DecisionClient(sdk_client=FakeSdkClient(_make_overflow_sdk_handler(target_topic_id, max_pass_idx=1)))
+        compact_llm = ScriptedChatLLM([
+            AIMessage(content="", tool_calls=[{"name": "searchTopics", "args": {"query": "copd exacerbation"}, "id": "c1"}]),
+        ])
+        compact_agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=compact_llm,
+            llm_tool_free=ScriptedChatLLM([AIMessage(content="**Done.**")]),
+            decision_client=compact_client,
+            decision_config=cfg,
+        )
+        compact_agent.invoke(create_initial_state("Brief COPD question?", system_prompt))
+        assert len(compact_llm.invocations) == 1
+    finally:
+        db.close()
+
+
+def test_agent_direct_overview_overflow_blocks_short_circuit():
+    db = ClinRefDatabase(DB_DIR)
+    try:
+        tools = init_tools(db)
+        dec_client = DecisionClient(sdk_client=FakeSdkClient(_make_overflow_sdk_handler("1461")))
+        cfg = DecisionConfig(
+            enable_retrieval_rerank=True,
+            auto_prefetch=True,
+            top_k_sections=2,
+        )
+        phase1_llm = ScriptedChatLLM([
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "getTopicOverview", "args": {"topic_id": "1461"}, "id": "c1"}],
+            ),
+            AIMessage(content="Evidence gathered."),
+        ])
+        phase2_llm = ScriptedChatLLM([
+            AIMessage(content="**Treat COPD exacerbations with systemic glucocorticoids.**"),
+        ])
+        system_prompt = build_system_prompt(rerank_active=True)
+        agent = create_clinical_agent(
+            tools=tools,
+            system_prompt=system_prompt,
+            llm_with_tools=phase1_llm,
+            llm_tool_free=phase2_llm,
+            decision_client=dec_client,
+            decision_config=cfg,
+        )
+        final = agent.invoke(
+            create_initial_state("How do I manage an acute COPD exacerbation?", system_prompt)
+        )
+        assert len(phase1_llm.invocations) == 2
+        assert final["decision_telemetry"]["pending_overflow_by_topic"].get("1461")
+        overview_entry = final["decision_telemetry"]["overview_reranks"][0]
+        assert overview_entry["overflowByTopic"].get("1461")
+    finally:
+        db.close()
+
+
 def test_non_rerank_agent_auto_appends_summary_and_recommendations():
     db = ClinRefDatabase(db_dir=DB_DIR)
     try:
@@ -1290,6 +1578,266 @@ def test_rerank_feeds_summary_section_content_to_decision_model():
         assert captured_inputs, "Expected Decision API call for getTopicOverview"
         assert "Summary and Recommendations:\n" in captured_inputs[0]
         assert "SUMMARY AND RECOMMENDATIONS" in captured_inputs[0]
+    finally:
+        db.close()
+
+
+def test_full_breadcrumb_fts_rollup_and_adaptive_h2_coalescing():
+    captured_inputs: list[str] = []
+
+    def handler(call):
+        qs = call["questions"]
+        for k, q in qs.items():
+            if k.startswith("sec_"):
+                captured_inputs.append(q["instructions"])
+        ans = {
+            "is_topic_relevant": _noul(0.95),
+            "needs_drug_monograph": _noul(0.10),
+            "needs_additional_source": _noul(0.10),
+        }
+        for k in qs:
+            if k in ans:
+                continue
+            if "H2_INIT" in k:
+                ans[k] = _score(2.2, 0.9)
+            elif "H3_DOAC" in k:
+                ans[k] = _score(2.6, 0.9)
+            elif "H3_VKA" in k:
+                ans[k] = _score(1.5, 0.9)
+            else:
+                ans[k] = _score(0.5, 0.9)
+        return _resp(ans)
+
+    sections = [
+        {"id": "H1", "title": "APPROACH", "level": 1},
+        {"id": "H2_INIT", "title": "Initiation", "level": 2, "parentId": "H1"},
+        {"id": "H3_DOAC", "title": "DOAC", "level": 3, "parentId": "H2_INIT"},
+        {"id": "H4_G4", "title": "Stage G4 or G5", "level": 4, "parentId": "H3_DOAC"},
+        {"id": "H3_VKA", "title": "Vitamin K antagonist", "level": 3, "parentId": "H2_INIT"},
+    ]
+    matched = [
+        {
+            "topicId": "1031",
+            "sectionId": "H4_G4",
+            "heading": "APPROACH > Initiation > DOAC > Stage G4 or G5",
+            "snippet": "Apixaban dosing in severe CKD",
+        }
+    ]
+    res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(handler)),
+        "Initiation of anticoagulation?",
+        topic_id="1031",
+        topic_title="AFib",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+        matched_sections=matched,
+    )
+    assert any("APPROACH > Initiation > DOAC > Stage G4 or G5" in s for s in captured_inputs)
+    assert any("APPROACH > Initiation' [FTS match in 'Stage G4 or G5':" in s for s in captured_inputs)
+    # Leaf-first: even on a 2-child H2, tangential VKA (1.5 < 1.8) does not coalesce H2_INIT -> drills cleanly to H3_DOAC
+    assert res.recommended_section_ids == ["H3_DOAC"]
+
+
+def test_deep_4plus_h2_drills_down_and_off_mode_enriches_outline():
+    def deep_handler(call):
+        qs = call["questions"]
+        ans = {
+            "is_topic_relevant": _noul(0.95),
+            "needs_drug_monograph": _noul(0.10),
+            "needs_additional_source": _noul(0.10),
+        }
+        for k in qs:
+            if k in ans:
+                continue
+            if "H2_LABS" in k:
+                ans[k] = _score(2.9, 0.9)
+            elif "H3_L1" in k:
+                ans[k] = _score(2.5, 0.9)
+            elif "H3_L2" in k:
+                ans[k] = _score(1.4, 0.9)
+            else:
+                ans[k] = _score(0.4, 0.9)
+        return _resp(ans)
+
+    deep_sections = [
+        {"id": "H1", "title": "DIAGNOSIS", "level": 1},
+        {"id": "H2_LABS", "title": "Laboratory tests", "level": 2, "parentId": "H1"},
+    ] + [{"id": f"H3_L{i}", "title": f"Lab {i}", "level": 3, "parentId": "H2_LABS"} for i in range(1, 6)]
+
+    res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(deep_handler)),
+        "Lab 1 test?",
+        topic_id="446",
+        topic_title="Prenatal care",
+        topic_type="medical",
+        sections=deep_sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert res.recommended_section_ids == ["H3_L1"]
+
+    # Also retain H2 when >=75% direct children pass on an equal tie with parent score
+    retain_sections = [
+        {"id": "H1", "title": "APPROACH", "level": 1},
+        {"id": "H2_INIT", "title": "Initiation", "level": 2, "parentId": "H1"},
+        {"id": "H3_DOAC", "title": "DOAC", "level": 3, "parentId": "H2_INIT"},
+        {"id": "H3_VKA", "title": "Vitamin K antagonist", "level": 3, "parentId": "H2_INIT"},
+    ]
+    def _tie_handler(call):
+        qs = call["questions"]
+        ans = {"is_topic_relevant": _noul(0.95), "needs_drug_monograph": _noul(0.10), "needs_additional_source": _noul(0.10)}
+        for k in qs:
+            if k not in ans:
+                ans[k] = _score(2.6, 0.9) if any(x in k for x in ("H2_INIT", "H3_DOAC", "H3_VKA")) else _score(0.4, 0.9)
+        return _resp(ans)
+    tie_res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(_tie_handler)),
+        "Compare DOAC vs VKA?",
+        topic_id="447",
+        topic_title="AFib",
+        topic_type="medical",
+        sections=retain_sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert tie_res.recommended_section_ids == ["H2_INIT"]
+
+    # OFF-mode enrichment preserves nested clinical Disclosures, strips REFERENCES, normalizes Topic-ID, and rolls up FTS
+    off_sections = [
+        {"id": "H1", "title": "DISCLOSURES, APOLOGIES, AND RELATED CONCERNS", "level": 1},
+        {"id": "H2_DISC", "title": "Disclosures", "level": 2, "parentId": "H1"},
+        {"id": "H1_REF", "title": "REFERENCES", "level": 1},
+    ]
+    raw_ov = json.dumps({"topicId": "Topic-106358", "title": "Disclosure of errors", "topicType": "medical", "sections": off_sections})
+    enriched = json.loads(
+        enrich_overview_for_off_mode(
+            raw_ov,
+            "Topic-106358",
+            off_sections,
+            matched_sections=[
+                {
+                    "topicId": "106358",
+                    "sectionId": "H2_DISC",
+                    "heading": "DISCLOSURES, APOLOGIES, AND RELATED CONCERNS > Disclosures",
+                    "snippet": "Open disclosure of errors",
+                },
+                {
+                    "topicId": "106358",
+                    "sectionId": "H1_REF",
+                    "heading": "REFERENCES",
+                    "snippet": "Reference boilerplate should not appear in ftsMatches.",
+                },
+            ],
+        )
+    )
+    assert [s["id"] for s in enriched["sections"]] == ["H1", "H2_DISC"]
+    assert enriched["sections"][0]["descendantCount"] == 1
+    assert "in 'Disclosures'" in enriched["sections"][0]["ftsMatch"]
+    assert "Open disclosure of errors" in enriched["sections"][1]["ftsMatch"]
+    assert "breadcrumb" not in enriched["sections"][1]
+    assert "ftsMatches" not in enriched
+    assert "outlineHint" not in enriched
+
+
+def test_topic_scoped_fts_in_memory_db_and_and_only_matched_sections(tmp_path):
+    import sqlite3
+    from database import ClinRefDatabase
+
+    db = ClinRefDatabase(DB_DIR)
+    try:
+        fts_path = tmp_path / "test_fts5.db"
+        conn = sqlite3.connect(str(fts_path))
+        conn.executescript("""
+            CREATE TABLE fts_docs (
+                id INTEGER PRIMARY KEY,
+                kind INTEGER NOT NULL,
+                entity_id TEXT NOT NULL,
+                section_id TEXT,
+                topic_subtype TEXT NOT NULL,
+                topic_title TEXT NOT NULL,
+                heading TEXT NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE TABLE graphic_topics (
+                graphic_id TEXT NOT NULL,
+                topic_id TEXT NOT NULL,
+                table_label TEXT,
+                topic_subtype TEXT,
+                PRIMARY KEY (graphic_id, topic_id)
+            );
+            CREATE VIRTUAL TABLE clinref_fts USING fts5(
+                topic_title, heading, body,
+                content='fts_docs', content_rowid='id',
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+        """)
+        docs = [
+            (1, 1, "1031", "H1", "medical_review", "Atrial fibrillation", "INTRODUCTION", "Overview of atrial fibrillation."),
+            (2, 1, "1031", "H3984411832", "medical_review", "Atrial fibrillation", "SPECIFIC PATIENT GROUPS > Chronic kidney disease > Stage G4 or G5", "In atrial fibrillation and chronic kidney disease stage G4 or G5, apixaban dosing requires caution."),
+            (3, 1, "1031", "H99", "medical_review", "Atrial fibrillation", "INVESTIGATIONAL AGENTS", "Factor XIa inhibitors."),
+            (4, 1, "8265", "H8265", "medical_review", "Acute pulmonary embolism in adults", "INITIAL TREATMENT > Anticoagulation", "Prompt anticoagulation is indicated for acute pulmonary embolism."),
+        ]
+        conn.executemany("INSERT INTO fts_docs VALUES (?,?,?,?,?,?,?,?)", docs)
+        conn.executemany("INSERT INTO clinref_fts(rowid, topic_title, heading, body) VALUES (?,?,?,?)", [(d[0], d[5], d[6], d[7]) for d in docs])
+        conn.commit()
+        conn.row_factory = sqlite3.Row
+        db._fts_conn = conn
+
+        # Global OR fallback must NOT pollute matched_sections
+        noisy = db.search_topics_detailed("apixaban nonexistent_term_xyz")
+        assert noisy["matched_sections"] == []
+
+        # Topic-scoped FTS combines Tier 1 search_query and question overlap without hardcoded shorthand maps
+        scoped = db.search_topic_sections_fts(
+            "1031",
+            "68yo man with afib and ckd stage g4, apixaban dose?",
+            search_query="apixaban",
+        )
+        assert scoped and scoped[0]["sectionId"] == "H3984411832"
+        assert all(s["sectionId"] != "H99" for s in scoped)
+
+        # Tier 2 expands acronyms dynamically from unidex.query.engl ("pe" -> "pulmonary embolism")
+        engl_scoped = db.search_topic_sections_fts(
+            "8265",
+            "acute pe anticoagulation",
+            search_query="",
+        )
+        assert engl_scoped and engl_scoped[0]["sectionId"] == "H8265"
+
+        # Tier-1 saturation must not starve Tier-2 patient-specific matches + stems (dosing/dose) & punctuation strip
+        sat_docs = [
+            (10, 1, "70001", "H_GEN1", "medical_review", "Atrial fibrillation", "INTRODUCTION", "Atrial fibrillation general overview."),
+            (11, 1, "70001", "H_GEN2", "medical_review", "Atrial fibrillation", "EPIDEMIOLOGY", "Atrial fibrillation epidemiology."),
+            (12, 1, "70001", "H_SPEC", "medical_review", "Atrial fibrillation", "CKD STAGE G4 > DOAC dosing", "Apixaban dose adjustment in renal disease."),
+        ]
+        conn.executemany("INSERT INTO fts_docs VALUES (?,?,?,?,?,?,?,?)", sat_docs)
+        conn.executemany("INSERT INTO clinref_fts(rowid, topic_title, heading, body) VALUES (?,?,?,?)", [(d[0], d[5], d[6], d[7]) for d in sat_docs])
+        conn.commit()
+        non_starved = db.search_topic_sections_fts(
+            "70001",
+            "dosing in renal disease? (apixaban)",
+            search_query="atrial fibrillation",
+            limit=2,
+        )
+        assert non_starved and non_starved[0]["sectionId"] == "H_SPEC"
+        assert db.search_topic_sections_fts("70001", "dosing", limit=0) == []
+        assert db.search_topic_sections_fts("70001", "dosing", limit=-1) == []
+        assert db.get_suggestions("abdominal", limit=0) == []
+        assert db.get_suggestions("abdominal", limit=-1) == []
+
+        # Verify unidex enhancements against live unidex.en.sqlite:
+        # 1) Multi-word M ("abd pain" -> "abdominal pain") in search & suggestions
+        abd_out = db.search_topics_detailed("abd pain")
+        assert abd_out["results"] and abd_out["effective_query"] == "abdominal pain"
+        assert "abdominal pain" in db.get_suggestions("abd pain")
+
+        # 2) Hidden/canonical query.engl resolution in global search ("0.9% ns" -> "saline" or direct hit) & indexed anchor fallback
+        ns_out = db.search_topics_detailed("0.9% ns")
+        assert ns_out["results"] and ns_out["effective_query"]
+        anchor_out = db.search_topics_detailed("addison xyzunknown")
+        assert anchor_out["match_type"] == "anchor_fallback" and anchor_out["results"]
     finally:
         db.close()
 

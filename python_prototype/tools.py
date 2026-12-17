@@ -26,7 +26,10 @@ _db: Optional[ClinRefDatabase] = None
 
 # Maximum sections returned per get_topic_sections_text call; extras land in omittedSections
 MAX_SECTIONS_PER_CALL = 20
-DEFAULT_SEARCH_RESULTS = 8
+_MAX_PARENT_LEAD_IN_CHARS = 2000
+_MIN_PARENT_LEAD_IN_PROSE_CHARS = 20
+DEFAULT_SEARCH_RESULTS = 12
+RERANK_SEARCH_RESULTS = 8
 RERANK_SEARCH_POOL_SIZE = 25
 
 
@@ -81,21 +84,11 @@ class SearchTopicsResponse(BaseModel):
     results: List[SearchResultTopicItem] = Field(default_factory=list)
     refine_with: List[str] = Field(default_factory=list)
     message: str = ""
-    autoRefined: bool = Field(default=False, alias="auto_refined")
-    refinedQuery: Optional[str] = Field(default=None, alias="refined_query")
     matchType: Optional[str] = Field(default=None, alias="match_type")
     droppedTokens: List[str] = Field(default_factory=list, alias="dropped_tokens")
     matchedSections: List[MatchedSectionHint] = Field(default_factory=list, alias="matched_sections")
     matchedTables: List[MatchedTableHint] = Field(default_factory=list, alias="matched_tables")
     error: Optional[str] = None
-
-    @property
-    def auto_refined(self) -> bool:
-        return self.autoRefined
-
-    @property
-    def refined_query(self) -> Optional[str]:
-        return self.refinedQuery
 
     def __str__(self) -> str:
         return self.model_dump_json()
@@ -428,7 +421,7 @@ def get_topic_overview(
     topic_type = ClinRefDatabase.get_topic_type(asset)
     outline_html = asset.get("outlineHtml") or ""
 
-    if topic_type == "calc" or not outline_html:
+    if topic_type == "calc":
         calc_markdown = html_to_markdown(asset.get("bodyHtml") or "")
         return TopicOverviewResponse(
             topicId=clean_topic_id,
@@ -584,38 +577,8 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
             matchedTables=matched_tables,
         )
 
-    # No direct hit: consult the typeahead vocabulary once, then retry its best terms.
+    # No direct hit: surface refine_with suggestions without blind auto-redirects.
     suggestions = _db.get_suggestions(clean_query, limit=20)
-    for suggestion in suggestions[:5]:
-        retry_detailed = (
-            _db.search_topics_detailed(suggestion, limit=effective_limit)
-            if hasattr(_db, "search_topics_detailed")
-            else None
-        )
-        if isinstance(retry_detailed, dict) and "results" in retry_detailed:
-            retry_results = retry_detailed.get("results") or []
-            retry_secs = [MatchedSectionHint(**s) for s in (retry_detailed.get("matched_sections") or [])]
-            retry_tbls = [MatchedTableHint(**t) for t in (retry_detailed.get("matched_tables") or [])]
-        else:
-            retry_results = _db.search_topics(suggestion, limit=effective_limit)
-            retry_secs = []
-            retry_tbls = []
-        if retry_results:
-            return SearchTopicsResponse(
-                query=suggestion,
-                results=[
-                    SearchResultTopicItem(id=r["id"], title=r["title"], type=infer_topic_type(r["title"]))
-                    for r in retry_results
-                ][:effective_limit],
-                refine_with=[s for s in suggestions if s != suggestion],
-                message=f"Auto-refined from '{clean_query}' to '{suggestion}'",
-                autoRefined=True,
-                refinedQuery=suggestion,
-                matchType="auto_refined",
-                matchedSections=retry_secs,
-                matchedTables=retry_tbls,
-            )
-
     message = (
         f"No topic match and no suggestions available for '{clean_query}'."
         if not suggestions
@@ -674,6 +637,84 @@ def search_topics(
         kwargs.get("searchQuery"),
     )
     return _search_topics_impl(clean_query, limit=DEFAULT_SEARCH_RESULTS)
+
+
+def _strip_heading_prefix(markdown: str, title: str) -> str:
+    text = (markdown or "").strip()
+    if text.startswith("#"):
+        text = re.sub(r"^#{1,6}\s*", "", text).lstrip()
+    clean_title = (title or "").strip()
+    if clean_title and text.lower().startswith(clean_title.lower()):
+        text = text[len(clean_title) :].lstrip(" :-\u2014\u2013\n\r")
+    return text.strip()
+
+
+def _extract_parent_lead_in_block(
+    body_html: str,
+    outline_html: str,
+    outline_sections: list[dict],
+    sections_by_id: dict[str, dict],
+    section_id: str,
+    successfully_extracted_ids: set[str],
+    emitted_lead_in_ids: set[str],
+    body_soup=None,
+) -> str:
+    current = sections_by_id.get(section_id)
+    if not current or int(current.get("level", 1)) < 2:
+        return ""
+
+    ancestors: list[dict] = []
+    visited: set[str] = set()
+    pid = current.get("parentId")
+    while pid and str(pid) not in visited:
+        pid_str = str(pid)
+        visited.add(pid_str)
+        anc = sections_by_id.get(pid_str)
+        if anc is None:
+            break
+        ancestors.append(anc)
+        if int(anc.get("level", 1)) <= 1:
+            break
+        pid = anc.get("parentId")
+    if not ancestors:
+        return ""
+    ancestors.reverse()
+
+    blocks: list[str] = []
+    empty_path_titles: list[str] = []
+
+    def _flush_empty_path() -> None:
+        if empty_path_titles:
+            blocks.append(f"[Parent section: {' > '.join(empty_path_titles)}]")
+            empty_path_titles.clear()
+
+    for anc in ancestors:
+        aid = str(anc.get("id") or "")
+        if not aid or aid in successfully_extracted_ids or aid in emitted_lead_in_ids:
+            continue
+        emitted_lead_in_ids.add(aid)
+        title = str(anc.get("title") or "").strip()
+        lead_html = extract_section_html(
+            body_html,
+            outline_html,
+            aid,
+            lead_in_only=True,
+            outline_secs=outline_sections,
+            body_soup=body_soup,
+        )
+        cleaned = _strip_heading_prefix(html_to_markdown(lead_html), title) if lead_html else ""
+        if sum(1 for ch in cleaned if ch.isalnum()) < _MIN_PARENT_LEAD_IN_PROSE_CHARS:
+            if title:
+                empty_path_titles.append(title)
+            continue
+        _flush_empty_path()
+        if len(cleaned) > _MAX_PARENT_LEAD_IN_CHARS:
+            cut = cleaned[:_MAX_PARENT_LEAD_IN_CHARS]
+            last_sp = cut.rfind(" ")
+            cleaned = (cut[:last_sp] if last_sp > _MAX_PARENT_LEAD_IN_CHARS // 2 else cut).rstrip() + "…"
+        blocks.append(f"[Parent context — {title}]:\n{cleaned}")
+    _flush_empty_path()
+    return "\n\n".join(blocks)
 
 
 @tool(args_schema=GetTopicSectionsTextArgs)
@@ -794,10 +835,14 @@ def get_topic_sections_text(
     )
     subsumed_map = find_subsumed_sections(sorted_valid_ids, raw_outline_sections)
 
+    from bs4 import BeautifulSoup
+    body_soup = BeautifulSoup(body_html, "html.parser")
+    sections_by_id = {str(s["id"]): s for s in raw_outline_sections if s.get("id")}
     sections_md = []
     section_titles = {}
     omitted_sections = []
     successfully_extracted_ids = set()
+    emitted_lead_in_ids = set()
     extracted_content_count = 0
 
     for section_id in sorted_valid_ids:
@@ -813,11 +858,28 @@ def get_topic_sections_text(
                 omitted_sections.append(section_id)
                 continue
 
-            section_html = extract_section_html(body_html, outline_html or "", section_id)
+            section_html = extract_section_html(
+                body_html,
+                outline_html or "",
+                section_id,
+                outline_secs=raw_outline_sections,
+                body_soup=body_soup,
+            )
             if section_html:
                 successfully_extracted_ids.add(section_id)
                 extracted_content_count += 1
-                markdown = html_to_markdown(section_html)
+                body_md = html_to_markdown(section_html)
+                lead_in_block = _extract_parent_lead_in_block(
+                    body_html,
+                    outline_html or "",
+                    raw_outline_sections,
+                    sections_by_id,
+                    section_id,
+                    successfully_extracted_ids,
+                    emitted_lead_in_ids,
+                    body_soup=body_soup,
+                )
+                markdown = f"{lead_in_block}\n\n{body_md}" if lead_in_block else body_md
                 sec_entry = f"=== Section: {section_id} ===\n{markdown}"
             else:
                 sec_entry = f"=== Section: {section_id} ===\nSection not found."

@@ -13,6 +13,7 @@ import ai.koog.prompt.streaming.IncompleteStreamException
 import ai.koog.prompt.streaming.StreamFrame
 import ai.koog.utils.time.KoogClock
 import com.clinref.app.data.GraphicContentResponse
+import com.clinref.app.data.MatchedSectionHint
 import com.clinref.app.data.MedicalDatabaseTools
 import com.clinref.app.data.OutlineGraphicItem
 import com.clinref.app.data.OutlineSectionItem
@@ -27,6 +28,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -3101,5 +3104,371 @@ class ClinicalOrchestratorTest {
         // Round 1 prefetched 112420 with 0 tables, so Stage 1 MUST continue to Round 2 to fetch table 122822!
         assertTrue(executor.executedPrompts.size >= 2)
         coVerify(exactly = 1) { medicalDatabaseTools.getGraphicContent("122822") }
+    }
+
+    private fun makeOverflowDecisionClient(topicId: String = "", topicScore: Double = 2.9, secScore: Double = 2.5): DecisionClient {
+        val json = AiJsonUtils.json
+        return DecisionClient(
+            transport = DecisionTransport { reqJson ->
+                val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+                val answers = buildJsonObject {
+                    qs.keys.forEach { k ->
+                        when {
+                            k == "is_topic_relevant" ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.9); put("confidence", 0.9) })
+                            k in setOf(
+                                "requires_drug_monograph", "requires_table_data",
+                                "needs_drug_monograph", "needs_additional_source"
+                            ) ->
+                                put(k, buildJsonObject { put("type", "noul"); put("noul", 0.1); put("confidence", 0.9) })
+                            (topicId.isEmpty() && k.startsWith("topic_")) || (topicId.isNotEmpty() && k.contains(topicId)) ->
+                                put(k, buildJsonObject { put("type", "score"); put("score", topicScore); put("confidence", 0.9) })
+                            k.startsWith("sec_") ->
+                                put(k, buildJsonObject { put("type", "score"); put("score", secScore); put("confidence", 0.9) })
+                            else ->
+                                put(k, buildJsonObject { put("type", "score"); put("score", 0.4); put("confidence", 0.9) })
+                        }
+                    }
+                }
+                json.encodeToString(JsonObject.serializer(), buildJsonObject {
+                    put("answers", answers)
+                    put("usage", buildJsonObject { put("total_input_tokens", 100) })
+                })
+            }
+        )
+    }
+
+    @Test
+    fun testDecisionModeOffEnrichesTopicOverviewWithTopicScopedFtsAndOutlineMetadata() = runTest {
+        val topicId = "Topic-1031"
+        val title = "Atrial fibrillation: Anticoagulation"
+        coEvery { medicalDatabaseTools.searchTopics("apixaban") } returns SearchTopicsResponse(
+            query = "apixaban",
+            results = listOf(SearchResultTopicItem("1031", title, "medical"))
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview(topicId) } returns TopicOverviewResponse(
+            topicId = topicId,
+            title = title,
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "SPECIFIC PATIENT GROUPS", level = 1),
+                OutlineSectionItem("H2_CKD", "Chronic kidney disease", level = 2, parentId = "H1"),
+                OutlineSectionItem("H3_G4", "Stage G4 or G5", level = 3, parentId = "H2_CKD"),
+                OutlineSectionItem("H1_REF", "REFERENCES", level = 1)
+            )
+        )
+        every {
+            medicalDatabaseTools.searchTopicSectionsFts("1031", any(), "apixaban", any())
+        } returns listOf(
+            MatchedSectionHint(
+                topicId = "1031",
+                topicTitle = title,
+                sectionId = "H3_G4",
+                heading = "SPECIFIC PATIENT GROUPS > Chronic kidney disease > Stage G4 or G5",
+                snippet = "Apixaban dosing in CKD stage G4 or G5"
+            )
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("H2_CKD")) } returns TopicSectionsResponse(
+            topicId = topicId,
+            topicTitle = title,
+            sectionTitles = mapOf("H2_CKD" to "Chronic kidney disease"),
+            markdown = "=== Section: H2_CKD ===\nApixaban 5 mg BID unless >=2 dose-reduction criteria."
+        )
+        every { medicalDatabaseTools.getTopicTitle(any()) } returns title
+
+        val meta = ResponseMetaInfo(timestamp = KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 20)
+        var round = 0
+        executor.executeHandler = { _, _, _ ->
+            round++
+            when (round) {
+                1 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"apixaban"}""")),
+                    metaInfo = meta
+                )
+                2 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c2", tool = "getTopicOverview", args = """{"topicId":"$topicId"}""")),
+                    metaInfo = meta
+                )
+                3 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c3", tool = "getTopicSectionsText", args = """{"topicId":"$topicId","sectionIds":["H2_CKD"]}""")),
+                    metaInfo = meta
+                )
+                else -> Message.Assistant(parts = listOf(MessagePart.Text("Evidence retrieved.")), metaInfo = meta)
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Apixaban 5 mg BID."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "Apixaban dose in CKD stage 4?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = null,
+            decisionConfig = null
+        )
+
+        assertEquals("Apixaban 5 mg BID.", result.content)
+        val ovToolResult = executor.executedPrompts[2].messages
+            .flatMap { it.parts }
+            .filterIsInstance<MessagePart.Tool.Result>()
+            .last { it.tool == "getTopicOverview" }
+            .output
+        val ovJson = AiJsonUtils.json.parseToJsonElement(ovToolResult).jsonObject
+        val secArr = ovJson["sections"]!!.jsonArray
+        assertFalse(secArr.any { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull == "H1_REF" })
+        assertEquals(2, secArr.first { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull == "H1" }.jsonObject["descendantCount"]?.jsonPrimitive?.intOrNull)
+        assertTrue(secArr.first { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull == "H1" }.jsonObject["ftsMatch"]?.jsonPrimitive?.contentOrNull?.contains("in 'Stage G4 or G5'") == true)
+        assertFalse(ovJson.containsKey("ftsMatches"))
+        assertFalse(ovJson.containsKey("outlineHint"))
+    }
+
+    @Test
+    fun `rerank auto-chained searchTopics with overview overflow exposes overflow to Stage 1 and clears latch after fetch`() = runTest {
+        val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
+        val query = "sepsis overflow"
+        val topicId = "Topic-Overflow"
+        val topicTitle = "Sepsis management overflow"
+        val compactTopicId = "Topic-Followup"
+
+        coEvery { medicalDatabaseTools.searchTopics(query, 25) } returns SearchTopicsResponse(
+            query = query,
+            results = listOf(SearchResultTopicItem(topicId, topicTitle, "medical")),
+            matchType = "exact"
+        )
+        coEvery { medicalDatabaseTools.searchTopics("followup", 25) } returns SearchTopicsResponse(
+            query = "followup",
+            results = listOf(SearchResultTopicItem(compactTopicId, "Followup topic", "medical")),
+            matchType = "exact"
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview(topicId) } returns TopicOverviewResponse(
+            topicId = topicId,
+            title = topicTitle,
+            topicType = "medical",
+            sections = (1..10).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx", level = 1) }
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview(compactTopicId) } returns TopicOverviewResponse(
+            topicId = compactTopicId,
+            title = "Followup topic",
+            topicType = "medical",
+            sections = listOf(OutlineSectionItem(id = "F1", title = "Followup", level = 1))
+        )
+        val prefetchedIds = (1..8).map { "S$it" }
+        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) } returns TopicSectionsResponse(
+            topicId = topicId,
+            topicTitle = topicTitle,
+            sectionTitles = prefetchedIds.associateWith { it.replace("S", "Section ") },
+            markdown = prefetchedIds.joinToString("\n\n") { sid -> "=== Section: $sid ===\nPrefetched detail for $sid." }
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("S9", "S10")) } returns TopicSectionsResponse(
+            topicId = topicId,
+            topicTitle = topicTitle,
+            sectionTitles = mapOf("S9" to "Section 9", "S10" to "Section 10"),
+            markdown = "=== Section: S9 ===\nOverflow section 9 clinical detail.\n\n=== Section: S10 ===\nOverflow section 10 clinical detail."
+        )
+        coEvery { medicalDatabaseTools.getTopicSectionsText(compactTopicId, listOf("F1")) } returns TopicSectionsResponse(
+            topicId = compactTopicId,
+            topicTitle = "Followup topic",
+            sectionTitles = mapOf("F1" to "Followup"),
+            markdown = "=== Section: F1 ===\nFollowup detail."
+        )
+        every { medicalDatabaseTools.getTopicTitle(any()) } returns topicTitle
+        every { medicalDatabaseTools.getSectionTitle(any(), any()) } returns "Section"
+
+        val decisionClient = makeOverflowDecisionClient()
+
+        var round = 0
+        executor.executeHandler = { _, _, _ ->
+            round++
+            when (round) {
+                1 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"$query"}""")),
+                    metaInfo = meta
+                )
+                2 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c2", tool = "getTopicSectionsText", args = """{"topicId":"$topicId","sectionIds":["S9","S10"]}""")),
+                    metaInfo = meta
+                )
+                3 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c3", tool = "searchTopics", args = """{"query":"followup"}""")),
+                    metaInfo = meta
+                )
+                else -> error("Round 3 auto-prefetched compact followup after overflow cleared — should short-circuit to Stage 2!")
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Overflow section 9 clinical detail."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "Detailed sepsis management with all parts?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = decisionClient,
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+        )
+
+        assertEquals("Overflow section 9 clinical detail.", result.content)
+        // Round 1 (search+overflow blocks) -> Round 2 (fetch S9/S10 clears latch) -> Round 3 (compact search short-circuits!)
+        assertEquals(3, executor.executedPrompts.size)
+        val round1ToolResult = executor.executedPrompts[1].messages
+            .flatMap { it.parts }
+            .filterIsInstance<MessagePart.Tool.Result>()
+            .first { it.tool == "searchTopics" }
+            .output
+        val searchRerank = AiJsonUtils.json.parseToJsonElement(round1ToolResult).jsonObject["decisionRerank"]!!.jsonObject
+        val overflowArr = searchRerank["overflowSectionIds"]!!.jsonArray
+        assertEquals(listOf("S9", "S10"), overflowArr.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
+        assertTrue(overflowArr.all { it.jsonObject["topicId"]?.jsonPrimitive?.contentOrNull == topicId })
+        assertTrue(searchRerank["hint"]!!.jsonPrimitive.contentOrNull.orEmpty().contains("S9, S10"))
+        assertTrue(round1ToolResult.contains("Prefetched detail for S8."))
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) }
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("S9", "S10")) }
+        val synthesisMsg = executor.streamingPrompts.first().messages.last().parts.joinToString("\n") { it.toString() }
+        assertTrue(synthesisMsg.contains("Overflow section 9 clinical detail."))
+    }
+
+    @Test
+    fun `rerank direct getTopicOverview with overflow exposes overflow hint and blocks Stage 1 short-circuit`() = runTest {
+        val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
+        val topicId = "Topic-DirectOverflow"
+        val topicTitle = "Direct overview overflow"
+        coEvery { medicalDatabaseTools.getTopicOverview(topicId) } returns TopicOverviewResponse(
+            topicId = topicId,
+            title = topicTitle,
+            topicType = "medical",
+            sections = (1..10).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx", level = 1) }
+        )
+        val prefetchedIds = (1..8).map { "S$it" }
+        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) } returns TopicSectionsResponse(
+            topicId = topicId,
+            topicTitle = topicTitle,
+            sectionTitles = prefetchedIds.associateWith { "Section ${it.removePrefix("S")}" },
+            markdown = prefetchedIds.joinToString("\n\n") { sid -> "=== Section: $sid ===\nDetail for $sid." }
+        )
+        every { medicalDatabaseTools.getTopicTitle(topicId) } returns topicTitle
+        every { medicalDatabaseTools.getSectionTitle(any(), any()) } returns "Section"
+
+        var round = 0
+        executor.executeHandler = { _, _, _ ->
+            round++
+            if (round == 1) {
+                Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "getTopicOverview", args = """{"topicId":"$topicId"}""")),
+                    metaInfo = meta
+                )
+            } else {
+                Message.Assistant(parts = listOf(MessagePart.Text("Evidence retrieved.")), metaInfo = meta)
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Direct overflow detail."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "Broad direct overview?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = makeOverflowDecisionClient(),
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+        )
+
+        assertEquals("Direct overflow detail.", result.content)
+        assertEquals(2, executor.executedPrompts.size)
+        val ovToolResult = executor.executedPrompts[1].messages
+            .flatMap { it.parts }
+            .filterIsInstance<MessagePart.Tool.Result>()
+            .first { it.tool == "getTopicOverview" }
+            .output
+        val ovRerank = AiJsonUtils.json.parseToJsonElement(ovToolResult).jsonObject["decisionRerank"]!!.jsonObject
+        assertTrue(ovRerank["hint"]!!.jsonPrimitive.contentOrNull.orEmpty().contains("Additional relevant sections (overflowSectionIds): S9, S10."))
+        assertEquals(listOf("S9", "S10"), ovRerank["overflowSectionIds"]!!.jsonArray.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) }
+        coVerify(exactly = 0) { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("S9", "S10")) }
+    }
+
+    @Test
+    fun `rerank auto-chained searchTopics without overview overflow still short-circuits to Stage 2 in Round 1`() = runTest {
+        val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
+        val query = "sepsis no overflow"
+        val topicId = "Topic-NoOverflow"
+        val topicTitle = "Sepsis management compact"
+
+        coEvery { medicalDatabaseTools.searchTopics(query, 25) } returns SearchTopicsResponse(
+            query = query,
+            results = listOf(SearchResultTopicItem(topicId, topicTitle, "medical")),
+            matchType = "exact"
+        )
+        coEvery { medicalDatabaseTools.getTopicOverview(topicId) } returns TopicOverviewResponse(
+            topicId = topicId,
+            title = topicTitle,
+            topicType = "medical",
+            sections = (1..8).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx", level = 1) }
+        )
+        val prefetchedIds = (1..8).map { "S$it" }
+        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) } returns TopicSectionsResponse(
+            topicId = topicId,
+            topicTitle = topicTitle,
+            sectionTitles = prefetchedIds.associateWith { it.replace("S", "Section ") },
+            markdown = "=== Section: S8 ===\nCompact section 8 detail."
+        )
+        every { medicalDatabaseTools.getTopicTitle(topicId) } returns topicTitle
+        every { medicalDatabaseTools.getSectionTitle(topicId, "S8") } returns "Section 8"
+
+        var round = 0
+        executor.executeHandler = { _, _, _ ->
+            round++
+            if (round == 1) {
+                Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"$query"}""")),
+                    metaInfo = meta
+                )
+            } else {
+                error("Stage 1 should have short-circuited directly to Stage 2 when overflow is empty!")
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta("Compact section 8 detail."))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        val result = orchestrator.runTurn(
+            question = "Compact sepsis management?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager,
+            decisionClient = makeOverflowDecisionClient(),
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
+        )
+
+        assertEquals("Compact section 8 detail.", result.content)
+        assertEquals(1, executor.executedPrompts.size)
+        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) }
     }
 }

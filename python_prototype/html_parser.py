@@ -7,7 +7,7 @@ extractSectionHtml() patterns using BeautifulSoup + html2text.
 import re
 from typing import Optional
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import html2text
 
 
@@ -24,8 +24,7 @@ def extract_outline_sections(outline_html: str) -> list[dict]:
     soup = BeautifulSoup(outline_html, "html.parser")
     for el in soup.find_all(class_="legacyTopicViewHyphen"):
         el.decompose()
-    sections = []
-    seen_ids = set()
+    raw_entries: list[tuple[str, str, int, bool]] = []
     for a_tag in soup.find_all("a", href=True):
         href = a_tag["href"]
         title = a_tag.get_text(strip=True)
@@ -45,12 +44,35 @@ def extract_outline_sections(outline_html: str) -> list[dict]:
             if simple_match:
                 section_id = simple_match.group(1)
 
-        if section_id and section_id not in seen_ids:
-            seen_ids.add(section_id)
-            title = re.sub(r"\s+", " ", re.sub(r"^[-–—]+\s*", "", title).replace("\xa0", " ").replace("&nbsp;", " ")).strip()
-            ul_parents = len(a_tag.find_parents("ul"))
-            level = max(1, ul_parents)
-            sections.append({"id": section_id, "title": title, "level": level})
+        if not section_id:
+            continue
+        clean_title = re.sub(r"\s+", " ", re.sub(r"^[-–—]+\s*", "", title).replace("\xa0", " ").replace("&nbsp;", " ")).strip()
+        if not clean_title:
+            continue
+        li_parent = a_tag.find_parent("li")
+        li_classes = " ".join(li_parent.get("class") or []) if li_parent else ""
+        is_sr = "sr-button" in li_classes.lower()
+        ul_parents = len(a_tag.find_parents("ul"))
+        level = max(1, ul_parents)
+        raw_entries.append((section_id, clean_title, level, is_sr))
+
+    # A section rendered both in-flow and as an sr-button shortcut keeps the in-flow entry.
+    # Assign parentId only after deduplicating and prune deeper keys whenever a shallower section starts.
+    non_sr_ids = {sid for sid, _, _, sr in raw_entries if not sr}
+    sections: list[dict] = []
+    seen_ids: set[str] = set()
+    parents: dict[int, str] = {}
+    for section_id, title, level, is_sr in raw_entries:
+        if is_sr and section_id in non_sr_ids:
+            continue
+        if section_id in seen_ids:
+            continue
+        seen_ids.add(section_id)
+        parent_id = parents.get(level - 1) if level > 1 else None
+        for k in [k for k in parents if k >= level]:
+            del parents[k]
+        parents[level] = section_id
+        sections.append({"id": section_id, "title": title, "level": level, "parentId": parent_id})
 
     return sections
 
@@ -128,15 +150,39 @@ def extract_graphics_from_outline(outline_html: str) -> list[dict]:
     return graphics
 
 
-def extract_section_html(body_html: str, outline_html: str, section_id: str) -> Optional[str]:
+def _collect_before_boundary(elem, boundary_ids: set[str]) -> list[str]:
+    """Collect serialized leading HTML inside `elem`, stopping cleanly before nested boundaries."""
+    parts: list[str] = []
+    for child in getattr(elem, "children", []):
+        if isinstance(child, Tag):
+            cid = child.get("id")
+            if cid and cid in boundary_ids:
+                break
+            if child.find(id=lambda x: x in boundary_ids) is not None:
+                parts.extend(_collect_before_boundary(child, boundary_ids))
+                break
+        parts.append(str(child))
+    return parts
+
+
+def extract_section_html(
+    body_html: str,
+    outline_html: str,
+    section_id: str,
+    *,
+    lead_in_only: bool = False,
+    outline_secs: Optional[list[dict]] = None,
+    body_soup: Optional[BeautifulSoup] = None,
+) -> Optional[str]:
     """Extract HTML for a specific section from bodyHtml using outline boundaries.
 
     Mirrors the Kotlin extractSectionHtml() logic:
     1. Find the section's start tag by id attribute
     2. Find the next section boundary from the outline sequence matching equal or higher level
+       (or any subsequent section when `lead_in_only=True`)
     3. Slice the HTML between those boundaries
     """
-    soup = BeautifulSoup(body_html, "html.parser")
+    soup = body_soup if body_soup is not None else BeautifulSoup(body_html, "html.parser")
 
     # Find the start element by id
     start_elem = soup.find(id=section_id)
@@ -144,7 +190,8 @@ def extract_section_html(body_html: str, outline_html: str, section_id: str) -> 
         return None
 
     # Get ordered sections from outline with levels
-    outline_secs = extract_outline_sections(outline_html)
+    if outline_secs is None:
+        outline_secs = extract_outline_sections(outline_html)
     section_ids = [s["id"] for s in outline_secs]
 
     try:
@@ -159,18 +206,28 @@ def extract_section_html(body_html: str, outline_html: str, section_id: str) -> 
             parts.append(str(sib))
         return "\n".join(parts) if parts else str(start_elem)
 
-    # Find the next section boundary that has level <= current_level
+    # Find boundary IDs
     next_boundary_ids = set()
     for s in outline_secs[current_idx + 1:]:
-        if s.get("level", 1) <= current_level:
-            next_boundary_ids.add(s["id"])
-            break
+        if lead_in_only or s.get("level", 1) <= current_level:
+            if s.get("id"):
+                next_boundary_ids.add(s["id"])
+            if not lead_in_only:
+                break
+
+    # Check if first child boundary is nested inside start_elem (container wrappers)
+    if next_boundary_ids:
+        nested_boundary = start_elem.find(id=lambda x: x in next_boundary_ids)
+        if nested_boundary is not None:
+            return "\n".join(_collect_before_boundary(start_elem, next_boundary_ids))
 
     # Collect HTML from start to next boundary
     parts = [str(start_elem)]
     for sib in start_elem.find_next_siblings():
         sib_id = sib.get("id")
         if sib_id and sib_id in next_boundary_ids:
+            break
+        if next_boundary_ids and sib.find(id=lambda x: x in next_boundary_ids) is not None:
             break
         # Stop at references section
         if sib_id == "references":
@@ -208,6 +265,27 @@ def html_to_markdown(html: str, title_lookup: Optional[dict] = None) -> str:
     for element in soup(["script", "style", "iframe", "noscript"]):
         element.decompose()
 
+    # Convert UpToDate heading spans to native heading tags using natural levels
+    # (h1 -> #, h2 -> ##, ..., h6 -> ######), matching Kotlin MedicalDatabaseTools.htmlToMarkdown().
+    for end_mark in soup.find_all("span", class_="headingEndMark"):
+        end_mark.replace_with(" ")
+    for span in list(soup.find_all("span")):
+        classes = span.get("class") or []
+        if isinstance(classes, str):
+            classes = classes.split()
+        level = 0
+        for cls in classes:
+            m = re.fullmatch(r"h([1-6])", str(cls or ""))
+            if m:
+                level = int(m.group(1))
+                break
+        if level == 0:
+            continue
+        heading_tag = soup.new_tag(f"h{level}")
+        for child in list(span.contents):
+            heading_tag.append(child.extract())
+        span.replace_with(heading_tag)
+
     # Convert link elements to plain text (strip link wrappers, preserve clean anchor text for LLM usage)
     for a_tag in soup.find_all("a"):
         text = a_tag.get_text(strip=True)
@@ -229,24 +307,14 @@ def html_to_markdown(html: str, title_lookup: Optional[dict] = None) -> str:
     return clean_markdown_content(markdown)
 
 
-def table_to_markdown(html: str) -> str:
-    """Convert an HTML table to Markdown table format."""
-    if not html:
-        return ""
-    soup = BeautifulSoup(html, "html.parser")
-    table = soup.find("table")
-    if not table:
-        return html_to_markdown(html)
-
+def _render_markdown_table(table) -> str:
     rows = []
     for tr in table.find_all("tr"):
-        cells = [td.get_text(strip=True) for td in tr.find_all(["td", "th"])]
-        rows.append(cells)
-
+        cells = [td.get_text(" ", strip=True).replace("|", "\\|") for td in tr.find_all(["td", "th"])]
+        if cells:
+            rows.append(cells)
     if not rows:
         return ""
-
-    # Build markdown table
     num_cols = max(len(r) for r in rows)
     lines = []
     for i, row in enumerate(rows):
@@ -254,5 +322,31 @@ def table_to_markdown(html: str) -> str:
         lines.append("| " + " | ".join(padded) + " |")
         if i == 0:
             lines.append("| " + " | ".join(["---"] * num_cols) + " |")
-
     return "\n".join(lines)
+
+
+def table_to_markdown(html: str) -> str:
+    """Convert an HTML graphic/table snippet into Markdown, preserving legends and footnotes."""
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    tables = soup.find_all("table")
+    if not tables:
+        return html_to_markdown(html)
+
+    # Preserve outer legends/footnotes alongside formatted GFM Markdown tables.
+    placeholders: dict[str, str] = {}
+    for idx, table in enumerate(list(tables)):
+        if table.find_parent("table") is not None:
+            continue
+        rendered = _render_markdown_table(table)
+        token = f"CLINREF_TABLE_PLACEHOLDER_{idx}"
+        placeholders[token] = rendered
+        p_tag = soup.new_tag("p")
+        p_tag.string = token
+        table.replace_with(p_tag)
+
+    text = html_to_markdown(str(soup))
+    for token, rendered in placeholders.items():
+        text = text.replace(token, f"\n\n{rendered}\n\n" if rendered else "")
+    return clean_markdown_content(text)

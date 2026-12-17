@@ -400,6 +400,27 @@ class TestHtmlToMarkdown:
         md = html_to_markdown(html)
         assert "\n\n\n" not in md
 
+    def test_ud_heading_spans_use_natural_levels_and_strip_end_mark(self):
+        html = (
+            '<p class="headingAnchor" id="H1"><span class="h1">Overview</span>'
+            '<span class="headingEndMark">—</span>Intro.</p>'
+            '<p class="headingAnchor" id="H2"><span class="h2">Treatment</span>'
+            '<span class="headingEndMark">—</span>Treat.</p>'
+            '<p class="headingAnchor" id="H3"><span class="h3">Subsection</span>'
+            '<span class="headingEndMark">—</span>Detail.</p>'
+            '<p class="headingAnchor" id="H4"><span class="h4">Deep</span>'
+            '<span class="headingEndMark">—</span>Deep detail.</p>'
+        )
+        md = html_to_markdown(html)
+        lines = md.splitlines()
+        assert "# Overview" in lines
+        assert "## Treatment" in lines
+        assert "### Subsection" in lines
+        assert "#### Deep" in lines
+        assert "## Overview" not in lines
+        assert "### Treatment" not in lines
+        assert "—" not in md
+
 
 class TestTableToMarkdown:
     """Tests for table_to_markdown()."""
@@ -638,7 +659,7 @@ class TestSearchTopics:
         self.mock_db.search_topics.return_value = []
         self.mock_db.get_suggestions.return_value = []
         tools.search_topics.func(query="  aspirin  ")
-        self.mock_db.search_topics.assert_called_with("aspirin", limit=8)
+        self.mock_db.search_topics.assert_called_with("aspirin", limit=12)
 
 
 class TestGetTopicSectionText:
@@ -808,6 +829,94 @@ class TestGetTopicSectionText:
         assert "Vancomycin 15 to 20 mg/kg IV" in result.markdown
         assert "=== Section: H3 ===\n(Content included in section [H2] above)" in result.markdown
         assert result.markdown.count("Vancomycin 15 to 20 mg/kg IV") == 1
+
+    def test_get_topic_sections_text_ancestor_context_dedupe_caps_and_nested_wrapper(self):
+        import tools
+        from html_parser import extract_outline_sections
+
+        self.mock_db.get_topic_title.return_value = "Topic 404"
+        long_prose = " ".join(f"word{i}" for i in range(1, 421))
+        outline_html = """
+            <ul id="innerOutline">
+                <li class="sr-button"><a href="appAction({&quot;section&quot;:&quot;H_SR&quot;})">Summary</a></li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H1&quot;})">APPROACH</a>
+                    <ul>
+                        <li><a href="appAction({&quot;section&quot;:&quot;H2&quot;})">Treatment</a>
+                            <ul>
+                                <li><a href="appAction({&quot;section&quot;:&quot;H3_A&quot;})">Macrolide</a></li>
+                                <li><a href="appAction({&quot;section&quot;:&quot;H3_B&quot;})">Doxycycline</a></li>
+                            </ul>
+                        </li>
+                    </ul>
+                </li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H1_EMPTY&quot;})">MONITORING</a>
+                    <ul>
+                        <li><a href="appAction({&quot;section&quot;:&quot;H2_EMPTY&quot;})">Follow-up</a>
+                            <ul>
+                                <li><a href="appAction({&quot;section&quot;:&quot;H3_M1&quot;})">Early reassessment</a></li>
+                            </ul>
+                        </li>
+                    </ul>
+                </li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H1_B&quot;})">BRANCH B</a>
+                    <ul>
+                        <li><ul><li><a href="appAction({&quot;section&quot;:&quot;H3_SKIP&quot;})">Skipped L2</a></li></ul></li>
+                    </ul>
+                </li>
+                <li><a href="appAction({&quot;section&quot;:&quot;H_SR&quot;})">Summary</a></li>
+            </ul>
+        """
+        secs = {s["id"]: s for s in extract_outline_sections(outline_html)}
+        assert secs["H3_SKIP"]["parentId"] is None  # H2 skipped -> must not inherit H2 from prior branch
+        assert secs["H_SR"]["parentId"] is None
+
+        self.mock_db.get_topic_asset.return_value = {
+            "topicInfo": {"type": "medical"},
+            "outlineHtml": outline_html,
+            "bodyHtml": f"""
+                <div id="H1"><span class="h1">APPROACH</span><span class="headingEndMark">—</span>{long_prose}
+                    <div class="cntnt" id="H2"><span class="h2">Treatment</span>
+                        <div class="lead"><p>Infected wounds must be drained before antibiotic selection.</p>
+                            <div id="H3_A"><span class="h3">Macrolide</span><span class="headingEndMark">—</span>Give azithromycin 500 mg daily.</div>
+                            <div id="H3_B"><span class="h3">Doxycycline</span><span class="headingEndMark">—</span>Give doxycycline 100 mg BID.</div>
+                        </div>
+                    </div>
+                </div>
+                <p class="headingAnchor" id="H1_EMPTY"><span class="h1">MONITORING</span></p>
+                <p class="headingAnchor" id="H2_EMPTY"><span class="h2">Follow-up</span></p>
+                <p class="headingAnchor" id="H3_M1"><span class="h3">Early reassessment</span><span class="headingEndMark">—</span>Reassess in 48 hours.</p>
+                <p class="headingAnchor" id="H3_SKIP"><span class="h3">Skipped L2</span><span class="headingEndMark">—</span>Extra.</p>
+            """,
+        }
+        res = tools.get_topic_sections_text.func(topic_id="404", section_ids=["H3_A", "H3_B"])
+        md = res.markdown
+        assert md.count("[Parent context — APPROACH]:") == 1
+        assert md.count("[Parent context — Treatment]:") == 1
+        assert md.index("[Parent context — APPROACH]:") < md.index("[Parent context — Treatment]:")
+        assert "word1" in md and "…" in md and "word420" not in md
+        assert md.count("Infected wounds must be drained before antibiotic selection.") == 1
+        assert "azithromycin 500 mg daily" in md and "doxycycline 100 mg BID" in md
+
+        empty_res = tools.get_topic_sections_text.func(topic_id="404", section_ids=["H3_M1"])
+        assert "[Parent section: MONITORING > Follow-up]" in empty_res.markdown
+        assert "Reassess in 48 hours." in empty_res.markdown
+
+        # Co-requesting parent + child subsumes child without re-emitting Treatment lead-in
+        sub_res = tools.get_topic_sections_text.func(topic_id="404", section_ids=["H2", "H3_A"])
+        assert "=== Section: H3_A ===\n(Content included in section [H2] above)" in sub_res.markdown
+        assert "[Parent context — Treatment]:" not in sub_res.markdown
+
+    def test_table_to_markdown_preserves_legends_and_escapes_pipes(self):
+        from html_parser import table_to_markdown
+        html = """
+            <p class="legend">Dosing guidelines:</p>
+            <table><tr><th>Agent</th><th>Dose</th></tr><tr><td>Amp|Sulbactam</td><td>3 g IV q6h</td></tr></table>
+            <p class="footnote">Footnote: adjust for CrCl &lt; 30.</p>
+        """
+        md = table_to_markdown(html)
+        assert "Dosing guidelines:" in md
+        assert "| Amp\\|Sulbactam | 3 g IV q6h |" in md
+        assert "Footnote: adjust for CrCl < 30." in md
 
 
 class TestGetGraphicContent:

@@ -23,8 +23,8 @@ class SearchRepository(
         return searchDao.getTopicTitle(topicId)
     }
 
-    fun getSuggestions(query: String): List<String> {
-        return searchDao.getSuggestions(query)
+    fun getSuggestions(query: String, limit: Int = 30): List<String> {
+        return searchDao.getSuggestions(query, limit)
     }
 
     fun searchTopics(query: String, audience: Audience = Audience.ALL): List<SearchResult> {
@@ -42,6 +42,18 @@ class SearchRepository(
             matchedTables = outcome.matchedTables
         )
     }
+
+    fun searchTopicSectionsFts(
+        topicId: String,
+        question: String,
+        searchQuery: String = "",
+        limit: Int = 8
+    ): List<MatchedSectionHint> = searchDao.searchTopicSectionsFts(
+        topicId = topicId,
+        question = question,
+        searchQuery = searchQuery,
+        limit = limit
+    )
 
     fun searchFullText(
         query: String,

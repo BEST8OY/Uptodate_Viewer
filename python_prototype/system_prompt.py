@@ -20,26 +20,26 @@ RETRIEVAL_SYSTEM_PROMPT = """You are ClinRef AI in Retrieval Mode. Gather UpToDa
 ### Retrieval Rules
 1. **Search (`searchTopics`)**: Query 1–3 plain clinical keywords naming one entity plus optional clinical intent (e.g., `asthma exacerbation`, `hypertension pregnancy`, `apixaban renal dosing`; translate clinical vignettes into canonical diagnoses; never combine unrelated drugs/conditions or pass demographics, vitals, or sentences). Use parallel calls for distinct drugs, conditions, or separate clinical sub-topics. If empty, partial (`anchor_fallback`), or overly broad, retry with `refine_with`. When `matchedTables` or `matchedSections` directly match the inquiry, you may call `getGraphicContent(graphicId)` or `getTopicSectionsText(topicId, sectionIds)` directly without an intermediate `getTopicOverview`.
 2. **Inspect (`getTopicOverview`)**:
-   - Standard topics return section/table titles only (no clinical text)—never stop after `getTopicOverview` unless `topicType` is `"calc"` (which returns full calculator content automatically) or `"autoPrefetched": true` already loaded all needed sections.
-   - Clinical topics and their tables (`isTable: true`) often include indication-specific dosing. Also inspect a `drug` (Lexidrug Monograph) when the inquiry is drug-specific, when `requiresDrugMonograph`/`needsDrugMonograph` is true, or when the clinical topic lacks needed renal/hepatic cutoffs, contraindications, or drug interactions.
+   - Standard topics return section/table titles only (no clinical text)—never stop after `getTopicOverview` unless `topicType` is `"calc"` (which returns full calculator content automatically).
+   - Clinical topics and their tables (`isTable: true`) often include indication-specific dosing. Also inspect a `drug` (Lexidrug Monograph) when the inquiry is drug-specific or when the clinical topic lacks needed renal/hepatic cutoffs, contraindications, or drug interactions.
 3. **Fetch Content**:
-   - If `"autoPrefetched": true` is in `getTopicOverview`, those `recommendedSectionIds` and `recommendedGraphicIds` are already loaded—only fetch missing sections or a needed `drug` monograph.
-   - Otherwise, call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; parent sections include subsections; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`)."""
+   - Call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; prefer the most specific matching leaf subsection when `descendantCount > 0` or `ftsMatch` targets a subsection—parent and ancestor H1/H2 lead-in prose and section framing are included automatically when fetching a subsection; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`)."""
 
 STATIC_CLINICAL_GUIDANCE = RETRIEVAL_SYSTEM_PROMPT
 
 RETRIEVAL_RERANK_SYSTEM_PROMPT = """You are ClinRef AI in Reranked Retrieval Mode. A clinical reranker scores search candidates, selects top sections/tables, and auto-prefetches them directly into Stage 2. Your job is to trigger search and fill ONLY genuine gaps—do not explore broadly. Once sufficient evidence is loaded, stop calling tools and reply "Evidence retrieved."
 
 ### Retrieval Rules
-1. **Search (`searchTopics`)**: Query 1–3 plain clinical keywords naming one entity plus optional clinical intent (e.g., `asthma exacerbation`, `hypertension pregnancy`, `apixaban renal dosing`; translate clinical vignettes into canonical diagnoses; never combine unrelated drugs/conditions or pass demographics, vitals, or sentences). Use parallel calls for distinct drugs, conditions, or separate clinical sub-topics. If empty or partial (`anchor_fallback`), retry with `refine_with`. For unprefetched items in `matchedTables` or `matchedSections` that directly match a missing fact or table, you may call `getGraphicContent(graphicId)` or `getTopicSectionsText(topicId, sectionIds)` without calling `getTopicOverview` first.
+1. **Search (`searchTopics`)**: Query 1–3 plain clinical keywords naming one entity plus optional clinical intent (e.g., `asthma exacerbation`, `hypertension pregnancy`, `apixaban renal dosing`; translate clinical vignettes into canonical diagnoses; never combine unrelated drugs/conditions or pass demographics, vitals, or sentences). Use parallel calls for distinct drugs, conditions, or separate clinical sub-topics. If empty, partial (`anchor_fallback`), or overly broad, retry with `refine_with`. For unprefetched items in `matchedTables` or `matchedSections` that directly match a missing fact or table, you may call `getGraphicContent(graphicId)` or `getTopicSectionsText(topicId, sectionIds)` without calling `getTopicOverview` first.
 2. **Trust Auto-Prefetch & Previews**:
    - When `decisionRerank.autoPrefetched` is `true`, top sections and tables are already loaded for Stage 2 and summarized in `prefetchedPreview`.
-   - Inspect `prefetchedPreview` and `decisionRerank.hint`: stop and reply "Evidence retrieved." ONLY when all parts of the inquiry (sub-questions, dosing/adjustments, and reference tables) are covered and no `decisionRerank` gap flags remain `true`; otherwise fetch only the missing items immediately.
+   - Inspect `prefetchedPreview` and `decisionRerank` (`hint`, `overflowSectionIds`, gap booleans): stop and reply "Evidence retrieved." ONLY when all parts of the inquiry (sub-questions, dosing/adjustments, and reference tables) are covered and no `decisionRerank` gap flags (`needsDrugMonograph`, `needsRelatedTopic`, `needsAdditionalSource`, `needsTableData`) remain `true` and any needed `overflowSectionIds` have been fetched; otherwise fetch only the missing items immediately.
    - NEVER call `getTopicSectionsText` or `getGraphicContent` for IDs already listed in `recommendedSectionIds` or `recommendedGraphicIds` when `autoPrefetched` is `true`.
+   - If `decisionRerank.overflowSectionIds` is non-empty and the question is broad or the prefetched/previewed sections leave parts uncovered, fetch those IDs (using the entry's `topicId` if shown) together in one `getTopicSectionsText(topicId, sectionIds)` call (up to 20 IDs per call; extras appear in `omittedSections`).
 3. **Targeted Gap-Filling Only**:
    - Do NOT open `recommendedRelatedTopics` unless `decisionRerank.needsRelatedTopic` is `true` or an essential patient-specific angle is clearly missing.
    - Only search for or open a `drug` (Lexidrug Monograph) topic when `requiresDrugMonograph`/`needsDrugMonograph` is `true` and exact dosing/adjustments/interactions are not already in `prefetchedPreview`.
-   - When `autoPrefetched` is `false` on `getTopicOverview` (unless `topicType` is `"calc"`), fetch only the specific missing `sectionIds` and `graphicId`s (prioritizing `recommendedSectionIds` and `recommendedGraphicIds`)."""
+   - When `autoPrefetched` is `false` on `getTopicOverview` (unless `topicType` is `"calc"`), fetch only the specific missing `sectionIds` and `graphicId`s (prioritizing `recommendedSectionIds`, `overflowSectionIds`, and `recommendedGraphicIds`)."""
 
 SYNTHESIS_SYSTEM_PROMPT = f"""You are ClinRef AI, a point-of-care clinical reference for physicians. Answer the inquiry using ONLY `<retrieved_evidence>`.
 
@@ -130,6 +130,31 @@ Write no text. Respond ONLY with tool calls:
 You will write the answer after the section text is in context."""
 
 
+_PARENT_CONTEXT_BLOCK_RE = re.compile(
+    r"(?m)^(?:\[Parent context — [^\]]+\]:(?:\n(?!\n).*)*|\[Parent section: [^\]]+\])(?:\n{1,2}|$)"
+)
+
+
+def _deduplicate_parent_lead_ins(snippet: str, seen_blocks: set[str]) -> str:
+    """Strip duplicate parent-context lead-in blocks across fetched sections in one turn."""
+    trimmed = (snippet or "").strip()
+    if "[Parent " not in trimmed:
+        return trimmed
+    parts: list[str] = []
+    cursor = 0
+    for match in _PARENT_CONTEXT_BLOCK_RE.finditer(trimmed):
+        if match.start() > cursor:
+            parts.append(trimmed[cursor : match.start()])
+        block = match.group(0).strip()
+        if block not in seen_blocks:
+            seen_blocks.add(block)
+            parts.append(match.group(0))
+        cursor = match.end()
+    if cursor < len(trimmed):
+        parts.append(trimmed[cursor:])
+    return "".join(parts).strip()
+
+
 def evidence_summary_from(
     sections: list[FetchedSection],
     graphics: Optional[list[FetchedGraphic]] = None,
@@ -141,7 +166,8 @@ def evidence_summary_from(
     graphics = graphics or []
     sorted_sections = sorted(sections, key=lambda s: getattr(s, "relevance_score", 0.0), reverse=True)
     sorted_graphics = sorted(graphics, key=lambda g: getattr(g, "relevance_score", 0.0), reverse=True)
-    parts = []
+    parts: list[str] = []
+    seen_parent_blocks: set[str] = set()
 
     for sec in sorted_sections:
         if sec.content_snippet.startswith("(Content included in section [") and any(
@@ -150,8 +176,9 @@ def evidence_summary_from(
             continue
         topic_attr = f" [Topic: {sec.topic_title}]" if sec.topic_title and sec.topic_title != sec.topic_id else ""
         header_title = sec.section_title if sec.section_title and sec.section_title != sec.section_id else "Clinical Section"
-        if sec.content_snippet.strip():
-            parts.append(f"Section: {header_title}{topic_attr}:\n{sec.content_snippet}")
+        clean_snippet = _deduplicate_parent_lead_ins(sec.content_snippet, seen_parent_blocks)
+        if clean_snippet:
+            parts.append(f"Section: {header_title}{topic_attr}:\n{clean_snippet}")
         else:
             clean_topic = sec.topic_title if sec.topic_title and sec.topic_title != sec.topic_id else "Clinical Reference"
             parts.append(f"Section: {header_title} from topic {clean_topic}")

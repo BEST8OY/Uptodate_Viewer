@@ -29,7 +29,8 @@ class SearchDao(
         val rawScore: Double = score,
         val snippet: String = "",
         val parentTopicId: String? = null,
-        val parentTopicTitle: String? = null
+        val parentTopicTitle: String? = null,
+        val fromAndQuery: Boolean = true
     )
 
     data class SearchQueryOutcome(
@@ -41,10 +42,19 @@ class SearchDao(
         val matchedTables: List<MatchedTableHint> = emptyList()
     )
 
+    private data class ReplacDictionary(
+        val single: Map<String, String> = emptyMap(),
+        val phrases: Map<String, String> = emptyMap(),
+        val maxPhraseWords: Int = 1
+    ) {
+        operator fun get(key: String): String? = single[key] ?: phrases[key]
+        operator fun contains(key: String): Boolean = key in single || key in phrases
+    }
+
     private data class ReplacRules(
         val stopwords: Set<String> = emptySet(),
-        val misspellings: Map<String, String> = emptyMap(),
-        val synonyms: Map<String, String> = emptyMap(),
+        val misspellings: ReplacDictionary = ReplacDictionary(),
+        val synonyms: ReplacDictionary = ReplacDictionary(),
         val fillers: Set<String> = emptySet()
     )
 
@@ -52,11 +62,27 @@ class SearchDao(
         val WHITESPACE_REGEX = Regex("\\s+")
         val NUMERIC_ID_REGEX = Regex("""\d+""")
         val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
-        val TABLE_INTENT_TOKENS = setOf(
-            "table", "tables", "food", "foods", "fiber", "score", "scores",
-            "criteria", "staging", "classification", "comparison", "chart", "regimen", "regimens"
+        val STEM_SUFFIXES = listOf(
+            "ations", "ation", "ments", "ment", "ings", "ing", "ness",
+            "ities", "ity", "ies", "ied", "ers", "er", "es", "ed", "ly", "e", "s"
         )
         const val FTS_MIN_AND_HITS = 5
+        const val DEFAULT_SUGGESTIONS_LIMIT = 30
+        const val DEFAULT_FULL_TEXT_LIMIT = 30
+        const val DEFAULT_TOPIC_SECTIONS_FTS_LIMIT = 8
+        const val FTS_HYBRID_POOL_LIMIT = 25
+        const val FTS_EXTRA_TABLES_LIMIT = 4
+        const val FTS_MAX_SECTION_HITS = 8
+        const val FTS_INTERLEAVE_MIN_UNIDEX_RESULTS = 8
+        const val FTS_MAX_TABLE_HITS = 4
+        const val FTS_TOPIC_SCOPED_CANDIDATE_POOL = 24
+        const val FTS_MAX_TERMS = 8
+        const val FTS_TOPIC_SCOPED_MAX_TERMS = 6
+        const val UNIDEX_MULTI_TOKEN_QUERY_LIMIT = 8
+        const val UNIDEX_TITLE_FALLBACK_LIMIT = 20
+        const val UNIDEX_ANCHOR_QUERY_LIMIT = 5
+        const val UNIDEX_MAX_BLOB_HITS = 50
+        const val DEFAULT_ENGL_EXPANSION_LIMIT = 3
     }
 
     fun hasFtsDatabase(): Boolean = dbManager.hasFtsDb()
@@ -84,8 +110,12 @@ class SearchDao(
         return try {
             val db = dbManager.getUnidexDb()
             val stopwords = HashSet<String>()
-            val misspellings = HashMap<String, String>()
-            val synonyms = HashMap<String, String>()
+            val singleMisspellings = HashMap<String, String>()
+            val phraseMisspellings = HashMap<String, String>()
+            var maxMisspellingWords = 1
+            val singleSynonyms = HashMap<String, String>()
+            val phraseSynonyms = HashMap<String, String>()
+            var maxSynonymWords = 1
             val fillers = HashSet<String>()
             db.useQuery(
                 "SELECT rtype, inword, replacmnt FROM replac"
@@ -97,12 +127,37 @@ class SearchDao(
                     when (rtype) {
                         "S" -> stopwords.add(inword)
                         "F" -> fillers.add(inword)
-                        "M" -> if (replacement.isNotEmpty()) misspellings[inword] = replacement
-                        "=" -> if (replacement.isNotEmpty()) synonyms[inword] = replacement
+                        "M" -> if (replacement.isNotEmpty()) {
+                            val normTokens = inword.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
+                            if (normTokens.size > 1) {
+                                phraseMisspellings[normTokens.joinToString(" ")] = replacement
+                                if (normTokens.size > maxMisspellingWords) maxMisspellingWords = normTokens.size
+                            } else {
+                                singleMisspellings[inword] = replacement
+                            }
+                        }
+                        "=" -> if (replacement.isNotEmpty()) {
+                            val normTokens = inword.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
+                            if (normTokens.size > 1) {
+                                phraseSynonyms[normTokens.joinToString(" ")] = replacement
+                                // Preserve exact hyphenated/raw key as well for direct full-query lookup
+                                if (inword != normTokens.joinToString(" ")) {
+                                    phraseSynonyms[inword] = replacement
+                                }
+                                if (normTokens.size > maxSynonymWords) maxSynonymWords = normTokens.size
+                            } else {
+                                singleSynonyms[inword] = replacement
+                            }
+                        }
                     }
                 }
             }
-            val rules = ReplacRules(stopwords, misspellings, synonyms, fillers)
+            val rules = ReplacRules(
+                stopwords = stopwords,
+                misspellings = ReplacDictionary(singleMisspellings, phraseMisspellings, maxMisspellingWords),
+                synonyms = ReplacDictionary(singleSynonyms, phraseSynonyms, maxSynonymWords),
+                fillers = fillers
+            )
             cachedReplacRules = rules
             rules
         } catch (_: Exception) {
@@ -110,27 +165,72 @@ class SearchDao(
         }
     }
 
+    private fun applyReplacDictionary(tokens: List<String>, dict: ReplacDictionary): List<String> {
+        if (tokens.isEmpty() || (dict.single.isEmpty() && dict.phrases.isEmpty())) return tokens
+        val out = ArrayList<String>(tokens.size)
+        var i = 0
+        while (i < tokens.size) {
+            var matched = false
+            val maxLen = minOf(dict.maxPhraseWords, tokens.size - i)
+            if (maxLen >= 2 && dict.phrases.isNotEmpty()) {
+                for (len in maxLen downTo 2) {
+                    val key = tokens.subList(i, i + len).joinToString(" ")
+                    val repl = dict.phrases[key]
+                    if (repl != null) {
+                        repl.replace("-", " ").split(WHITESPACE_REGEX).filterTo(out) { it.isNotBlank() }
+                        i += len
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if (!matched) {
+                val tok = tokens[i]
+                val repl = dict.single[tok]
+                if (repl != null) {
+                    repl.replace("-", " ").split(WHITESPACE_REGEX).filterTo(out) { it.isNotBlank() }
+                } else {
+                    out.add(tok)
+                }
+                i++
+            }
+        }
+        return out
+    }
+
     private fun getTokensByClinicalWeight(tokens: List<String>): List<Pair<String, Int>> {
+        val unique = tokens.distinct()
+        if (unique.isEmpty()) return emptyList()
         return try {
             val db = dbManager.getUnidexDb()
-            tokens.map { token ->
-                val weight = try {
-                    db.useQueryFirstOrNull(
-                        "SELECT max(weight) FROM query WHERE disp = ?",
-                        bind = { it.bindText(1, token) }
-                    ) { stmt -> stmt.getLong(0).toInt() } ?: 0
-                } catch (_: Exception) { 0 }
-                token to weight
-            }.sortedByDescending { it.second }
+            val weightMap = HashMap<String, Int>(unique.size)
+            for (chunk in unique.chunked(200)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.useQuery(
+                    "SELECT disp, max(weight) FROM query WHERE disp IN ($placeholders) GROUP BY disp",
+                    bind = { stmt ->
+                        chunk.forEachIndexed { idx, tok -> stmt.bindText(idx + 1, tok) }
+                    }
+                ) { stmt ->
+                    weightMap[stmt.getText(0).lowercase()] = stmt.getLong(1).toInt()
+                }
+            }
+            unique.map { tok -> tok to (weightMap[tok.lowercase()] ?: 0) }
+                .sortedByDescending { it.second }
         } catch (_: Exception) {
-            tokens.map { it to 0 }
+            unique.map { it to 0 }
         }
     }
 
     private fun sanitizeLikeToken(token: String): String =
         token.replace("%", "").replace("_", "").trim()
 
-    private fun findQueriesContainingTokens(tokens: List<String>, includeHidden: Boolean = false): List<String> {
+    private fun findQueriesContainingTokens(
+        tokens: List<String>,
+        includeHidden: Boolean = false,
+        limit: Int = UNIDEX_MULTI_TOKEN_QUERY_LIMIT
+    ): List<String> {
+        if (limit <= 0) return emptyList()
         val safeTokens = tokens.map(::sanitizeLikeToken).filter { it.length >= 2 }.distinct().take(4)
         if (safeTokens.isEmpty()) return emptyList()
         val likeClauses = safeTokens.joinToString(" AND ") { "disp LIKE ?" }
@@ -141,7 +241,7 @@ class SearchDao(
                 """
                 SELECT disp FROM query
                 WHERE $likeClauses $hideClause
-                ORDER BY hide IS NULL DESC, weight DESC, disp ASC LIMIT 8
+                ORDER BY hide IS NULL DESC, weight DESC, disp ASC LIMIT $limit
                 """,
                 bind = { stmt ->
                     safeTokens.forEachIndexed { index, tok ->
@@ -164,7 +264,7 @@ class SearchDao(
                 """
                 SELECT topic_id, title FROM topic
                 WHERE $likeClauses
-                LIMIT 20
+                LIMIT $UNIDEX_TITLE_FALLBACK_LIMIT
                 """,
                 bind = { stmt ->
                     safeTokens.forEachIndexed { index, tok ->
@@ -183,26 +283,31 @@ class SearchDao(
     }
 
     private fun findQueriesByAnchor(anchor: String): List<String> {
-        val safeAnchor = sanitizeLikeToken(anchor)
+        val safeAnchor = sanitizeLikeToken(anchor).lowercase()
         if (safeAnchor.isEmpty()) return emptyList()
         return try {
             val db = dbManager.getUnidexDb()
-            db.useQuery(
-                """
-                SELECT disp FROM query 
-                WHERE disp LIKE ? AND hide IS NULL 
-                ORDER BY weight DESC LIMIT 5
-                """,
-                bind = { it.bindText(1, "$safeAnchor%") }
-            ) { stmt -> stmt.getText(0) }
+            val (sql, bindFn) = when (safeAnchor.length) {
+                1 -> "SELECT disp FROM query WHERE d1 = ? AND hide IS NULL ORDER BY weight DESC LIMIT $UNIDEX_ANCHOR_QUERY_LIMIT" to { stmt: androidx.sqlite.SQLiteStatement ->
+                    stmt.bindText(1, safeAnchor)
+                }
+                2 -> "SELECT disp FROM query WHERE d2 = ? AND hide IS NULL ORDER BY weight DESC LIMIT $UNIDEX_ANCHOR_QUERY_LIMIT" to { stmt: androidx.sqlite.SQLiteStatement ->
+                    stmt.bindText(1, safeAnchor)
+                }
+                else -> "SELECT disp FROM query WHERE d3 = ? AND disp LIKE ? AND hide IS NULL ORDER BY weight DESC LIMIT $UNIDEX_ANCHOR_QUERY_LIMIT" to { stmt: androidx.sqlite.SQLiteStatement ->
+                    stmt.bindText(1, safeAnchor.take(3))
+                    stmt.bindText(2, "$safeAnchor%")
+                }
+            }
+            db.useQuery(sql, bind = bindFn) { stmt -> stmt.getText(0) }
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    fun getSuggestions(query: String): List<String> {
+    fun getSuggestions(query: String, limit: Int = DEFAULT_SUGGESTIONS_LIMIT): List<String> {
         val trimmed = query.trim().lowercase()
-        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.isEmpty() || limit <= 0) return emptyList()
 
         try {
             dbManager.getUnidexDb()
@@ -211,22 +316,26 @@ class SearchDao(
         }
 
         // 1. Try full query prefix first
-        val fullResults = getUnidexSuggestions(trimmed)
+        val fullResults = getUnidexSuggestions(trimmed, limit)
         if (fullResults.isNotEmpty()) return fullResults
 
-        // 2. Apply replac rules (misspellings / stopwords) and gap-tolerant multi-token suggestions
+        // 2. Apply replac rules (including multi-word M / = phrases) and gap-tolerant multi-token suggestions
         val rules = getReplacRules()
         val rawTokens = trimmed.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
-        val fixedTokens = rawTokens.map { rules.misspellings[it] ?: it }
+        val fixedTokens = applyReplacDictionary(rawTokens, rules.misspellings)
         val fixedFull = fixedTokens.joinToString(" ")
         if (fixedFull.isNotEmpty() && fixedFull != trimmed) {
-            val fixedResults = getUnidexSuggestions(fixedFull)
+            val fixedResults = getUnidexSuggestions(fixedFull, limit)
             if (fixedResults.isNotEmpty()) return fixedResults
         }
 
         val tokens = fixedTokens.filter { it.isNotBlank() && it !in rules.stopwords }
         if (tokens.size >= 2) {
-            val multiTokenSuggestions = findQueriesContainingTokens(tokens.take(3), includeHidden = false)
+            val multiTokenSuggestions = findQueriesContainingTokens(
+                tokens.take(3),
+                includeHidden = false,
+                limit = minOf(UNIDEX_MULTI_TOKEN_QUERY_LIMIT, limit)
+            )
             if (multiTokenSuggestions.isNotEmpty()) return multiTokenSuggestions
         }
 
@@ -234,7 +343,7 @@ class SearchDao(
             val weightedTokens = getTokensByClinicalWeight(tokens)
             for ((token, weight) in weightedTokens) {
                 if (weight > 0) {
-                    val wordResults = getUnidexSuggestions(token)
+                    val wordResults = getUnidexSuggestions(token, limit)
                     if (wordResults.isNotEmpty()) return wordResults
                 }
             }
@@ -244,14 +353,29 @@ class SearchDao(
         val words = fixedTokens
         for (i in words.size - 1 downTo 1) {
             val prefix = words.subList(0, i).joinToString(" ")
-            val prefixResults = getUnidexSuggestions(prefix)
+            val prefixResults = getUnidexSuggestions(prefix, limit)
             if (prefixResults.isNotEmpty()) return prefixResults
         }
 
-        return emptyList()
+        // 4. Canonical query.engl alias suggestions when visible prefixes return empty
+        val englLimit = minOf(DEFAULT_ENGL_EXPANSION_LIMIT, limit)
+        val englCandidates = (
+            lookupUnidexEnglStrings(trimmed, limit = englLimit) +
+                if (fixedFull.isNotEmpty() && fixedFull != trimmed) {
+                    lookupUnidexEnglStrings(fixedFull, limit = englLimit)
+                } else {
+                    emptyList()
+                }
+            ).distinct()
+        for (engl in englCandidates) {
+            val englResults = getUnidexSuggestions(engl, limit)
+            if (englResults.isNotEmpty()) return englResults.take(limit)
+        }
+        return englCandidates.take(limit)
     }
 
-    private fun getUnidexSuggestions(query: String): List<String> {
+    private fun getUnidexSuggestions(query: String, limit: Int = DEFAULT_SUGGESTIONS_LIMIT): List<String> {
+        if (limit <= 0) return emptyList()
         val db = dbManager.getUnidexDb()
         val queryLen = query.length
 
@@ -267,12 +391,15 @@ class SearchDao(
             FROM query
             WHERE hide IS NULL AND $whereClause
             ORDER BY weight DESC, disp ASC
-            LIMIT 30
+            LIMIT ?
         """
 
         return db.useQuery(
             sql,
-            bind = { it.bindText(1, param) }
+            bind = {
+                it.bindText(1, param)
+                it.bindLong(2, limit.toLong())
+            }
         ) { stmt -> stmt.getText(0) }
     }
 
@@ -287,10 +414,14 @@ class SearchDao(
         val significantFtsTokens: List<String>
     )
 
-    private fun normalizeQueryTokens(clean: String): NormalizedQuery {
+    private fun normalizeQueryTokens(clean: String, splitNonAlnum: Boolean = false): NormalizedQuery {
         val rules = getReplacRules()
-        val rawTokens = clean.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
-        val fixedTokens = rawTokens.map { rules.misspellings[it] ?: it }
+        val rawTokens = if (splitNonAlnum) {
+            clean.split(NON_ALNUM_REGEX).filter { it.isNotBlank() }
+        } else {
+            clean.replace("-", " ").split(WHITESPACE_REGEX).filter { it.isNotBlank() }
+        }
+        val fixedTokens = applyReplacDictionary(rawTokens, rules.misspellings)
         val stopwordFreeTokens = fixedTokens.filter { it !in rules.stopwords }
         val fillerFreeTokens = stopwordFreeTokens.filter { it !in rules.fillers }
         val significantFtsTokens = (fillerFreeTokens.ifEmpty { stopwordFreeTokens }).distinct()
@@ -322,7 +453,7 @@ class SearchDao(
             preference = preference,
             includeMedia = false,
             includeSnippets = true,
-            limit = 25
+            limit = FTS_HYBRID_POOL_LIMIT
         )
         val baseTableHits = ftsOutcome.hits.filter { it.kind == 2 }
         val tableHits = if (baseTableHits.size >= 2) {
@@ -333,9 +464,9 @@ class SearchDao(
                 preference = preference,
                 includeMedia = false,
                 includeSnippets = true,
-                limit = 4,
+                limit = FTS_EXTRA_TABLES_LIMIT,
                 kindsOverride = "d.kind = 2"
-            ).hits
+            ).hits.filter { !ftsOutcome.matchedAllTokens || it.fromAndQuery }
             (baseTableHits + extraTables).distinctBy { it.entityId }
         }
         if (ftsOutcome.hits.isEmpty() && tableHits.isEmpty()) {
@@ -348,21 +479,21 @@ class SearchDao(
         val interleaveFts = ftsOutcome.matchedAllTokens && (
             unidexOutcome.droppedTokens.isNotEmpty() ||
                 unidexOutcome.matchType == SearchMatchType.ANCHOR_FALLBACK ||
-                unidexOutcome.results.size >= 8
+                unidexOutcome.results.size >= FTS_INTERLEAVE_MIN_UNIDEX_RESULTS
             )
         val mergedRows = mergeUniqueTopicRows(unidexOutcome.results, ftsTopicRows, interleaveFts = interleaveFts)
         val sectionCandidates = ftsOutcome.hits
             .asSequence()
-            .filter { it.kind == 1 && !it.sectionId.isNullOrBlank() }
+            .filter { it.kind == 1 && !it.sectionId.isNullOrBlank() && it.fromAndQuery }
             .distinctBy { it.entityId to it.sectionId }
             .toList()
         val topRawHit = sectionCandidates.minByOrNull { it.rawScore }
-        val topWeighted = sectionCandidates.take(7).toMutableList()
+        val topWeighted = sectionCandidates.take(FTS_MAX_SECTION_HITS - 1).toMutableList()
         if (topRawHit != null && topWeighted.none { it.entityId == topRawHit.entityId && it.sectionId == topRawHit.sectionId }) {
             topWeighted.add(topRawHit)
         }
         val matchedSections = topWeighted
-            .take(8)
+            .take(FTS_MAX_SECTION_HITS)
             .map { hit ->
                 MatchedSectionHint(
                     topicId = hit.entityId,
@@ -375,7 +506,7 @@ class SearchDao(
         val matchedTables = tableHits
             .asSequence()
             .distinctBy { it.entityId }
-            .take(4)
+            .take(FTS_MAX_TABLE_HITS)
             .map { hit ->
                 MatchedTableHint(
                     graphicId = hit.entityId,
@@ -421,7 +552,7 @@ class SearchDao(
             )
         }
 
-        // 2. Replac normalization cascade: misspellings (M), stopwords (S), synonyms (=), fillers (F)
+        // 2. Replac normalization cascade: misspellings (M, including multi-word), stopwords (S), synonyms (=), fillers (F), and query.engl
         val normalizedCandidates = linkedSetOf<String>()
         normalizedCandidates.add(fixedTokens.joinToString(" "))
         normalizedCandidates.add(stopwordFreeTokens.joinToString(" "))
@@ -429,8 +560,29 @@ class SearchDao(
         rules.synonyms[clean]?.let { normalizedCandidates.add(it) }
         val stopwordFreeStr = stopwordFreeTokens.joinToString(" ")
         rules.synonyms[stopwordFreeStr]?.let { normalizedCandidates.add(it) }
-        val tokenSynonymTokens = stopwordFreeTokens.map { rules.synonyms[it] ?: it }
-        normalizedCandidates.add(tokenSynonymTokens.joinToString(" "))
+        val synonymTokens = applyReplacDictionary(stopwordFreeTokens, rules.synonyms)
+        normalizedCandidates.add(synonymTokens.joinToString(" "))
+        val fillerSynonymTokens = applyReplacDictionary(fillerFreeTokens, rules.synonyms)
+        normalizedCandidates.add(fillerSynonymTokens.joinToString(" "))
+        lookupUnidexEnglStrings(clean, limit = 2).forEach { normalizedCandidates.add(it) }
+        if (stopwordFreeStr.isNotBlank() && stopwordFreeStr != clean) {
+            lookupUnidexEnglStrings(stopwordFreeStr, limit = 2).forEach { normalizedCandidates.add(it) }
+        }
+        val baseEnglTokens = fillerFreeTokens.ifEmpty { stopwordFreeTokens }
+        val englSubstitutedTokenLists = mutableListOf<List<String>>()
+        if (baseEnglTokens.size >= 2) {
+            for ((idx, tok) in baseEnglTokens.take(4).withIndex()) {
+                val englList = lookupUnidexEnglStrings(tok, maxTermLength = 16, limit = 2)
+                for (engl in englList) {
+                    val replaced = baseEnglTokens.toMutableList()
+                    replaced[idx] = engl
+                    normalizedCandidates.add(replaced.joinToString(" "))
+                    val expandedTokens = replaced.flatMap { it.replace("-", " ").split(WHITESPACE_REGEX) }
+                        .filter { it.length >= 2 }
+                    if (expandedTokens.size >= 2) englSubstitutedTokenLists.add(expandedTokens)
+                }
+            }
+        }
         normalizedCandidates.remove("")
         normalizedCandidates.remove(clean)
 
@@ -490,8 +642,26 @@ class SearchDao(
                 }
             }
 
-            // 3c. Gap-tolerant match directly on topic titles (only when Audience.ALL is active; topic table has no pref)
-            if (preference.equals("X", ignoreCase = true)) {
+            // 3c. Gap-tolerant match using query.engl-substituted tokens (e.g., "benadryl overdose" -> "diphenhydramine ...")
+            for (englTokens in englSubstitutedTokenLists.take(3)) {
+                val englQueries = (
+                    findQueriesContainingTokens(englTokens, includeHidden = false) +
+                        findQueriesContainingTokens(englTokens, includeHidden = true)
+                    ).distinct()
+                for (cq in englQueries) {
+                    val filtered = searchUnidexValid(cq, preference)
+                    if (filtered.isNotEmpty()) {
+                        return SearchQueryOutcome(
+                            results = filtered,
+                            matchType = SearchMatchType.MULTI_TOKEN,
+                            effectiveQuery = cq
+                        )
+                    }
+                }
+            }
+
+            // 3d. Gap-tolerant match directly on topic titles (only when Audience.ALL and FTS5 is absent)
+            if (preference.equals("X", ignoreCase = true) && !dbManager.hasFtsDb()) {
                 val titleHits = filterExistingTopicAssets(findTopicsByTitleTokens(significantTokens))
                 if (titleHits.isNotEmpty()) {
                     return SearchQueryOutcome(
@@ -538,8 +708,7 @@ class SearchDao(
         if (!dbManager.hasFtsDb() || tokens.isEmpty()) return false
         return matchType == SearchMatchType.EMPTY ||
             matchType == SearchMatchType.ANCHOR_FALLBACK ||
-            tokens.size >= 2 ||
-            tokens.any { it in TABLE_INTENT_TOKENS }
+            tokens.size >= 2
     }
 
     fun searchFts(
@@ -548,10 +717,10 @@ class SearchDao(
         includeMedia: Boolean = true,
         includeSnippets: Boolean = true,
         highlightMatches: Boolean = false,
-        limit: Int = 30
+        limit: Int = DEFAULT_FULL_TEXT_LIMIT
     ): List<FtsSearchHit> {
         val clean = query.trim().lowercase()
-        if (clean.isEmpty() || !dbManager.hasFtsDb()) return emptyList()
+        if (clean.isEmpty() || limit <= 0 || !dbManager.hasFtsDb()) return emptyList()
 
         val tokens = normalizeQueryTokens(clean).significantFtsTokens
         return searchFtsWithAndFallback(
@@ -588,6 +757,286 @@ class SearchDao(
         return filterExistingTopicAssets(resolved)
     }
 
+    /**
+     * Topic-scoped two-tier FTS5 section search (`d.kind = 1 AND d.entity_id = ?`) using
+     * body-prioritized BM25 `(0.0, 4.0, 3.0)`:
+     * - Tier 1: Strict AND over active Stage-1 [searchQuery] tokens (when provided)
+     * - Tier 2: Clinically weighted [question] tokens with synonym/shorthand expansion
+     *   and >= 2 distinct token overlap verification when >= 2 query tokens exist.
+     */
+    fun searchTopicSectionsFts(
+        topicId: String,
+        question: String,
+        searchQuery: String = "",
+        limit: Int = DEFAULT_TOPIC_SECTIONS_FTS_LIMIT
+    ): List<MatchedSectionHint> {
+        val cleanTopicId = extractNumericId(topicId).ifBlank { topicId.trim() }
+        val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
+        if (cleanTopicId.isEmpty() || limit <= 0) return emptyList()
+
+        val rules = getReplacRules()
+        val expansionCache = HashMap<String, List<List<String>>>()
+        val results = mutableListOf<MatchedSectionHint>()
+        val seenSectionIds = HashSet<String>()
+
+        fun appendHits(hits: List<MatchedSectionHint>) {
+            for (hit in hits) {
+                if (hit.sectionId.isNotBlank() && seenSectionIds.add(hit.sectionId)) {
+                    results.add(hit)
+                    if (results.size >= limit) break
+                }
+            }
+        }
+
+        // Tier 1: Strict AND over active Stage-1 search query inside this topic
+        val cleanSearch = searchQuery.trim().lowercase()
+        val tier1Hints = if (cleanSearch.isNotEmpty()) {
+            val searchTokens = normalizeQueryTokens(cleanSearch).significantFtsTokens
+            val andExpr = buildTopicScopedMatchExpr(searchTokens, rules = rules, expansionCache = expansionCache, useOr = false, maxTerms = FTS_TOPIC_SCOPED_MAX_TERMS)
+            if (andExpr.isNotEmpty()) {
+                queryTopicScopedSections(
+                    ftsDb = ftsDb,
+                    topicId = cleanTopicId,
+                    matchExpr = andExpr,
+                    limit = limit
+                ).map { it.hint }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        // Tier 2: Clinically weighted question tokens (punct-clean before replac) with >= 2 overlap.
+        // Tier-2 patient/question hits are prioritized ahead of generic Tier-1 hits so broad search queries never starve them.
+        val cleanQuestion = question.trim().lowercase()
+        if (cleanQuestion.isEmpty()) {
+            appendHits(tier1Hints)
+            return results
+        }
+
+        val qTokensRaw = normalizeQueryTokens(cleanQuestion, splitNonAlnum = true)
+            .significantFtsTokens
+            .filter { tok -> tok.length >= 2 && !tok.all { it.isDigit() } }
+
+        if (qTokensRaw.isNotEmpty()) {
+            val weighted = getTokensByClinicalWeight(qTokensRaw)
+            val precomputedScores = weighted.map { (tok, w) ->
+                val hasDbExpansion = tok in rules.synonyms ||
+                    expandedTokenAlternatives(tok, rules, expansionCache).size > 1
+                Triple(tok, if (w > 0 || hasDbExpansion) w + 1 else 0, tok.length)
+            }.sortedWith(compareByDescending<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
+                .map { it.first }
+                .take(FTS_TOPIC_SCOPED_MAX_TERMS)
+
+            if (precomputedScores.isNotEmpty()) {
+                val orExpr = buildTopicScopedMatchExpr(precomputedScores, rules = rules, expansionCache = expansionCache, useOr = true, maxTerms = FTS_TOPIC_SCOPED_MAX_TERMS)
+                if (orExpr.isNotEmpty()) {
+                    val tier1SectionIds = tier1Hints.mapNotNull { it.sectionId.takeIf(String::isNotBlank) }.toHashSet()
+                    val minOverlap = minOf(2, precomputedScores.size)
+                    val termGroups = precomputedScores.map { tok -> expandedTokenAlternatives(tok, rules, expansionCache) }
+                    val candidates = queryTopicScopedSections(
+                        ftsDb = ftsDb,
+                        topicId = cleanTopicId,
+                        matchExpr = orExpr,
+                        limit = FTS_TOPIC_SCOPED_CANDIDATE_POOL
+                    )
+                    val verified = candidates
+                        .mapNotNull { cand ->
+                            val hay = "${cand.hint.heading} ${cand.body}".lowercase()
+                            val hayTokens = hay.split(NON_ALNUM_REGEX).filter { it.isNotEmpty() }.toHashSet()
+                            val hayStems = hayTokens.mapTo(HashSet(hayTokens.size)) { stemWord(it) }
+                            val overlap = termGroups.count { alts ->
+                                alts.any { phrase ->
+                                    phrase.all { word -> tokenMatchesHaystack(word, hayTokens, hayStems) }
+                                }
+                            }
+                            if (overlap >= minOverlap) {
+                                val inTier1 = if (cand.hint.sectionId in tier1SectionIds) 1 else 0
+                                Triple(cand.hint, (overlap * 2) + inTier1, cand.score)
+                            } else {
+                                null
+                            }
+                        }
+                        .sortedWith(compareByDescending<Triple<MatchedSectionHint, Int, Double>> { it.second }.thenBy { it.third })
+                        .map { it.first }
+                    appendHits(verified)
+                }
+            }
+        }
+
+        if (results.size < limit && tier1Hints.isNotEmpty()) {
+            appendHits(tier1Hints)
+        }
+        return results
+    }
+
+    private fun stemWord(word: String): String {
+        if (word.length <= 3) return word
+        for (suf in STEM_SUFFIXES) {
+            if (word.endsWith(suf) && word.length - suf.length >= 3) {
+                return word.dropLast(suf.length)
+            }
+        }
+        return word
+    }
+
+    private fun tokenMatchesHaystack(word: String, hayTokens: Set<String>, hayStems: Set<String>): Boolean {
+        if (word in hayTokens) return true
+        val wStem = stemWord(word)
+        if (wStem in hayStems) return true
+        if (wStem.length >= 7) {
+            val prefix = wStem.take(minOf(6, wStem.length))
+            if (hayTokens.any { it.startsWith(prefix) && kotlin.math.abs(it.length - wStem.length) <= 4 }) return true
+        }
+        return false
+    }
+
+    private data class TopicScopedSectionCandidate(
+        val hint: MatchedSectionHint,
+        val body: String,
+        val score: Double
+    )
+
+    private fun lookupUnidexEnglStrings(
+        term: String,
+        maxTermLength: Int = 40,
+        limit: Int = DEFAULT_ENGL_EXPANSION_LIMIT
+    ): List<String> {
+        val clean = term.trim().lowercase()
+        if (clean.length < 2 || clean.length > maxTermLength || limit <= 0) return emptyList()
+        return try {
+            val db = dbManager.getUnidexDb()
+            db.useQuery(
+                """
+                SELECT lower(engl) AS e, max(weight) AS mw
+                FROM query
+                WHERE engl IS NOT NULL
+                  AND length(engl) <= 60
+                  AND lower(engl) != ?
+                  AND (disp = ? OR (disp >= ? AND disp < ?))
+                GROUP BY e
+                ORDER BY mw DESC
+                LIMIT ?
+                """.trimIndent(),
+                bind = { stmt ->
+                    stmt.bindText(1, clean)
+                    stmt.bindText(2, clean)
+                    stmt.bindText(3, "$clean (")
+                    stmt.bindText(4, "$clean )")
+                    stmt.bindLong(5, limit.toLong())
+                }
+            ) { stmt -> stmt.getText(0) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun lookupUnidexEnglExpansions(token: String): List<List<String>> {
+        if (token.length < 2 || token.length > 10) return emptyList()
+        return lookupUnidexEnglStrings(token, maxTermLength = 10, limit = 4).mapNotNull { engl ->
+            engl.split(NON_ALNUM_REGEX).filter { it.length >= 2 }.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun expandedTokenAlternatives(
+        token: String,
+        rules: ReplacRules,
+        cache: MutableMap<String, List<List<String>>>
+    ): List<List<String>> {
+        val clean = token.lowercase().trim()
+        cache[clean]?.let { return it }
+        val alts = mutableListOf(listOf(clean))
+        rules.synonyms[clean]?.let { syn ->
+            val synWords = syn.split(NON_ALNUM_REGEX).filter { it.length >= 2 }
+            if (synWords.isNotEmpty()) alts.add(synWords)
+        }
+        alts.addAll(lookupUnidexEnglExpansions(clean))
+        val distinct = alts.distinct()
+        cache[clean] = distinct
+        return distinct
+    }
+
+    private fun buildTopicScopedMatchExpr(
+        tokens: List<String>,
+        rules: ReplacRules,
+        expansionCache: MutableMap<String, List<List<String>>>,
+        useOr: Boolean,
+        maxTerms: Int
+    ): String {
+        val cleanTerms = tokens.flatMap { raw ->
+            raw.lowercase()
+                .split(NON_ALNUM_REGEX)
+                .filter { it.length >= 2 || (it.length == 1 && it[0].isDigit()) }
+        }.distinct().take(maxTerms)
+        if (cleanTerms.isEmpty()) return ""
+
+        val clauses = cleanTerms.map { term ->
+            val alts = expandedTokenAlternatives(term, rules, expansionCache)
+            if (alts.size == 1) {
+                "\"${alts.first().first()}\""
+            } else {
+                val renderedAlts = alts.map { words ->
+                    if (words.size == 1) "\"${words.first()}\""
+                    else "(" + words.joinToString(" AND ") { "\"$it\"" } + ")"
+                }
+                "(" + renderedAlts.joinToString(" OR ") + ")"
+            }
+        }
+        val joiner = if (useOr) " OR " else " AND "
+        return clauses.joinToString(joiner)
+    }
+
+    private fun queryTopicScopedSections(
+        ftsDb: SQLiteConnection,
+        topicId: String,
+        matchExpr: String,
+        limit: Int
+    ): List<TopicScopedSectionCandidate> {
+        if (limit <= 0) return emptyList()
+        val sql = """
+            SELECT
+                d.section_id,
+                d.topic_title,
+                d.heading,
+                snippet(clinref_fts, 2, '', '', '…', 18) AS snip,
+                d.body,
+                bm25(clinref_fts, 0.0, 4.0, 3.0) AS score
+            FROM clinref_fts
+            JOIN fts_docs d ON d.id = clinref_fts.rowid
+            WHERE d.kind = 1
+              AND d.entity_id = ?
+              AND d.section_id IS NOT NULL
+              AND clinref_fts MATCH ?
+            ORDER BY score ASC
+            LIMIT ?
+        """.trimIndent()
+        return try {
+            ftsDb.useQuery(
+                sql,
+                bind = { stmt ->
+                    stmt.bindText(1, topicId)
+                    stmt.bindText(2, matchExpr)
+                    stmt.bindLong(3, limit.toLong())
+                }
+            ) { stmt ->
+                TopicScopedSectionCandidate(
+                    hint = MatchedSectionHint(
+                        topicId = topicId,
+                        topicTitle = stmt.getText(1),
+                        sectionId = stmt.getText(0),
+                        heading = stmt.getText(2),
+                        snippet = stmt.getText(3).trim()
+                    ),
+                    body = stmt.getText(4),
+                    score = stmt.getDouble(5)
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     private fun searchFtsWithAndFallback(
         tokens: List<String>,
         preference: String,
@@ -597,10 +1046,12 @@ class SearchDao(
         kindsOverride: String? = null,
         highlightMatches: Boolean = false
     ): FtsExecutionResult {
+        if (limit <= 0) return FtsExecutionResult(emptyList(), matchedAllTokens = false)
         val andQuery = buildFts5MatchQuery(tokens, useOr = false)
         if (andQuery.isEmpty()) return FtsExecutionResult(emptyList(), matchedAllTokens = false)
 
         val andHits = executeFts5Query(andQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches, queryTokens = tokens)
+            .map { it.copy(fromAndQuery = true) }
         if (andHits.size >= FTS_MIN_AND_HITS || tokens.size <= 1) {
             return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
         }
@@ -610,6 +1061,7 @@ class SearchDao(
             return FtsExecutionResult(andHits, matchedAllTokens = andHits.isNotEmpty())
         }
         val orHits = executeFts5Query(orQuery, preference, includeMedia, includeSnippets, limit, kindsOverride, highlightMatches, queryTokens = tokens)
+            .map { it.copy(fromAndQuery = false) }
         val merged = (andHits + orHits)
             .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
             .take(limit)
@@ -621,7 +1073,7 @@ class SearchDao(
             raw.lowercase()
                 .split(NON_ALNUM_REGEX)
                 .filter { it.length >= 2 || (it.length == 1 && it[0].isDigit()) }
-        }.distinct().take(8)
+        }.distinct().take(FTS_MAX_TERMS)
         if (cleanTerms.isEmpty()) return ""
         val joiner = if (useOr) " OR " else " AND "
         return cleanTerms.joinToString(joiner) { term -> "\"$term\"" }
@@ -637,6 +1089,7 @@ class SearchDao(
         highlightMatches: Boolean = false,
         queryTokens: List<String> = emptyList()
     ): List<FtsSearchHit> {
+        if (limit <= 0) return emptyList()
         val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
         val kindsClause = kindsOverride ?: if (includeMedia) "d.kind IN (1, 2, 3, 4)" else "d.kind IN (1, 2, 3)"
         val audienceClause = when (preference.uppercase()) {
@@ -870,7 +1323,7 @@ class SearchDao(
 
         var i = 4
         var rank = 0
-        while (i < hexString.length) {
+        while (i < hexString.length && topicIds.size < UNIDEX_MAX_BLOB_HITS) {
             val chunk = hexString.substring(i, minOf(i + 8, hexString.length))
             if (chunk.length < 8) break
             try {

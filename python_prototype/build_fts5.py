@@ -30,20 +30,27 @@ import zstandard
 # Lexidrug appendix tables filtered as boilerplate across ClinRef
 EXCLUDED_GRAPHIC_IDS = {"57469", "116421"}
 
-# Outline / heading names that carry author/bibliography boilerplate rather than clinical content
+# Outline / heading names that carry author/bibliography/patient-handout boilerplate rather than clinical content
 SKIP_SECTION_TITLES = {
     "references",
     "literature review",
-    "disclosures",
     "contributor disclosures",
+    "author and editor disclosures",
     "author",
     "authors",
+    "contributors",
     "section editor",
     "section editors",
     "deputy editor",
     "deputy editors",
     "acknowledgment",
     "acknowledgments",
+    "society guideline links",
+    "society guidelines links",
+    "information for patients",
+    "information for patients and families",
+    "patient information",
+    "topic outline",
 }
 
 TAG_EVENT_RE = re.compile(
@@ -56,7 +63,10 @@ LEGACY_HYPHEN_RE = re.compile(r"""<span[^>]*class=["']legacyTopicViewHyphen["'][
 STRIP_TAGS_RE = re.compile(r"<[^>]*>")
 LEADING_BULLET_RE = re.compile(r"^[-–—•●\s]+")
 
-NON_TEXT_BLOCKS_RE = re.compile(r"<(?:script|style|noscript|iframe|svg)\b[^>]*>.*?</(?:script|style|noscript|iframe|svg)>", re.IGNORECASE | re.DOTALL)
+NON_TEXT_BLOCKS_RE = re.compile(r"<(?:script|style|noscript|iframe|svg)\b[^>]*>.*?</(?:script|style|noscript|iframe|svg)>|<!--.*?-->", re.IGNORECASE | re.DOTALL)
+GRAPHIC_TTL_RE = re.compile(r"""<div\b[^>]*class=["'][^"']*\bttl\b[^"']*["'][^>]*>.*?</div>""", re.IGNORECASE | re.DOTALL)
+GRAPHIC_FTR_RE = re.compile(r"""<div\b[^>]*class=["'][^"']*\bgraphic_ftr\b[^"']*["'][^>]*>.*?</div>""", re.IGNORECASE | re.DOTALL)
+GRAPHIC_VERSION_TAIL_RE = re.compile(r"\bGraphic\s+\d+\s+Version\s+\d+(?:\.\d+)?\b", re.IGNORECASE)
 SDI_TABLES_RE = re.compile(r"""<(?:td|div|p)\b[^>]*(?:id=["']sdi\d+["']|class=["'][^"']*sdiTable[^"']*["'])[^>]*>.*?</(?:td|div|p)>""", re.IGNORECASE | re.DOTALL)
 REF_HEADER_RE = re.compile(r"""<\w+\s+[^>]*id=["']references["'][^>]*>""", re.IGNORECASE)
 TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
@@ -82,23 +92,40 @@ def clean_plain_text(raw_html: str) -> str:
 
 
 def clean_table_text(raw_html: str) -> str:
-    """Flatten HTML table rows into pipe-delimited lines so cell pairs stay co-located."""
+    """Flatten HTML table rows into pipe-delimited lines and retain table legends/footnotes."""
     if not raw_html:
         return ""
     s = NON_TEXT_BLOCKS_RE.sub(" ", raw_html)
     rows = []
-    for tr_m in TR_RE.findAll(s) if hasattr(TR_RE, "findAll") else TR_RE.finditer(s):
+    for tr_m in TR_RE.finditer(s):
         row_html = tr_m.group(1)
         cells = [
-            WHITESPACE_RE.sub(" ", html_lib.unescape(STRIP_TAGS_RE.sub(" ", c_m.group(1)))).strip()
+            WHITESPACE_RE.sub(" ", CITATION_BRACKETS_RE.sub("", html_lib.unescape(STRIP_TAGS_RE.sub(" ", c_m.group(1))))).strip()
             for c_m in CELL_RE.finditer(row_html)
         ]
         cells = [c for c in cells if c]
         if cells:
             rows.append(" | ".join(cells))
+    outside_html = TR_RE.sub(" ", s)
+    outside_html = GRAPHIC_TTL_RE.sub(" ", outside_html)
+    outside_html = GRAPHIC_FTR_RE.sub(" ", outside_html)
+    outside_text = GRAPHIC_VERSION_TAIL_RE.sub("", clean_plain_text(outside_html)).strip()
+    outside_text = WHITESPACE_RE.sub(" ", outside_text).strip()
     if rows:
-        return "\n".join(rows)
-    return clean_plain_text(s)
+        table_body = "\n".join(rows)
+        return f"{table_body}\n{outside_text}".strip() if outside_text else table_body
+    return outside_text or clean_plain_text(s)
+
+
+def clean_graphic_media_body(raw_html: str, alt_text: str = "") -> str:
+    """Extract clinical legend/footnote body for non-table graphics without duplicating title/version."""
+    cleaned_html = NON_TEXT_BLOCKS_RE.sub(" ", raw_html or "")
+    cleaned_html = GRAPHIC_TTL_RE.sub(" ", cleaned_html)
+    cleaned_html = GRAPHIC_FTR_RE.sub(" ", cleaned_html)
+    caption = GRAPHIC_VERSION_TAIL_RE.sub("", clean_plain_text(cleaned_html))
+    caption = WHITESPACE_RE.sub(" ", caption).strip()
+    parts = [p.strip() for p in (alt_text, caption) if p and p.strip()]
+    return " ".join(parts).strip()
 
 
 def parse_outline_with_breadcrumbs(outline_html: str) -> list[tuple[str, str, str]]:
@@ -154,6 +181,16 @@ def parse_outline_with_breadcrumbs(outline_html: str) -> list[tuple[str, str, st
     return out
 
 
+def _is_boilerplate_heading(title: str, breadcrumb: str) -> bool:
+    low_title = title.lower().strip()
+    root = breadcrumb.split(">")[0].strip().lower()
+    if root == "disclosures":
+        return True
+    if low_title in SKIP_SECTION_TITLES:
+        return True
+    return any(part.strip().lower() in SKIP_SECTION_TITLES for part in breadcrumb.split(">"))
+
+
 def slice_sections_linear(body_html: str, sections: list[tuple[str, str, str]]) -> list[tuple[str, str, str, str]]:
     """Slice bodyHtml linearly between consecutive outline anchors to avoid parent-child duplication.
 
@@ -182,7 +219,7 @@ def slice_sections_linear(body_html: str, sections: list[tuple[str, str, str]]) 
 
     results: list[tuple[str, str, str, str]] = []
     for idx, (start_pos, sid, title, breadcrumb) in enumerate(ordered_anchors):
-        if title.lower().strip() in SKIP_SECTION_TITLES:
+        if _is_boilerplate_heading(title, breadcrumb):
             continue
         end_pos = ordered_anchors[idx + 1][0] if idx + 1 < len(ordered_anchors) else body_limit
         if end_pos <= start_pos:
@@ -405,8 +442,14 @@ def build_fts5_database(
 
         gi = data.get("graphicInfo") or {}
         g_subtype = (gi.get("subtype") or "graphic_unknown").strip()
-        title = WHITESPACE_RE.sub(" ", html_lib.unescape(STRIP_TAGS_RE.sub("", gi.get("title") or gi.get("displayName") or gid))).strip()
-        display_name = WHITESPACE_RE.sub(" ", (gi.get("displayName") or "")).strip()
+        title = WHITESPACE_RE.sub(
+            " ",
+            CITATION_BRACKETS_RE.sub("", html_lib.unescape(STRIP_TAGS_RE.sub("", gi.get("title") or gi.get("displayName") or gid))),
+        ).strip()
+        display_name = WHITESPACE_RE.sub(
+            " ",
+            CITATION_BRACKETS_RE.sub("", html_lib.unescape(STRIP_TAGS_RE.sub("", gi.get("displayName") or ""))),
+        ).strip()
         heading = display_name if display_name and display_name.lower() != title.lower() else title
 
         if g_subtype == "graphic_table":
@@ -420,8 +463,7 @@ def build_fts5_database(
             stats["tables_indexed"] += 1
         else:
             alt_text = WHITESPACE_RE.sub(" ", (gi.get("altText") or "")).strip()
-            caption = clean_plain_text(data.get("imageHtml") or "")
-            clean_body = " ".join(part for part in (alt_text, caption) if part).strip()
+            clean_body = clean_graphic_media_body(data.get("imageHtml") or "", alt_text=alt_text)
             if not title and not clean_body:
                 continue
             stored_body = "" if contentless else clean_body

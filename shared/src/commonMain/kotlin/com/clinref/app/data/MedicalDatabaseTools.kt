@@ -7,13 +7,15 @@ import com.clinref.app.repository.SearchRepository
 import com.clinref.app.repository.SearchRepositoryOutcome
 // Maximum sections returned per getTopicSectionsText call; extras land in omittedSections
 internal const val MAX_SECTIONS_PER_CALL = 20
+private const val MAX_PARENT_LEAD_IN_CHARS = 2000
+private const val MIN_PARENT_LEAD_IN_PROSE_CHARS = 20
 
-// SearchTopics result budget: hits returned, wider rerank pool, refine terms offered, and auto-refine retries.
-internal const val DEFAULT_SEARCH_RESULTS = 8
+// SearchTopics result budgets: OFF-mode default (12), post-rerank Stage-1 budget (8), wider rerank pool (25), and refine caps.
+internal const val DEFAULT_SEARCH_RESULTS = 12
+internal const val RERANK_SEARCH_RESULTS = 8
 internal const val RERANK_SEARCH_POOL_SIZE = 25
 private const val MAX_REFINE_SUGGESTIONS = 20
 private const val MAX_PROACTIVE_REFINE_SUGGESTIONS = 8
-private const val MAX_REFINE_RETRIES = 5
 
 class MedicalDatabaseTools(
     private val searchRepository: SearchRepository,
@@ -76,10 +78,7 @@ class MedicalDatabaseTools(
         )
 
         // Precompiled heading replacement regexes
-        private val SPAN_H1_REGEX = Regex("""<span\s+[^>]*class=["']h1["'][^>]*>(.*?)</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        private val SPAN_H2_REGEX = Regex("""<span\s+[^>]*class=["']h2["'][^>]*>(.*?)</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        private val SPAN_H3_REGEX = Regex("""<span\s+[^>]*class=["']h3["'][^>]*>(.*?)</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        private val SPAN_H4_6_REGEX = Regex("""<span\s+[^>]*class=["']h[4-6]["'][^>]*>(.*?)</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val SPAN_HEADING_REGEX = Regex("""<span\s+[^>]*class=["']h([1-6])["'][^>]*>(.*?)</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val HEADING_END_MARK_REGEX = Regex("""<span\s+[^>]*class=["']headingEndMark["'][^>]*>.*?</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val FALLBACK_H1_REGEX = Regex("""</?h1\b[^>]*>""", RegexOption.IGNORE_CASE)
         private val FALLBACK_H2_REGEX = Regex("""</?h2\b[^>]*>""", RegexOption.IGNORE_CASE)
@@ -188,6 +187,22 @@ class MedicalDatabaseTools(
     fun searchTopics(query: String): SearchTopicsResponse =
         searchTopics(query, DEFAULT_SEARCH_RESULTS)
 
+    fun searchTopicSectionsFts(
+        topicId: String,
+        question: String,
+        searchQuery: String = "",
+        limit: Int = 8
+    ): List<MatchedSectionHint> = try {
+        searchRepository.searchTopicSectionsFts(
+            topicId = topicId,
+            question = question,
+            searchQuery = searchQuery,
+            limit = limit
+        )
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     fun searchTopics(query: String, maxResults: Int): SearchTopicsResponse {
         val cleanQuery = query.trim()
         val effectiveLimit = maxResults.coerceAtLeast(1)
@@ -249,25 +264,8 @@ class MedicalDatabaseTools(
             )
         }
 
-        // No direct hit: consult the typeahead vocabulary once, then retry its best terms.
+        // No direct hit: surface refine_with suggestions from the typeahead vocabulary without blind auto-redirects.
         val suggestions = searchRepository.getSuggestions(cleanQuery).distinct().take(MAX_REFINE_SUGGESTIONS)
-        for (suggestion in suggestions.take(MAX_REFINE_RETRIES)) {
-            val retryRaw = resolveSearchOutcome(suggestion)
-            val retry = formatSearchResults(retryRaw.results).take(effectiveLimit)
-            if (retry.isNotEmpty()) {
-                return SearchTopicsResponse(
-                    query = suggestion,
-                    results = retry,
-                    refine_with = suggestions.filter { it != suggestion },
-                    message = "Auto-refined from '$cleanQuery' to '$suggestion'.",
-                    autoRefined = true,
-                    refinedQuery = suggestion,
-                    matchType = "auto_refined",
-                    matchedSections = retryRaw.matchedSections,
-                    matchedTables = retryRaw.matchedTables
-                )
-            }
-        }
 
         return SearchTopicsResponse(
             query = cleanQuery,
@@ -289,9 +287,9 @@ class MedicalDatabaseTools(
         limit: Int
     ): List<String> {
         val raw = mutableListOf<String>()
-        raw.addAll(searchRepository.getSuggestions(query))
+        raw.addAll(searchRepository.getSuggestions(query, limit))
         for (token in droppedTokens) {
-            raw.addAll(searchRepository.getSuggestions(token).take(5))
+            raw.addAll(searchRepository.getSuggestions(token, 5))
         }
         return raw
             .map { it.trim() }
@@ -336,7 +334,7 @@ class MedicalDatabaseTools(
             ?: return TopicOverviewResponse(topicId = cleanTopicId, error = "Topic not found: $cleanTopicId")
 
         val title = contentTitle(content, cleanTopicId)
-        val topicType = content.topicType.ifEmpty { if (content.outlineHtml.isBlank()) "calc" else "medical" }
+        val topicType = content.topicType.ifEmpty { "medical" }
 
         if (topicType == "calc") {
             val calcMarkdown = htmlToMarkdown(content.bodyHtml) { tid ->
@@ -380,7 +378,7 @@ class MedicalDatabaseTools(
         val idToTitle = sections.associate { it.id to it.title }
 
         val cleanUpper = sectionIds.map { it.trim().uppercase() }
-        val isCalc = content.topicType == "calc" || content.outlineHtml.isBlank()
+        val isCalc = content.topicType == "calc"
         if (idToTitle.isEmpty() || isCalc || cleanUpper.contains("FULL") || cleanUpper.contains("ALL")) {
             val markdown = htmlToMarkdown(content.bodyHtml)
             val header = if (isCalc) "=== Calculator: $topicTitle ===" else "=== Section: FULL ==="
@@ -421,7 +419,7 @@ class MedicalDatabaseTools(
                     val matchedById = idToTitle.keys.firstOrNull { it.equals(clean, ignoreCase = true) }
                     // Try title match (strip leading bullet/dash prefixes both sides — LLMs echo bullets that
                     // parseOutlineTitle already stripped from the outline; includes • and ● bullets)
-                    val matchedByTitle = idToTitle.entries.firstOrNull { (id, title) ->
+                    val matchedByTitle = idToTitle.entries.firstOrNull { (_, title) ->
                         title.equals(clean, ignoreCase = true) ||
                         title.trim()
                             .replace(LEADING_BULLET_OR_DASH_REGEX, "")
@@ -455,10 +453,12 @@ class MedicalDatabaseTools(
         val sortedValidIds = validIds.sortedBy { outlineOrderMap[it.uppercase()] ?: Int.MAX_VALUE }
         val subsumedMap = findSubsumedSections(sortedValidIds, sections)
 
+        val sectionsById = sections.associateBy { it.id }
         val sectionsMd = mutableListOf<String>()
         val sectionTitles = mutableMapOf<String, String>()
         val omittedSections = mutableListOf<String>()
         val successfullyExtractedIds = mutableSetOf<String>()
+        val emittedLeadInIds = mutableSetOf<String>()
         var extractedContentCount = 0
 
         for (sectionId in sortedValidIds) {
@@ -481,7 +481,20 @@ class MedicalDatabaseTools(
                 val secMarkdown = if (sectionHtml != null) {
                     successfullyExtractedIds.add(sectionId)
                     extractedContentCount++
-                    htmlToMarkdown(sectionHtml)
+                    val bodyMd = htmlToMarkdown(sectionHtml)
+                    val leadInBlock = extractParentLeadInBlock(
+                        bodyHtml = content.bodyHtml,
+                        outlineSections = sections,
+                        sectionsById = sectionsById,
+                        sectionId = sectionId,
+                        successfullyExtractedIds = successfullyExtractedIds,
+                        emittedLeadInIds = emittedLeadInIds
+                    )
+                    if (leadInBlock.isNotEmpty()) {
+                        "$leadInBlock\n\n$bodyMd"
+                    } else {
+                        bodyMd
+                    }
                 } else {
                     "Section not found."
                 }
@@ -601,10 +614,7 @@ class MedicalDatabaseTools(
 
         var depth = 0
         var inSrButton = false
-        val parents = mutableMapOf<Int, String>()
-
-        val rawSections = mutableListOf<ParsedSection>()
-        val rawSectionIsSr = mutableListOf<Boolean>()
+        val rawEntries = mutableListOf<Pair<ParsedSection, Boolean>>()
 
         for (m in TAG_EVENT_REGEX.findAll(outlineHtml)) {
             val token = m.groupValues[1]
@@ -621,22 +631,25 @@ class MedicalDatabaseTools(
 
                     val sid = sectionMatch.groupValues[1]
                     val level = maxOf(1, depth)
-                    val parentId = if (level > 1) parents[level - 1] else null
-                    parents[level] = sid
-                    rawSections.add(ParsedSection(id = sid, title = cleanTitle, level = level, parentId = parentId))
-                    rawSectionIsSr.add(inSrButton)
+                    rawEntries.add(ParsedSection(id = sid, title = cleanTitle, level = level) to inSrButton)
                 }
             }
         }
 
         // A section rendered both in-flow and as an sr-button shortcut keeps the in-flow entry.
-        val nonSrIds = rawSections.filterIndexed { idx, _ -> !rawSectionIsSr[idx] }.map { it.id }.toSet()
+        // Assign parentId only after deduplicating so sr-button shortcuts cannot corrupt parent links,
+        // and prune deeper levels whenever a shallower section starts.
+        val nonSrIds = rawEntries.filter { !it.second }.map { it.first.id }.toSet()
         val sections = mutableListOf<ParsedSection>()
         val seenSectionIds = mutableSetOf<String>()
-        for (i in rawSections.indices) {
-            val sec = rawSections[i]
-            if (rawSectionIsSr[i] && sec.id in nonSrIds) continue
-            if (seenSectionIds.add(sec.id)) sections.add(sec)
+        val parents = mutableMapOf<Int, String>()
+        for ((sec, isSr) in rawEntries) {
+            if (isSr && sec.id in nonSrIds) continue
+            if (!seenSectionIds.add(sec.id)) continue
+            val parentId = if (sec.level > 1) parents[sec.level - 1] else null
+            parents.keys.removeAll { it >= sec.level }
+            parents[sec.level] = sec.id
+            sections.add(sec.copy(parentId = parentId))
         }
         return sections
     }
@@ -649,10 +662,83 @@ class MedicalDatabaseTools(
         )
     }
 
+    private fun extractParentLeadInBlock(
+        bodyHtml: String,
+        outlineSections: List<ParsedSection>,
+        sectionsById: Map<String, ParsedSection>,
+        sectionId: String,
+        successfullyExtractedIds: Set<String>,
+        emittedLeadInIds: MutableSet<String>
+    ): String {
+        val current = sectionsById[sectionId] ?: return ""
+        if (current.level < 2) return ""
+
+        // Walk ALL ancestors top-down through H1 (e.g. H4 -> H1, H2, H3)
+        val ancestors = mutableListOf<ParsedSection>()
+        val visited = HashSet<String>()
+        var pid = current.parentId
+        while (!pid.isNullOrBlank() && visited.add(pid)) {
+            val anc = sectionsById[pid] ?: break
+            ancestors.add(anc)
+            if (anc.level <= 1) break
+            pid = anc.parentId
+        }
+        if (ancestors.isEmpty()) return ""
+        ancestors.reverse()
+
+        val blocks = mutableListOf<String>()
+        val emptyPathTitles = mutableListOf<String>()
+        fun flushEmptyPath() {
+            if (emptyPathTitles.isNotEmpty()) {
+                blocks.add("[Parent section: ${emptyPathTitles.joinToString(" > ")}]")
+                emptyPathTitles.clear()
+            }
+        }
+
+        for (anc in ancestors) {
+            if (anc.id.isBlank() || anc.id in successfullyExtractedIds || !emittedLeadInIds.add(anc.id)) continue
+            val title = anc.title.trim()
+            val leadHtml = extractSectionHtml(bodyHtml, outlineSections, anc.id, leadInOnly = true)
+            val cleaned = if (leadHtml != null) {
+                stripHeadingPrefix(htmlToMarkdown(leadHtml).trim(), title)
+            } else {
+                ""
+            }
+            if (cleaned.count { it.isLetterOrDigit() } < MIN_PARENT_LEAD_IN_PROSE_CHARS) {
+                if (title.isNotEmpty()) emptyPathTitles.add(title)
+                continue
+            }
+            flushEmptyPath()
+            val bounded = if (cleaned.length > MAX_PARENT_LEAD_IN_CHARS) {
+                val slice = cleaned.take(MAX_PARENT_LEAD_IN_CHARS)
+                val lastSpace = slice.lastIndexOf(' ')
+                (if (lastSpace > MAX_PARENT_LEAD_IN_CHARS / 2) slice.substring(0, lastSpace) else slice).trimEnd() + "…"
+            } else {
+                cleaned
+            }
+            blocks.add("[Parent context — $title]:\n$bounded")
+        }
+        flushEmptyPath()
+        return blocks.joinToString("\n\n")
+    }
+
+    private fun stripHeadingPrefix(markdown: String, title: String): String {
+        var text = markdown.trim()
+        if (text.startsWith("#")) {
+            text = text.replaceFirst(Regex("""^#{1,6}\s*"""), "").trimStart()
+        }
+        val cleanTitle = title.trim()
+        if (cleanTitle.isNotEmpty() && text.startsWith(cleanTitle, ignoreCase = true)) {
+            text = text.substring(cleanTitle.length).trimStart { it == ' ' || it == ':' || it == '-' || it == '—' || it == '–' || it == '\n' || it == '\r' }
+        }
+        return text.trim()
+    }
+
     private fun extractSectionHtml(
         bodyHtml: String,
         outlineSections: List<ParsedSection>,
-        sectionId: String
+        sectionId: String,
+        leadInOnly: Boolean = false
     ): String? {
         val escapedId = Regex.escape(sectionId)
         val startTagRegex = Regex("""<\w+\s+[^>]*id=["']${escapedId}["'][^>]*>""", setOf(RegexOption.IGNORE_CASE))
@@ -672,11 +758,12 @@ class MedicalDatabaseTools(
         }
 
         // Slicing logic: Scan subsequent sections until the next section of level <= targetLevel
+        // (or until the very first subsequent outline section when leadInOnly == true).
         var nextMatchIdx = -1
         if (currentIndex != -1 && currentIndex < outlineSections.size - 1) {
             for (nextIdx in (currentIndex + 1) until outlineSections.size) {
                 val nextSec = outlineSections[nextIdx]
-                if (nextSec.level <= targetLevel) {
+                if (leadInOnly || nextSec.level <= targetLevel) {
                     val nextEscapedId = Regex.escape(nextSec.id)
                     val nextStartTagRegex = Regex("""<\w+\s+[^>]*id=["']${nextEscapedId}["'][^>]*>""", setOf(RegexOption.IGNORE_CASE))
                     val nextMatch = nextStartTagRegex.find(bodyHtml, startIndex = startMatch.range.last + 1)
@@ -709,11 +796,11 @@ class MedicalDatabaseTools(
         // Strip huge client-side lookup tables in calculators (e.g., zip code arrays)
         s = SDI_LOOKUP_TABLES_REGEX.replace(s, "")
 
-        // Convert UpToDate heading anchors to markdown headers
-        s = s.replace(SPAN_H1_REGEX, "\n\n## $1\n\n")
-        s = s.replace(SPAN_H2_REGEX, "\n\n### $1\n\n")
-        s = s.replace(SPAN_H3_REGEX, "\n\n#### $1\n\n")
-        s = s.replace(SPAN_H4_6_REGEX, "\n\n##### $1\n\n")
+        // Convert UpToDate heading anchors to natural markdown heading levels (h1 -> #, h2 -> ##, ...)
+        s = SPAN_HEADING_REGEX.replace(s) { match ->
+            val level = match.groupValues[1].toIntOrNull()?.coerceIn(1, 6) ?: 1
+            "\n\n${"#".repeat(level)} ${match.groupValues[2]}\n\n"
+        }
         s = s.replace(HEADING_END_MARK_REGEX, " ")
 
         // Standard headings fallback

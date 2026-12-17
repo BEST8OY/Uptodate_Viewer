@@ -394,4 +394,175 @@ class SearchDaoTest {
             ftsDb.close()
         }
     }
+
+    @Test
+    fun `matchedSections excludes OR-fallback noise and searchTopicSectionsFts ranks inside-topic sections with shorthand`() {
+        val ftsDb = createInMemoryFtsDb()
+        try {
+            insertTopic("1031", "Atrial fibrillation in adults: Use of oral anticoagulants")
+            insertFtsDoc(
+                ftsDb, 1L, 1, "1031", "H1", "medical_review",
+                "Atrial fibrillation in adults: Use of oral anticoagulants",
+                "INTRODUCTION",
+                "Most patients with atrial fibrillation should receive long-term anticoagulation."
+            )
+            insertFtsDoc(
+                ftsDb, 2L, 1, "1031", "H3984411832", "medical_review",
+                "Atrial fibrillation in adults: Use of oral anticoagulants",
+                "SPECIFIC PATIENT GROUPS > Chronic kidney disease > Choice of anticoagulant > Stage G4 or G5",
+                "In patients with atrial fibrillation and chronic kidney disease stage G4 or G5, apixaban dosing requires caution."
+            )
+            insertFtsDoc(
+                ftsDb, 3L, 1, "1031", "H9999", "medical_review",
+                "Atrial fibrillation in adults: Use of oral anticoagulants",
+                "INVESTIGATIONAL AGENTS",
+                "Factor XIa inhibitors are investigational."
+            )
+
+            val dbManager = mockk<DatabaseManager>(relaxed = true)
+            every { dbManager.getUnidexDb() } returns unidexDb
+            every { dbManager.getAssetsDb() } returns assetsDb
+            every { dbManager.hasFtsDb() } returns true
+            every { dbManager.getFtsDbOrNull() } returns ftsDb
+            val dao = SearchDao(dbManager)
+
+            // DB-driven unidex query.engl acronym expansion ("pe" -> "pulmonary embolism" / "preeclampsia") without hardcoded maps
+            unidexDb.useExecute(
+                "INSERT INTO query (nqid, disp, hide, engl, d1, d2, d3, weight) VALUES (99, 'pe', 'T', 'pulmonary embolism', 'p', 'pe', 'pe', 10)"
+            )
+            unidexDb.useExecute(
+                "INSERT INTO query (nqid, disp, hide, engl, d1, d2, d3, weight) VALUES (100, 'pe (preeclampsia)', NULL, 'preeclampsia', 'p', 'pe', 'pe ', 30008)"
+            )
+            insertTopic("8265", "Acute pulmonary embolism in adults")
+            insertFtsDoc(
+                ftsDb, 4L, 1, "8265", "H8265", "medical_review",
+                "Acute pulmonary embolism in adults",
+                "INITIAL TREATMENT > Anticoagulation",
+                "Prompt anticoagulation is indicated for acute pulmonary embolism in most patients."
+            )
+
+            // Query where AND fails ("apixaban" + "nonexistent_term_xyz"): OR hits must NOT enter matchedSections
+            val noisySearch = dao.searchTopicsDetailed("apixaban nonexistent_term_xyz")
+            assertTrue(noisySearch.matchedSections.isEmpty())
+
+            // Topic-scoped FTS with Tier 1 searchQuery + question token overlap finds H3984411832
+            val scoped = dao.searchTopicSectionsFts(
+                topicId = "1031",
+                question = "68yo man with afib and ckd stage g4, apixaban dose?",
+                searchQuery = "apixaban"
+            )
+            assertTrue(scoped.isNotEmpty())
+            assertEquals("H3984411832", scoped.first().sectionId)
+            assertTrue(scoped.none { it.sectionId == "H9999" })
+
+            // Topic-scoped Tier 2 FTS expands "pe" via unidex query.engl even with empty searchQuery
+            val englScoped = dao.searchTopicSectionsFts(
+                topicId = "8265",
+                question = "acute pe anticoagulation",
+                searchQuery = ""
+            )
+            assertTrue(englScoped.isNotEmpty())
+            assertEquals("H8265", englScoped.first().sectionId)
+        } finally {
+            ftsDb.close()
+        }
+    }
+
+    @Test
+    fun `unidex multi-word replac, query engl global normalization, suggestions fallback, and indexed anchor lookup`() {
+        insertReplac("M", "abd pain", "abdominal pain")
+        insertReplac("=", "blood-stream infection", "bacteremia")
+        insertTopic("201", "Evaluation of abdominal pain in adults")
+        insertTopic("202", "Clinical approach to bacteremia")
+        insertTopic("203", "Desloratadine: Drug information")
+        insertQuery(201, "abdominal pain", weight = 8347, topicIds = listOf(201))
+        insertQuery(202, "bacteremia management", weight = 4100, topicIds = listOf(202))
+        insertQuery(203, "desloratadine dosing", weight = 900, topicIds = listOf(203))
+        insertQuery(204, "desloratadine", weight = 5000, topicIds = listOf(203))
+        unidexDb.useExecute(
+            "INSERT INTO query (nqid, disp, hide, engl, d1, d2, d3, weight) VALUES (205, 'aerius', 'T', 'desloratadine', 'a', 'ae', 'aer', 10)"
+        )
+
+        val freshDao = SearchDao(mockk<DatabaseManager>(relaxed = true).also { mgr ->
+            every { mgr.getUnidexDb() } returns unidexDb
+            every { mgr.getAssetsDb() } returns assetsDb
+        })
+
+        // 1. Multi-word misspelling M ("abd pain" -> "abdominal pain") in search & suggestions
+        val abdSearch = freshDao.searchTopicsDetailed("abd pain")
+        assertEquals(SearchDao.SearchMatchType.NORMALIZED, abdSearch.matchType)
+        assertEquals("abdominal pain", abdSearch.effectiveQuery)
+        assertEquals(listOf("201"), abdSearch.results.map { it["topic_id"] })
+        assertTrue(freshDao.getSuggestions("abd pain").contains("abdominal pain"))
+
+        // 2. Multi-word synonym = ("blood-stream infection" -> "bacteremia") inside a longer query
+        val bsSearch = freshDao.searchTopicsDetailed("blood-stream infection management")
+        assertEquals(SearchDao.SearchMatchType.NORMALIZED, bsSearch.matchType)
+        assertEquals("bacteremia management", bsSearch.effectiveQuery)
+        assertEquals(listOf("202"), bsSearch.results.map { it["topic_id"] })
+
+        // 3. query.engl alias normalization ("aerius dosing" -> "desloratadine dosing")
+        val englSearch = freshDao.searchTopicsDetailed("aerius dosing")
+        assertEquals(SearchDao.SearchMatchType.NORMALIZED, englSearch.matchType)
+        assertEquals("desloratadine dosing", englSearch.effectiveQuery)
+        assertEquals(listOf("203"), englSearch.results.map { it["topic_id"] })
+
+        // 4. getSuggestions falls back to query.engl when hide='T' hides the raw prefix
+        unidexDb.useExecute(
+            "INSERT INTO query (nqid, disp, hide, engl, d1, d2, d3, weight) VALUES (206, 'xbrand', 'T', 'ibuprofen', 'x', 'xb', 'xbr', 10)"
+        )
+        assertTrue(freshDao.getSuggestions("xbrand").contains("ibuprofen"))
+
+        // 5. Indexed findQueriesByAnchor (1-char d1, 2-char d2, >= 3-char d3) rescues dropped modifiers
+        val anchorRes = freshDao.searchTopicsDetailed("addison xyzunknown")
+        assertEquals(SearchDao.SearchMatchType.ANCHOR_FALLBACK, anchorRes.matchType)
+        assertEquals(listOf("103"), anchorRes.results.map { it["topic_id"] })
+
+        unidexDb.useExecute("INSERT INTO query (nqid, disp, d1, d2, d3, weight) VALUES (207, 'q', 'q', '', '', 500)")
+        unidexDb.useExecute("INSERT INTO query_topic (nqid, pref, topic_hits) VALUES (207, 'X', X'0001000000c9')")
+        unidexDb.useExecute("INSERT INTO query (nqid, disp, d1, d2, d3, weight) VALUES (208, 'zx', 'z', 'zx', '', 500)")
+        unidexDb.useExecute("INSERT INTO query_topic (nqid, pref, topic_hits) VALUES (208, 'X', X'0001000000ca')")
+        val anchor1 = freshDao.searchTopicsDetailed("q xyzunknown")
+        assertEquals(SearchDao.SearchMatchType.ANCHOR_FALLBACK, anchor1.matchType)
+        assertEquals(listOf("201"), anchor1.results.map { it["topic_id"] })
+        val anchor2 = freshDao.searchTopicsDetailed("zx xyzunknown")
+        assertEquals(SearchDao.SearchMatchType.ANCHOR_FALLBACK, anchor2.matchType)
+        assertEquals(listOf("202"), anchor2.results.map { it["topic_id"] })
+
+        // 6. Tier-1 saturation does not starve Tier-2 question matches + stems (dosing/dose) & punctuation cleanup
+        val satFtsDb = createInMemoryFtsDb()
+        try {
+            insertFtsDoc(satFtsDb, 10L, 1, "201", "H_GEN1", "medical_review", "Pain", "OVERVIEW", "Abdominal pain general overview one.")
+            insertFtsDoc(satFtsDb, 11L, 1, "201", "H_GEN2", "medical_review", "Pain", "ETIOLOGY", "Abdominal pain general etiology two.")
+            insertFtsDoc(
+                satFtsDb,
+                12L,
+                1,
+                "201",
+                "H_SPEC",
+                "medical_review",
+                "Pain",
+                "MEDICATION DOSING > Renal disease",
+                "Adjust dose carefully in chronic kidney disease."
+            )
+            val satDao = SearchDao(mockk<DatabaseManager>(relaxed = true).also { mgr ->
+                every { mgr.getUnidexDb() } returns unidexDb
+                every { mgr.getAssetsDb() } returns assetsDb
+                every { mgr.hasFtsDb() } returns true
+                every { mgr.getFtsDbOrNull() } returns satFtsDb
+            })
+            val nonStarved = satDao.searchTopicSectionsFts(
+                topicId = "201",
+                question = "dosing in renal disease? (kidney)",
+                searchQuery = "abdominal pain",
+                limit = 2
+            )
+            assertEquals("H_SPEC", nonStarved.firstOrNull()?.sectionId)
+            assertTrue(satDao.searchFts("abdominal", limit = 0).isEmpty())
+            assertTrue(satDao.searchFts("abdominal", limit = -1).isEmpty())
+            assertTrue(satDao.searchTopicSectionsFts("201", "dosing", limit = -1).isEmpty())
+        } finally {
+            satFtsDb.close()
+        }
+    }
 }

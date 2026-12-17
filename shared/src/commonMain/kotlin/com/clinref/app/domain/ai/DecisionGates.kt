@@ -46,6 +46,7 @@ data class DecisionConfig(
         const val DEFAULT_TABLE_THRESHOLD = 1.7
         const val DEFAULT_TOPIC_THRESHOLD = 1.5
         const val DEFAULT_TOP_K_SECTIONS = 8
+        const val DEFAULT_MAX_OVERFLOW_SECTIONS = 12
         const val DEFAULT_TOP_K_TABLES = 4
         const val DEFAULT_TOP_K_TOPICS = 5
         const val DEFAULT_SEARCH_DRUG_THRESHOLD = 0.70
@@ -90,6 +91,7 @@ data class OverviewRerankResult(
     val recommendedSectionIds: List<String> = emptyList(),
     val recommendedGraphicIds: List<String> = emptyList(),
     val recommendedRelatedTopics: List<RankedItem> = emptyList(),
+    val overflowSectionIds: List<RankedItem> = emptyList(),
     val needsDrugMonograph: Boolean = false,
     val drugMonographProb: Double = 0.0,
     val needsAdditionalSource: Boolean = false,
@@ -125,18 +127,145 @@ object DecisionGates {
 
     private val BOILERPLATE_SECTION_TITLES = setOf(
         "references",
-        "society guideline links",
-        "information for patients",
-        "patient information",
-        "topic outline",
-        "contributors",
+        "literature review",
+        "contributor disclosures",
         "author and editor disclosures",
-        "disclosures"
+        "author",
+        "authors",
+        "contributors",
+        "section editor",
+        "section editors",
+        "deputy editor",
+        "deputy editors",
+        "acknowledgment",
+        "acknowledgments",
+        "society guideline links",
+        "society guidelines links",
+        "information for patients",
+        "information for patients and families",
+        "patient information",
+        "topic outline"
     )
 
-    fun isBoilerplateSection(title: String): Boolean {
+    fun isBoilerplateSection(title: String, level: Int = 1): Boolean {
         val clean = title.trim().lowercase()
+        if (clean == "disclosures" && level == 1) return true
         return clean in BOILERPLATE_SECTION_TITLES
+    }
+
+    /**
+     * Builds full ancestor breadcrumb paths (`H1 > H2 > H3 > ...`) for every section ID,
+     * with cycle protection.
+     */
+    fun normalizeTopicId(rawTopicId: String?): String {
+        val trimmed = rawTopicId?.trim().orEmpty()
+        val stripped = trimmed.removePrefix("Topic-").removePrefix("topic-")
+        return if (stripped.isNotEmpty() && stripped.all { it.isDigit() }) stripped else trimmed
+    }
+
+    fun buildSectionBreadcrumbs(sections: List<OutlineSectionItem>): Map<String, String> {
+        val byId = sections.filter { it.id.isNotBlank() }.associateBy { it.id }
+        val out = LinkedHashMap<String, String>(byId.size)
+        for (sec in sections) {
+            if (sec.id.isBlank()) continue
+            val parts = ArrayList<String>(4)
+            val visited = HashSet<String>(6)
+            var cur: OutlineSectionItem? = sec
+            while (cur != null && visited.add(cur.id)) {
+                val t = cur.title.trim()
+                if (t.isNotEmpty()) parts.add(t)
+                cur = cur.parentId?.let { byId[it] }
+            }
+            out[sec.id] = parts.asReversed().joinToString(" > ").ifEmpty { sec.title.trim() }
+        }
+        return out
+    }
+
+    /**
+     * Computes all nested descendant IDs (`level > sec.level` up to next `level <= sec.level`)
+     * for each section ID in outline order.
+     */
+    fun computeDescendantsMap(sections: List<OutlineSectionItem>): Map<String, List<OutlineSectionItem>> {
+        val out = LinkedHashMap<String, List<OutlineSectionItem>>(sections.size)
+        for (i in sections.indices) {
+            val sec = sections[i]
+            if (sec.id.isBlank()) continue
+            val desc = mutableListOf<OutlineSectionItem>()
+            for (j in (i + 1) until sections.size) {
+                val next = sections[j]
+                if (next.level <= sec.level) break
+                if (next.id.isNotBlank()) desc.add(next)
+            }
+            out[sec.id] = desc
+        }
+        return out
+    }
+
+    fun computeDescendantCounts(sections: List<OutlineSectionItem>): Map<String, Int> =
+        computeDescendantsMap(sections).mapValues { (_, list) -> list.size }
+
+    data class SectionFtsMaps(
+        val directSnippets: Map<String, String>,
+        val descendantNotes: Map<String, Pair<String, String>>,
+        val digestLines: List<String>
+    )
+
+    /**
+     * Maps FTS5 section hits onto both exact section IDs and their H2/H1 ancestors so
+     * empty parent headings still receive subsection FTS evidence.
+     */
+    fun buildSectionFtsMaps(
+        topicId: String,
+        sections: List<OutlineSectionItem>,
+        matchedSections: List<MatchedSectionHint>
+    ): SectionFtsMaps {
+        val normTopicId = normalizeTopicId(topicId)
+        val byId = sections.filter { it.id.isNotBlank() }.associateBy { it.id }
+        val direct = LinkedHashMap<String, String>()
+        val descendantNotes = LinkedHashMap<String, Pair<String, String>>()
+        val digestLines = mutableListOf<String>()
+
+        for (sec in matchedSections) {
+            if (normalizeTopicId(sec.topicId) != normTopicId || sec.sectionId.isBlank()) continue
+            if (direct.containsKey(sec.sectionId)) continue
+            val matchedItem = byId[sec.sectionId]
+            if (matchedItem != null && isBoilerplateSection(matchedItem.title, matchedItem.level)) continue
+
+            val snip = clipSnippetHint(sec.snippet, maxChars = 110)
+            direct[sec.sectionId] = snip
+            if (digestLines.size < 5) {
+                val snipNote = if (snip.isNotEmpty()) ": \"$snip\"" else ""
+                digestLines.add("- section [${sec.sectionId}] ${sec.heading}$snipNote")
+            }
+
+            // Roll L3+ (or any child) FTS match up to ancestor H2/H1 sections
+            val leafTitle = matchedItem?.title?.takeIf { it.isNotBlank() }
+                ?: sec.heading.substringAfterLast('>').trim()
+            var pId = matchedItem?.parentId
+            val visited = HashSet<String>(6)
+            while (pId != null && visited.add(pId)) {
+                val parent = byId[pId] ?: break
+                descendantNotes.putIfAbsent(parent.id, leafTitle to snip)
+                pId = parent.parentId
+            }
+        }
+        return SectionFtsMaps(direct, descendantNotes, digestLines)
+    }
+
+    private fun formatSectionFtsHint(
+        sectionId: String,
+        ftsMaps: SectionFtsMaps
+    ): String {
+        val direct = ftsMaps.directSnippets[sectionId]
+        if (direct != null) {
+            return if (direct.isNotEmpty()) " [FTS match: \"$direct\"]" else " [FTS match]"
+        }
+        val first = ftsMaps.descendantNotes[sectionId] ?: return ""
+        return if (first.second.isNotEmpty()) {
+            " [FTS match in '${first.first}': \"${first.second}\"]"
+        } else {
+            " [FTS match in '${first.first}']"
+        }
     }
 
     fun isSummaryAndRecommendationsTitle(title: String): Boolean {
@@ -152,38 +281,41 @@ object DecisionGates {
      */
     fun filterSubsumedSections(
         candidateSectionIds: List<String>,
-        allSections: List<OutlineSectionItem>
+        allSections: List<OutlineSectionItem>,
+        precomputedDescendants: Map<String, List<OutlineSectionItem>>? = null
     ): List<String> {
         if (candidateSectionIds.size <= 1) return candidateSectionIds
+        val levelDescendants = precomputedDescendants ?: computeDescendantsMap(allSections)
         val parentMap = allSections.associate { it.id to it.parentId }
-        val descendantsMap = mutableMapOf<String, MutableSet<String>>()
+        val descendantsIdsByParent = HashMap<String, MutableSet<String>>(allSections.size)
+        for ((pid, items) in levelDescendants) {
+            if (items.isNotEmpty()) {
+                descendantsIdsByParent.getOrPut(pid) { HashSet() }.addAll(items.map { it.id })
+            }
+        }
         for (sec in allSections) {
+            if (sec.id.isBlank()) continue
             var p = sec.parentId
-            while (p != null) {
-                descendantsMap.getOrPut(p) { mutableSetOf() }.add(sec.id)
+            val seen = HashSet<String>(6)
+            while (p != null && seen.add(p)) {
+                descendantsIdsByParent.getOrPut(p) { HashSet() }.add(sec.id)
                 p = parentMap[p]
+            }
+        }
+        val ancestorsIdsByChild = HashMap<String, MutableSet<String>>(allSections.size)
+        for ((pid, children) in descendantsIdsByParent) {
+            for (cid in children) {
+                ancestorsIdsByChild.getOrPut(cid) { HashSet() }.add(pid)
             }
         }
 
         val result = mutableListOf<String>()
-        val resultSet = mutableSetOf<String>()
-
+        val resultSet = HashSet<String>(candidateSectionIds.size)
         for (sid in candidateSectionIds) {
-            var hasAncestor = false
-            var p = parentMap[sid]
-            while (p != null) {
-                if (p in resultSet) {
-                    hasAncestor = true
-                    break
-                }
-                p = parentMap[p]
-            }
-            if (hasAncestor) continue
-
-            val descendants = descendantsMap[sid]
-            val hasDescendant = descendants != null && descendants.any { it in resultSet }
-            if (hasDescendant) continue
-
+            val ancestors = ancestorsIdsByChild[sid]
+            if (ancestors != null && ancestors.any { it in resultSet }) continue
+            val descendants = descendantsIdsByParent[sid]
+            if (descendants != null && descendants.any { it in resultSet }) continue
             result.add(sid)
             resultSet.add(sid)
         }
@@ -362,7 +494,7 @@ object DecisionGates {
         }
 
         val sectionsToScore = overview.sections
-            .filter { it.id.isNotBlank() && !isBoilerplateSection(it.title) }
+            .filter { it.id.isNotBlank() && !isBoilerplateSection(it.title, it.level) }
             .take(DecisionConfig.MAX_OUTLINE_SECTIONS_TO_SCORE)
         val tableGraphicsToScore = overview.graphics
             .filter { it.id.isNotBlank() && it.isTable }
@@ -395,26 +527,15 @@ object DecisionGates {
             "\n\nSummary and Recommendations:\n$cleanSummary"
         } else ""
 
+        val normTopicId = normalizeTopicId(overview.topicId)
         val overviewGraphicIds = tableGraphicsToScore.mapTo(HashSet()) { it.id }
-        val ftsSectionSnippets = HashMap<String, String>()
+        val ftsMaps = buildSectionFtsMaps(overview.topicId, overview.sections, matchedSections)
         val ftsTableSnippets = HashMap<String, String>()
-        val ftsMatchLines = mutableListOf<String>()
-        var ftsSectionLines = 0
-        for (sec in matchedSections) {
-            if (sec.topicId != overview.topicId || sec.sectionId.isBlank()) continue
-            if (ftsSectionSnippets.containsKey(sec.sectionId)) continue
-            val snip = clipSnippetHint(sec.snippet, maxChars = 110)
-            ftsSectionSnippets[sec.sectionId] = snip
-            if (ftsSectionLines < 5) {
-                val snipNote = if (snip.isNotEmpty()) ": \"$snip\"" else ""
-                ftsMatchLines.add("- section [${sec.sectionId}] ${sec.heading}$snipNote")
-                ftsSectionLines++
-            }
-        }
+        val ftsMatchLines = ftsMaps.digestLines.toMutableList()
         var ftsTableLines = 0
         for (tbl in matchedTables) {
             if (tbl.graphicId.isBlank()) continue
-            if (tbl.parentTopicId != overview.topicId && tbl.graphicId !in overviewGraphicIds) continue
+            if (normalizeTopicId(tbl.parentTopicId) != normTopicId && tbl.graphicId !in overviewGraphicIds) continue
             if (ftsTableSnippets.containsKey(tbl.graphicId)) continue
             val snip = clipSnippetHint(tbl.snippet, maxChars = 110)
             ftsTableSnippets[tbl.graphicId] = snip
@@ -462,16 +583,13 @@ object DecisionGates {
             falseDescription = "No — this topic's sections and tables cover the full inquiry."
         )
 
-        val sectionTitlesById = overview.sections.associateBy({ it.id }, { it.title })
+        val breadcrumbs = buildSectionBreadcrumbs(overview.sections)
         val secKeyToItem = ArrayList<Pair<String, OutlineSectionItem>>(sectionsToScore.size)
         sectionsToScore.forEachIndexed { idx, sec ->
             val key = uniqueKey(questions, "sec_${idx}_${sec.id}", "sec", idx)
             secKeyToItem.add(key to sec)
-            val parentTitle = sec.parentId?.let { sectionTitlesById[it] }?.takeIf { it.isNotBlank() }
-            val hierarchicalLabel = if (parentTitle != null) "$parentTitle > ${sec.title}" else sec.title
-            val ftsHint = ftsSectionSnippets[sec.id]?.let { snip ->
-                if (snip.isNotEmpty()) " [FTS match: \"$snip\"]" else " [FTS match]"
-            }.orEmpty()
+            val hierarchicalLabel = breadcrumbs[sec.id] ?: sec.title
+            val ftsHint = formatSectionFtsHint(sec.id, ftsMaps)
             questions[key] = scoreQuestion(
                 instructions = "Relevance of section '$hierarchicalLabel'$ftsHint to answering QUESTION.",
                 criteria = RELEVANCE_RUBRIC
@@ -526,32 +644,113 @@ object DecisionGates {
         val rankedGraphics = extractRankedItems(gfxKeyToItem, batch, kind = "table") { it.id to it.title }
         val rankedRelated = extractRankedItems(relKeyToItem, batch, kind = "related_topic") { it.id to it.title }
 
-        // Prevent H1 parent bloat: if any descendant of an H1 section also passed the score threshold,
-        // penalize the broad ancestor so the specific child subsection is preferred during subsumption filtering.
+        // Leaf-first parent penalty:
+        // - Always penalize H1 ancestors when any H2+ descendant passes threshold.
+        // - Penalize H2/L3 parents whenever any descendant passes threshold so only the exact qualifying
+        //   leaf subsections are fetched (ancestor H1/H2 context is injected automatically by getTopicSectionsText),
+        //   unless >= 75% of direct children pass sectionScoreThreshold.
         val sectionLevelMap = overview.sections.associate { it.id to it.level }
-        val parentMap = overview.sections.associate { it.id to it.parentId }
-        val ancestorsWithQualifyingDescendants = mutableSetOf<String>()
+        val descendantsMap = computeDescendantsMap(overview.sections)
+        val directChildrenMap = overview.sections
+            .filter { it.id.isNotBlank() && !it.parentId.isNullOrBlank() }
+            .groupBy { it.parentId!! }
+        val scoreById = rankedSections.associate { it.id to it.score }
+
+        val penalizedParents = HashSet<String>()
+        val retainedParents = HashSet<String>()
+
         for (sec in rankedSections) {
-            var p = parentMap[sec.id]
-            while (p != null) {
-                if (sec.score >= config.sectionScoreThreshold) {
-                    ancestorsWithQualifyingDescendants.add(p)
-                }
-                p = parentMap[p]
+            if (sec.score < config.sectionScoreThreshold) continue
+            val descendants = descendantsMap[sec.id].orEmpty()
+            if (descendants.isEmpty()) continue
+            val descScores = descendants.mapNotNull { d -> scoreById[d.id]?.let { d to it } }
+            val qualifyingDesc = descScores.filter { it.second >= config.sectionScoreThreshold }
+            if (qualifyingDesc.isEmpty()) continue
+
+            val level = sectionLevelMap[sec.id] ?: 1
+            if (level == 1) {
+                penalizedParents.add(sec.id)
+                continue
+            }
+
+            val directChildren = directChildrenMap[sec.id].orEmpty().ifEmpty { descendants }
+            val directPassingCount = directChildren.count { (scoreById[it.id] ?: 0.0) >= config.sectionScoreThreshold }
+            val mostlyAllChildrenPass = directChildren.isNotEmpty() &&
+                directPassingCount * 4 >= directChildren.size * 3
+            if (mostlyAllChildrenPass) {
+                retainedParents.add(sec.id)
+            } else {
+                penalizedParents.add(sec.id)
             }
         }
 
-        val sectionsPassing = rankedSections
+        // Guard-railed all-leaf H1 roll-up: when an H1's descendants are ALL direct level-2 leaf
+        // children and >= 75% pass sectionScoreThreshold, explicitly emit the H1 once at the first
+        // child's sorted position (H1 itself need not pass; L1 has 0.0 specificity bonus vs L2 +0.20).
+        val rollupChildToH1 = HashMap<String, String>()
+        val rollupH1Ids = HashSet<String>()
+        val rollupBestChildScore = HashMap<String, Double>()
+        val rankedSectionIdSet = rankedSections.mapTo(HashSet()) { it.id }
+        for (sec in overview.sections) {
+            if (sec.level != 1 || sec.id !in rankedSectionIdSet) continue
+            val descendants = descendantsMap[sec.id].orEmpty()
+            if (descendants.isEmpty()) continue
+            val directChildren = directChildrenMap[sec.id].orEmpty()
+            if (directChildren.isEmpty() || descendants.size != directChildren.size) continue
+            val allDirectLevel2Leaves = descendants.all { desc ->
+                desc.id.isNotBlank() &&
+                    desc.level == 2 &&
+                    desc.parentId == sec.id &&
+                    descendantsMap[desc.id].orEmpty().isEmpty()
+            }
+            if (!allDirectLevel2Leaves) continue
+            val directIds = directChildren.map { it.id }.filter { it.isNotBlank() }
+            if (directIds.isEmpty() || directIds.size != directChildren.size) continue
+            val directPassingCount = directIds.count { (scoreById[it] ?: 0.0) >= config.sectionScoreThreshold }
+            if (directPassingCount * 4 >= directIds.size * 3) {
+                rollupH1Ids.add(sec.id)
+                rollupBestChildScore[sec.id] = directIds.maxOf { scoreById[it] ?: 0.0 }
+                directIds.forEach { childId -> rollupChildToH1[childId] = sec.id }
+            }
+        }
+
+        fun applyH1Rollup(sortedPassingIds: List<String>): List<String> {
+            if (rollupChildToH1.isEmpty() && rollupH1Ids.isEmpty()) return sortedPassingIds
+            val result = mutableListOf<String>()
+            val emittedH1s = HashSet<String>()
+            for (sid in sortedPassingIds) {
+                val targetH1 = rollupChildToH1[sid]
+                if (targetH1 != null) {
+                    if (emittedH1s.add(targetH1)) result.add(targetH1)
+                    continue
+                }
+                if (sid in rollupH1Ids) {
+                    if (emittedH1s.add(sid)) result.add(sid)
+                    continue
+                }
+                result.add(sid)
+            }
+            return result
+        }
+
+        val rawSectionsPassing = rankedSections
             .filter { it.score >= config.sectionScoreThreshold }
             .sortedWith(
                 compareByDescending<RankedItem> { item ->
                     val level = sectionLevelMap[item.id] ?: 1
-                    val specificityBonus = if (level > 1) 0.2 else 0.0
-                    val ancestorPenalty = if (item.id in ancestorsWithQualifyingDescendants) -0.5 else 0.0
+                    val specificityBonus = when {
+                        item.id in retainedParents -> 0.26
+                        level <= 1 -> 0.0
+                        level == 2 -> 0.20
+                        level == 3 -> 0.22
+                        else -> 0.24
+                    }
+                    val ancestorPenalty = if (item.id in penalizedParents) -1.25 else 0.0
                     item.score + specificityBonus + ancestorPenalty
                 }.thenByDescending { it.confidence }
             )
             .map { it.id }
+        val sectionsPassing = applyH1Rollup(rawSectionsPassing)
 
         val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50) {
             rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
@@ -559,21 +758,22 @@ object DecisionGates {
             null
         }
         val sectionsPassingWithoutSr = if (summaryRecItem != null) {
-            sectionsPassing.filter { it != summaryRecItem.id }
+            applyH1Rollup(rawSectionsPassing.filter { it != summaryRecItem.id })
         } else {
             sectionsPassing
         }
-        val deduplicatedPassing = filterSubsumedSections(sectionsPassingWithoutSr, overview.sections)
+        val deduplicatedPassingWithoutSr = filterSubsumedSections(sectionsPassingWithoutSr, overview.sections, descendantsMap)
+        val deduplicatedPassing = deduplicatedPassingWithoutSr
             .take(config.topKSections)
             .ifEmpty {
-                filterSubsumedSections(sectionsPassing, overview.sections).take(config.topKSections)
+                filterSubsumedSections(sectionsPassing, overview.sections, descendantsMap).take(config.topKSections)
             }
 
         val baseRecommendedSectionIds = if (deduplicatedPassing.isNotEmpty()) {
             deduplicatedPassing
         } else if (isTopicRelevant >= 0.35 && rankedSections.firstOrNull()?.let { it.score >= 1.0 && it.confidence >= 0.50 } == true) {
             val fallbackCandidates = rankedSections.take(minOf(3, rankedSections.size)).map { it.id }
-            filterSubsumedSections(fallbackCandidates, overview.sections)
+            filterSubsumedSections(fallbackCandidates, overview.sections, descendantsMap)
         } else {
             emptyList()
         }
@@ -584,7 +784,7 @@ object DecisionGates {
             summaryRecItem.id !in baseRecommendedSectionIds &&
             (summaryRecItem.score >= 0.8 || rankedSections.any { it.score >= 1.0 })
         ) {
-            filterSubsumedSections(baseRecommendedSectionIds + summaryRecItem.id, overview.sections)
+            filterSubsumedSections(baseRecommendedSectionIds + summaryRecItem.id, overview.sections, descendantsMap)
         } else {
             baseRecommendedSectionIds
         }
@@ -604,6 +804,18 @@ object DecisionGates {
             .filter { it.score >= config.topicScoreThreshold }
             .take(config.topKTopics)
 
+        val rankedSectionById = rankedSections.associateBy { it.id }
+        val overflowSectionIds = deduplicatedPassingWithoutSr
+            .drop(config.topKSections)
+            .mapNotNull { sid ->
+                rankedSectionById[sid]?.let { item ->
+                    val boostedScore = rollupBestChildScore[sid]
+                    if (boostedScore != null && boostedScore > item.score) item.copy(score = boostedScore) else item
+                }
+            }
+            .filter { !isSummaryAndRecommendationsTitle(it.title) }
+            .take(DecisionConfig.DEFAULT_MAX_OVERFLOW_SECTIONS)
+
         return OverviewRerankResult(
             topicId = overview.topicId,
             topicTitle = overview.title,
@@ -613,6 +825,7 @@ object DecisionGates {
             recommendedSectionIds = recommendedSectionIds,
             recommendedGraphicIds = recommendedGraphicIds,
             recommendedRelatedTopics = recommendedRelated,
+            overflowSectionIds = overflowSectionIds,
             needsDrugMonograph = !isDrugTopic && drugProb >= config.overviewDrugMonographThreshold,
             drugMonographProb = drugProb,
             needsAdditionalSource = additionalSourceProb >= DecisionConfig.DEFAULT_ADDITIONAL_SOURCE_THRESHOLD,
@@ -639,7 +852,8 @@ object DecisionGates {
         needsAdditionalSource: Boolean = false,
         needsTableData: Boolean = false,
         promisingRelatedSummary: String? = null,
-        prefetchedPreview: String? = null
+        prefetchedPreview: String? = null,
+        overflowByTopic: Map<String, List<RankedItem>> = emptyMap()
     ): String {
         if (!rerank.ok || (rerank.topTopics.isEmpty() && rerank.rankedTopics.isEmpty())) {
             return toolJson
@@ -707,6 +921,13 @@ object DecisionGates {
         } else if (rerank.requiresTableData) {
             hintParts.add("Structured table data likely needed.")
         }
+        val nonEmptyOverflow = overflowByTopic.filterValues { it.isNotEmpty() }
+        if (nonEmptyOverflow.isNotEmpty()) {
+            val overflowSummary = nonEmptyOverflow.entries.joinToString("; ") { (tid, items) ->
+                "$tid: ${items.joinToString(", ") { it.id }}"
+            }
+            hintParts.add("Additional relevant sections (overflowSectionIds): $overflowSummary.")
+        }
 
         val finalRequiresDrug = if (isChained && autoPrefetched && !needsDrugMonograph) {
             false
@@ -744,6 +965,25 @@ object DecisionGates {
                 put("needsRelatedTopic", needsRelatedTopic)
                 put("needsAdditionalSource", needsAdditionalSource)
                 put("needsTableData", needsTableData)
+                if (nonEmptyOverflow.isNotEmpty()) {
+                    put(
+                        "overflowSectionIds",
+                        buildJsonArray {
+                            nonEmptyOverflow.forEach { (tid, items) ->
+                                items.forEach { item ->
+                                    add(
+                                        buildJsonObject {
+                                            put("topicId", tid)
+                                            put("id", item.id)
+                                            put("title", item.title)
+                                            put("score", formatScore(item.score).toDouble())
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    )
+                }
                 if (!prefetchedPreview.isNullOrBlank()) {
                     put("prefetchedPreview", prefetchedPreview)
                 }
@@ -777,7 +1017,8 @@ object DecisionGates {
         val hasAnyRecommendation = rerank.recommendedSectionIds.isNotEmpty() ||
             rerank.recommendedGraphicIds.isNotEmpty() ||
             (needsRelatedTopic && rerank.recommendedRelatedTopics.isNotEmpty()) ||
-            rerank.needsDrugMonograph
+            rerank.needsDrugMonograph ||
+            rerank.overflowSectionIds.isNotEmpty()
         if (!hasAnyRecommendation && !autoPrefetched) {
             return toolJson
         }
@@ -795,6 +1036,11 @@ object DecisionGates {
             hintParts.add("$secPrefix: ${rerank.recommendedSectionIds.joinToString(", ")}.")
         } else if (rerank.rankedSections.isNotEmpty() && rerank.rankedSections.all { it.score < 1.0 }) {
             hintParts.add("All sections in this topic scored low relevance (<1.0); check relatedTopics or refine searchTopics.")
+        }
+        if (rerank.overflowSectionIds.isNotEmpty()) {
+            hintParts.add(
+                "Additional relevant sections (overflowSectionIds): ${rerank.overflowSectionIds.joinToString(", ") { it.id }}."
+            )
         }
         if (rerank.recommendedGraphicIds.isNotEmpty()) {
             val gfxPrefix = if (autoPrefetched) {
@@ -851,8 +1097,23 @@ object DecisionGates {
                     }
                 }
             )
+            put(
+                "overflowSectionIds",
+                buildJsonArray {
+                    rerank.overflowSectionIds.forEach { item ->
+                        add(
+                            buildJsonObject {
+                                put("id", item.id)
+                                put("title", item.title)
+                                put("score", formatScore(item.score).toDouble())
+                            }
+                        )
+                    }
+                }
+            )
             put("needsDrugMonograph", rerank.needsDrugMonograph)
             put("needsRelatedTopic", needsRelatedTopic)
+            put("needsAdditionalSource", rerank.needsAdditionalSource)
             if (autoPrefetched) {
                 put("autoPrefetched", true)
                 prefetchedSectionsMarkdown?.let { put("prefetchedSectionsMarkdown", it) }
@@ -870,6 +1131,7 @@ object DecisionGates {
             val sectionsArr = obj["sections"] as? kotlinx.serialization.json.JsonArray
             if (sectionsArr != null && sectionsArr.size > 15) {
                 val keptSectionIds = rerank.recommendedSectionIds.toSet() +
+                    rerank.overflowSectionIds.map { it.id }.toSet() +
                     rerank.rankedSections.filter { it.score >= 1.0 }.map { it.id }.toSet()
                 if (keptSectionIds.isNotEmpty()) {
                     val prunedArr = buildJsonArray {
@@ -896,6 +1158,72 @@ object DecisionGates {
         }
 
         return encodeWithRerank(baseObj, rerankObj, json)
+    }
+
+    /**
+     * Enriches `getTopicOverview` JSON for `DecisionMode.OFF` so the Stage-1 LLM receives
+     * boilerplate-free outlines, full breadcrumbs, descendant counts, and topic-scoped FTS5 hints.
+     */
+    fun enrichOverviewForOffMode(
+        toolJson: String,
+        overview: TopicOverviewResponse,
+        matchedSections: List<MatchedSectionHint> = emptyList(),
+        json: Json = AiJsonUtils.json
+    ): String {
+        if (overview.topicType.equals("calc", ignoreCase = true) || overview.sections.isEmpty()) {
+            return toolJson
+        }
+        val obj = parseSuccessObject(toolJson, json) ?: return toolJson
+        val sectionsArr = obj["sections"] as? kotlinx.serialization.json.JsonArray ?: return toolJson
+
+        val descendantCounts = computeDescendantCounts(overview.sections)
+        val ftsMaps = buildSectionFtsMaps(overview.topicId, overview.sections, matchedSections)
+        val levelById = overview.sections.associate { it.id to it.level }
+        val titleById = overview.sections.associate { it.id to it.title }
+
+        val enrichedSections = buildJsonArray {
+            sectionsArr.forEach { el ->
+                val secObj = el as? JsonObject ?: return@forEach
+                val sid = secObj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val title = secObj["title"]?.jsonPrimitive?.contentOrNull ?: titleById[sid].orEmpty()
+                val level = levelById[sid] ?: 1
+                if (sid.isNotBlank() && isBoilerplateSection(title, level)) return@forEach
+
+                val descCount = descendantCounts[sid] ?: 0
+                val directSnip = ftsMaps.directSnippets[sid]
+                val childNote = ftsMaps.descendantNotes[sid]
+
+                add(
+                    buildJsonObject {
+                        secObj.forEach { (k, v) -> put(k, v) }
+                        if (descCount > 0) {
+                            put("descendantCount", descCount)
+                        }
+                        if (directSnip != null) {
+                            put("ftsMatch", directSnip.ifEmpty { "matched" })
+                        } else if (childNote != null) {
+                            val noteText = if (childNote.second.isNotEmpty()) {
+                                "in '${childNote.first}': ${childNote.second}"
+                            } else {
+                                "in '${childNote.first}'"
+                            }
+                            put("ftsMatch", noteText)
+                        }
+                    }
+                )
+            }
+        }
+
+        val updated = buildJsonObject {
+            obj.forEach { (k, v) ->
+                if (k == "sections") {
+                    put("sections", enrichedSections)
+                } else {
+                    put(k, v)
+                }
+            }
+        }
+        return json.encodeToString(JsonObject.serializer(), updated)
     }
 
     private fun <T> extractRankedItems(

@@ -54,10 +54,6 @@ data class SearchTopicsResponse(
     val results: List<SearchResultTopicItem> = emptyList(),
     val refine_with: List<String> = emptyList(),
     val message: String = "",
-    @JsonNames("auto_refined", "autoRefined")
-    val autoRefined: Boolean = false,
-    @JsonNames("refined_query", "refinedQuery")
-    val refinedQuery: String? = null,
     @JsonNames("match_type", "matchType")
     val matchType: String? = null,
     @JsonNames("dropped_tokens", "droppedTokens")

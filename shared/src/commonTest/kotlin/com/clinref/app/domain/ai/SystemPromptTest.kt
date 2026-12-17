@@ -270,4 +270,29 @@ class SystemPromptTest {
         val posMed = summary.indexOf("Atrial Fibrillation")
         assertTrue("Calculator with score 3.0 must appear before section with score 2.8", posCalc in 0 until posMed)
     }
+
+    @Test
+    fun `evidenceSummaryFrom deduplicates repeated parent lead-ins across sections`() {
+        val sharedParent = "[Parent context — Treatment]:\nDrain abscesses before starting antibiotics."
+        val secA = FetchedSection(
+            topicId = "403",
+            sectionId = "H3_1",
+            topicTitle = "Cellulitis",
+            sectionTitle = "Macrolide",
+            contentSnippet = "$sharedParent\n\nAzithromycin 500 mg daily.",
+            relevanceScore = 2.9
+        )
+        val secB = FetchedSection(
+            topicId = "403",
+            sectionId = "H3_2",
+            topicTitle = "Cellulitis",
+            sectionTitle = "Doxycycline",
+            contentSnippet = "$sharedParent\n\nDoxycycline 100 mg BID.",
+            relevanceScore = 2.7
+        )
+        val deduped = SystemPrompt.evidenceSummaryFrom(listOf(secA, secB))
+        assertEquals(1, Regex("""\[Parent context — Treatment\]""").findAll(deduped).count())
+        assertTrue(deduped.contains("Azithromycin 500 mg daily."))
+        assertTrue(deduped.contains("Doxycycline 100 mg BID."))
+    }
 }
