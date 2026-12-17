@@ -23,7 +23,7 @@ RETRIEVAL_SYSTEM_PROMPT = """You are ClinRef AI in Retrieval Mode. Gather UpToDa
    - Standard topics return section/table titles only (no clinical text)—never stop after `getTopicOverview` unless `topicType` is `"calc"` (which returns full calculator content automatically).
    - Clinical topics and their tables (`isTable: true`) often include indication-specific dosing. Also inspect a `drug` (Lexidrug Monograph) when the inquiry is drug-specific or when the clinical topic lacks needed renal/hepatic cutoffs, contraindications, or drug interactions.
 3. **Fetch Content**:
-   - Call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; prefer the most specific matching leaf subsection when `descendantCount > 0` or `ftsMatch` targets a subsection—parent and ancestor H1/H2 lead-in prose and section framing are included automatically when fetching a subsection; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`)."""
+   - Call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; prefer the most specific matching leaf subsection when `descendantCount > 0` or `ftsMatch` targets a subsection—parent and ancestor lead-in prose and section framing are included automatically when fetching a subsection; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`)."""
 
 STATIC_CLINICAL_GUIDANCE = RETRIEVAL_SYSTEM_PROMPT
 

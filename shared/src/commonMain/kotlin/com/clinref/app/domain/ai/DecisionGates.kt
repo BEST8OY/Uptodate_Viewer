@@ -154,7 +154,7 @@ object DecisionGates {
     }
 
     /**
-     * Builds full ancestor breadcrumb paths (`H1 > H2 > H3 > ...`) for every section ID,
+     * Builds full ancestor breadcrumb paths (`Level 1 > Level 2 > Level 3 > ...`) for every section ID,
      * with cycle protection.
      */
     fun normalizeTopicId(rawTopicId: String?): String {
@@ -211,7 +211,7 @@ object DecisionGates {
     )
 
     /**
-     * Maps FTS5 section hits onto both exact section IDs and their H2/H1 ancestors so
+     * Maps FTS5 section hits onto both exact section IDs and their ancestor headings so
      * empty parent headings still receive subsection FTS evidence.
      */
     fun buildSectionFtsMaps(
@@ -238,7 +238,7 @@ object DecisionGates {
                 digestLines.add("- section [${sec.sectionId}] ${sec.heading}$snipNote")
             }
 
-            // Roll L3+ (or any child) FTS match up to ancestor H2/H1 sections
+            // Roll descendant FTS match up to ancestor headings
             val leafTitle = matchedItem?.title?.takeIf { it.isNotBlank() }
                 ?: sec.heading.substringAfterLast('>').trim()
             var pId = matchedItem?.parentId
@@ -645,9 +645,9 @@ object DecisionGates {
         val rankedRelated = extractRankedItems(relKeyToItem, batch, kind = "related_topic") { it.id to it.title }
 
         // Leaf-first parent penalty:
-        // - Always penalize H1 ancestors when any H2+ descendant passes threshold.
-        // - Penalize H2/L3 parents whenever any descendant passes threshold so only the exact qualifying
-        //   leaf subsections are fetched (ancestor H1/H2 context is injected automatically by getTopicSectionsText),
+        // - Always penalize root (level 1) ancestors when any descendant passes threshold.
+        // - Penalize level 2+ parents whenever any descendant passes threshold so only the exact qualifying
+        //   leaf subsections are fetched (ancestor lead-in context is injected automatically by getTopicSectionsText),
         //   unless >= 75% of direct children pass sectionScoreThreshold.
         val sectionLevelMap = overview.sections.associate { it.id to it.level }
         val descendantsMap = computeDescendantsMap(overview.sections)
@@ -684,9 +684,9 @@ object DecisionGates {
             }
         }
 
-        // Guard-railed all-leaf H1 roll-up: when an H1's descendants are ALL direct level-2 leaf
-        // children and >= 75% pass sectionScoreThreshold, explicitly emit the H1 once at the first
-        // child's sorted position (H1 itself need not pass; L1 has 0.0 specificity bonus vs L2 +0.20).
+        // Guard-railed all-leaf level-1 roll-up: when a level-1 section's descendants are ALL direct level-2
+        // leaf children and >= 75% pass sectionScoreThreshold, explicitly emit the level-1 parent once at
+        // the first child's sorted position (it need not pass alone; level 1 has 0.0 specificity bonus vs level 2 +0.20).
         val rollupChildToH1 = HashMap<String, String>()
         val rollupH1Ids = HashSet<String>()
         val rollupBestChildScore = HashMap<String, Double>()

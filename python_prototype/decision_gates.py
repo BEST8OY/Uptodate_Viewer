@@ -73,7 +73,7 @@ def is_boilerplate_section(title: str, level: int = 1) -> bool:
 
 
 def build_section_breadcrumbs(sections: list[dict[str, Any]]) -> dict[str, str]:
-    """Build full ancestor breadcrumb paths (`H1 > H2 > ...`) for every section ID."""
+    """Build full ancestor breadcrumb paths (`Level 1 > Level 2 > ...`) for every section ID."""
     by_id = {str(s.get("id")): s for s in sections if s.get("id")}
     out: dict[str, str] = {}
     for sec in sections:
@@ -134,7 +134,7 @@ def build_section_fts_maps(
     sections: list[dict[str, Any]],
     matched_sections: Optional[list[dict[str, Any]]],
 ) -> tuple[dict[str, str], dict[str, tuple[str, str]], list[str]]:
-    """Map FTS5 section hits onto exact section IDs and ancestor H2/H1 headings."""
+    """Map FTS5 section hits onto exact section IDs and ancestor headings."""
     norm_topic_id = _norm_topic_id(topic_id)
     by_id = {str(s.get("id")): s for s in sections if s.get("id")}
     direct: dict[str, str] = {}
@@ -781,8 +781,8 @@ def rank_overview_items(
     qualifying_sections.sort(key=_sec_sort_key, reverse=True)
     sections_passing = [item.id for item in qualifying_sections]
 
-    # Guard-railed all-leaf H1 roll-up: when >=75% of an H1's direct H2 leaf
-    # children pass threshold, roll the children up to the H1 parent.
+    # Guard-railed all-leaf level-1 roll-up: when >=75% of a level-1 section's direct
+    # level-2 leaf children pass threshold, roll the children up to the level-1 parent.
     rollup_child_to_parent: dict[str, str] = {}
     rollup_parent_ids: set[str] = set()
     rollup_best_child_score: dict[str, float] = {}

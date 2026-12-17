@@ -673,7 +673,7 @@ class MedicalDatabaseTools(
         val current = sectionsById[sectionId] ?: return ""
         if (current.level < 2) return ""
 
-        // Walk ALL ancestors top-down through H1 (e.g. H4 -> H1, H2, H3)
+        // Walk ALL ancestors top-down from level 1 (e.g. level 4 -> level 1, level 2, level 3)
         val ancestors = mutableListOf<ParsedSection>()
         val visited = HashSet<String>()
         var pid = current.parentId
