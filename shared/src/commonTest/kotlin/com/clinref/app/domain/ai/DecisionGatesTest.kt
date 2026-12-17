@@ -1141,7 +1141,8 @@ class DecisionGatesTest {
         // 4 leaf children, 2 passing (50%) -> no roll-up, keep passing children
         assertEquals(listOf("H2_1", "H2_2"), rankCase(4, 2))
 
-        // Nested grandchildren guard: H1 -> H2 -> H3 leaves must NOT collapse to H1
+        // Nested grandchildren guard: H1 -> H2_MID -> H3 leaves must NOT collapse to H1
+        // (H2_MID itself rolls up its 2 direct H3 leaves into 1 slot, leaving H1 uncollapsed).
         val nestedOverview = TopicOverviewResponse(
             topicId = "Topic-NestedGuard",
             title = "Nested",
@@ -1182,7 +1183,86 @@ class DecisionGatesTest {
             overview = nestedOverview
         )
         assertFalse(nestedRes.recommendedSectionIds.contains("H1"))
-        assertEquals(listOf("H3_A", "H3_B"), nestedRes.recommendedSectionIds)
+        assertEquals(listOf("H2_MID"), nestedRes.recommendedSectionIds)
+    }
+
+    @Test
+    fun `rankOverviewItems rolls up level 3 multi-leaf group like Other micronutrients into 1 slot without collapsing level 2`() = runTest {
+        val overview = TopicOverviewResponse(
+            topicId = "453",
+            title = "Nutrition in pregnancy",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H_REQ", "DIETARY REQUIREMENTS", level = 1),
+                OutlineSectionItem("H_FAT", "Fat", level = 3, parentId = "H_REQ"),
+                OutlineSectionItem("H_MIC", "Micronutrients", level = 2, parentId = "H_REQ"),
+                OutlineSectionItem("H_OVW", "Overview", level = 3, parentId = "H_MIC"),
+                OutlineSectionItem("H_MM", "Multiple-micronutrient supplements", level = 3, parentId = "H_MIC"),
+                OutlineSectionItem("H_FE", "Iron", level = 3, parentId = "H_MIC"),
+                OutlineSectionItem("H_CA", "Calcium and vitamin D", level = 3, parentId = "H_MIC"),
+                OutlineSectionItem("H_FOL", "Folate/folic acid", level = 3, parentId = "H_MIC"),
+                OutlineSectionItem("H_OTH", "Other micronutrients", level = 3, parentId = "H_MIC"),
+                OutlineSectionItem("H_CHO", "Choline", level = 4, parentId = "H_OTH"),
+                OutlineSectionItem("H_ZN", "Zinc", level = 4, parentId = "H_OTH"),
+                OutlineSectionItem("H_IOD", "Iodine", level = 4, parentId = "H_OTH"),
+                OutlineSectionItem("H_B12", "Vitamin B12", level = 4, parentId = "H_OTH"),
+                OutlineSectionItem("H_VITA", "Vitamin A", level = 4, parentId = "H_OTH"),
+                OutlineSectionItem("H_SPEC", "SPECIAL POPULATIONS", level = 1),
+                OutlineSectionItem("H_SR", "SUMMARY AND RECOMMENDATIONS", level = 1)
+            )
+        )
+        val scoresBySuffix = mapOf(
+            "H_REQ" to 2.0,
+            "H_MIC" to 1.9,
+            "H_FOL" to 2.95,
+            "H_CA" to 2.90,
+            "H_FE" to 2.85,
+            "H_IOD" to 2.80,
+            "H_MM" to 2.75,
+            "H_CHO" to 2.70,
+            "H_FAT" to 2.65,
+            "H_B12" to 2.60,
+            "H_OVW" to 2.40,
+            "H_VITA" to 2.30,
+            "H_ZN" to 2.20,
+            "H_SPEC" to 2.10,
+            "H_OTH" to 1.10, // Generic parent scores below threshold directly
+            "H_SR" to 2.50
+        )
+        val transport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k == "is_topic_relevant" ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.95); put("confidence", 0.95) })
+                        k in setOf("needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.2); put("confidence", 0.9) })
+                        else -> {
+                            val sc = scoresBySuffix.entries.firstOrNull { (id, _) -> k.endsWith("_$id") }?.value ?: 0.3
+                            put(k, buildJsonObject { put("type", "score"); put("score", sc); put("confidence", 0.9) })
+                        }
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+
+        val res = DecisionGates.rankOverviewItems(
+            client = DecisionClient(transport),
+            question = "Complete nutrition requirements in pregnancy?",
+            patientProfileText = "",
+            overview = overview
+        )
+
+        assertTrue(res.ok)
+        assertEquals(
+            listOf("H_FOL", "H_CA", "H_FE", "H_OTH", "H_MM", "H_FAT", "H_OVW", "H_SPEC", "H_SR"),
+            res.recommendedSectionIds
+        )
+        assertTrue(res.overflowSectionIds.isEmpty())
+        assertFalse(res.recommendedSectionIds.contains("H_MIC"))
+        assertFalse(res.recommendedSectionIds.contains("H_REQ"))
     }
 
     @Test

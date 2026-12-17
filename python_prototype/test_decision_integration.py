@@ -1279,6 +1279,70 @@ def test_rank_overview_h1_rollup_skips_nested_grandchildren():
     assert set(res.recommended_section_ids) == {"H2_B", "H2_A"}
 
 
+def test_rank_overview_level3_multi_leaf_rollup_topic_453():
+    sections = [
+        {"id": "H_REQ", "title": "DIETARY REQUIREMENTS", "level": 1},
+        {"id": "H_FAT", "title": "Fat", "level": 3, "parentId": "H_REQ"},
+        {"id": "H_MIC", "title": "Micronutrients", "level": 2, "parentId": "H_REQ"},
+        {"id": "H_OVW", "title": "Overview", "level": 3, "parentId": "H_MIC"},
+        {"id": "H_MM", "title": "Multiple-micronutrient supplements", "level": 3, "parentId": "H_MIC"},
+        {"id": "H_FE", "title": "Iron", "level": 3, "parentId": "H_MIC"},
+        {"id": "H_CA", "title": "Calcium and vitamin D", "level": 3, "parentId": "H_MIC"},
+        {"id": "H_FOL", "title": "Folate/folic acid", "level": 3, "parentId": "H_MIC"},
+        {"id": "H_OTH", "title": "Other micronutrients", "level": 3, "parentId": "H_MIC"},
+        {"id": "H_CHO", "title": "Choline", "level": 4, "parentId": "H_OTH"},
+        {"id": "H_ZN", "title": "Zinc", "level": 4, "parentId": "H_OTH"},
+        {"id": "H_IOD", "title": "Iodine", "level": 4, "parentId": "H_OTH"},
+        {"id": "H_B12", "title": "Vitamin B12", "level": 4, "parentId": "H_OTH"},
+        {"id": "H_VITA", "title": "Vitamin A", "level": 4, "parentId": "H_OTH"},
+        {"id": "H_SPEC", "title": "SPECIAL POPULATIONS", "level": 1},
+        {"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1},
+    ]
+    scores = {
+        "H_REQ": 2.0,
+        "H_MIC": 1.9,
+        "H_FOL": 2.95,
+        "H_CA": 2.90,
+        "H_FE": 2.85,
+        "H_IOD": 2.80,
+        "H_MM": 2.75,
+        "H_CHO": 2.70,
+        "H_FAT": 2.65,
+        "H_B12": 2.60,
+        "H_OVW": 2.40,
+        "H_VITA": 2.30,
+        "H_ZN": 2.20,
+        "H_SPEC": 2.10,
+        "H_OTH": 1.10,
+        "H_SR": 2.50,
+    }
+    res = rank_overview_items(
+        DecisionClient(sdk_client=FakeSdkClient(_overview_score_handler(scores))),
+        "Complete nutrition requirements in pregnancy?",
+        topic_id="453",
+        topic_title="Nutrition in pregnancy",
+        topic_type="medical",
+        sections=sections,
+        graphics=[],
+        related_topics=[],
+    )
+    assert res.ok
+    assert res.recommended_section_ids == [
+        "H_FOL",
+        "H_CA",
+        "H_FE",
+        "H_OTH",
+        "H_MM",
+        "H_FAT",
+        "H_OVW",
+        "H_SPEC",
+        "H_SR",
+    ]
+    assert res.overflow_section_ids == []
+    assert "H_MIC" not in res.recommended_section_ids
+    assert "H_REQ" not in res.recommended_section_ids
+
+
 def test_rank_overview_overflow_section_ids_excludes_summary_beyond_top_k():
     sections = [{"id": f"H{i}", "title": f"Body {i}", "level": 1} for i in range(1, 12)]
     sections.append({"id": "H_SR", "title": "SUMMARY AND RECOMMENDATIONS", "level": 1})

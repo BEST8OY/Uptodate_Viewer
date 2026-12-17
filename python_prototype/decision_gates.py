@@ -781,16 +781,22 @@ def rank_overview_items(
     qualifying_sections.sort(key=_sec_sort_key, reverse=True)
     sections_passing = [item.id for item in qualifying_sections]
 
-    # Guard-railed all-leaf level-1 roll-up: when >=75% of a level-1 section's direct
-    # level-2 leaf children pass threshold, roll the children up to the level-1 parent.
+    # Guard-railed all-leaf parent roll-up: when any multi-child parent (level >= 1) has
+    # descendants that are ALL direct leaf children (level == parent_level + 1, count >= 2)
+    # and >= 75% pass threshold, emit the parent once at the highest child's sorted position.
     rollup_child_to_parent: dict[str, str] = {}
     rollup_parent_ids: set[str] = set()
     rollup_best_child_score: dict[str, float] = {}
+    section_title_map = {str(s.get("id")): str(s.get("title") or "") for s in sections if s.get("id")}
     for sid in score_by_id:
-        if section_level_map.get(sid, 1) != 1:
+        parent_level = section_level_map.get(sid, 1)
+        if parent_level < 1 or is_summary_and_recommendations_title(section_title_map.get(sid, "")):
             continue
         descendants = descendants_map.get(sid) or []
         if not descendants:
+            continue
+        direct_children = direct_children_map.get(sid) or []
+        if len(direct_children) < 2 or len(descendants) != len(direct_children):
             continue
         direct_ids: list[str] = []
         all_direct_leaf_children = True
@@ -800,14 +806,14 @@ def rank_overview_items(
                 all_direct_leaf_children = False
                 break
             if (
-                int(desc.get("level", 1)) != 2
+                int(desc.get("level", 1)) != parent_level + 1
                 or str(desc.get("parentId") or "") != sid
                 or descendants_map.get(did)
             ):
                 all_direct_leaf_children = False
                 break
             direct_ids.append(did)
-        if not all_direct_leaf_children or not direct_ids:
+        if not all_direct_leaf_children or len(direct_ids) < 2 or len(direct_ids) != len(direct_children):
             continue
         direct_passing = sum(
             1 for did in direct_ids if score_by_id.get(did, 0.0) >= cfg.section_score_threshold
@@ -818,8 +824,8 @@ def rank_overview_items(
             for did in direct_ids:
                 rollup_child_to_parent[did] = sid
 
-    def _apply_h1_rollup(sorted_ids: list[str]) -> list[str]:
-        if not rollup_child_to_parent:
+    def _apply_leaf_group_rollup(sorted_ids: list[str]) -> list[str]:
+        if not rollup_child_to_parent and not rollup_parent_ids:
             return sorted_ids
         rolled: list[str] = []
         emitted_parents: set[str] = set()
@@ -851,8 +857,8 @@ def rank_overview_items(
         if sr_item is not None
         else sections_passing
     )
-    sections_passing_without_sr = _apply_h1_rollup(sections_passing_without_sr)
-    sections_passing = _apply_h1_rollup(sections_passing)
+    sections_passing_without_sr = _apply_leaf_group_rollup(sections_passing_without_sr)
+    sections_passing = _apply_leaf_group_rollup(sections_passing)
 
     full_filtered_without_sr = filter_subsumed_sections(sections_passing_without_sr, sections, descendants_map)
     dedup_passing = (

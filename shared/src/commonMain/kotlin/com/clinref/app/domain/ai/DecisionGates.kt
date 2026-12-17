@@ -684,48 +684,50 @@ object DecisionGates {
             }
         }
 
-        // Guard-railed all-leaf level-1 roll-up: when a level-1 section's descendants are ALL direct level-2
-        // leaf children and >= 75% pass sectionScoreThreshold, explicitly emit the level-1 parent once at
-        // the first child's sorted position (it need not pass alone; level 1 has 0.0 specificity bonus vs level 2 +0.20).
-        val rollupChildToH1 = HashMap<String, String>()
-        val rollupH1Ids = HashSet<String>()
+        // Guard-railed all-leaf parent roll-up: when any multi-child parent (level >= 1) has
+        // descendants that are ALL direct leaf children (level = parent.level + 1, count >= 2) and
+        // >= 75% pass sectionScoreThreshold, emit the parent once at the highest child's position
+        // so sibling leaves don't exhaust topKSections/overflow (e.g., L3 "Other micronutrients" -> 5 L4 leaves).
+        val rollupChildToParent = HashMap<String, String>()
+        val rollupParentIds = HashSet<String>()
         val rollupBestChildScore = HashMap<String, Double>()
         val rankedSectionIdSet = rankedSections.mapTo(HashSet()) { it.id }
         for (sec in overview.sections) {
-            if (sec.level != 1 || sec.id !in rankedSectionIdSet) continue
+            if (sec.level < 1 || sec.id.isBlank() || sec.id !in rankedSectionIdSet) continue
+            if (isSummaryAndRecommendationsTitle(sec.title)) continue
             val descendants = descendantsMap[sec.id].orEmpty()
             if (descendants.isEmpty()) continue
             val directChildren = directChildrenMap[sec.id].orEmpty()
-            if (directChildren.isEmpty() || descendants.size != directChildren.size) continue
-            val allDirectLevel2Leaves = descendants.all { desc ->
+            if (directChildren.size < 2 || descendants.size != directChildren.size) continue
+            val allDirectLeaves = descendants.all { desc ->
                 desc.id.isNotBlank() &&
-                    desc.level == 2 &&
+                    desc.level == sec.level + 1 &&
                     desc.parentId == sec.id &&
                     descendantsMap[desc.id].orEmpty().isEmpty()
             }
-            if (!allDirectLevel2Leaves) continue
+            if (!allDirectLeaves) continue
             val directIds = directChildren.map { it.id }.filter { it.isNotBlank() }
-            if (directIds.isEmpty() || directIds.size != directChildren.size) continue
+            if (directIds.size < 2 || directIds.size != directChildren.size) continue
             val directPassingCount = directIds.count { (scoreById[it] ?: 0.0) >= config.sectionScoreThreshold }
             if (directPassingCount * 4 >= directIds.size * 3) {
-                rollupH1Ids.add(sec.id)
+                rollupParentIds.add(sec.id)
                 rollupBestChildScore[sec.id] = directIds.maxOf { scoreById[it] ?: 0.0 }
-                directIds.forEach { childId -> rollupChildToH1[childId] = sec.id }
+                directIds.forEach { childId -> rollupChildToParent[childId] = sec.id }
             }
         }
 
-        fun applyH1Rollup(sortedPassingIds: List<String>): List<String> {
-            if (rollupChildToH1.isEmpty() && rollupH1Ids.isEmpty()) return sortedPassingIds
+        fun applyLeafGroupRollup(sortedPassingIds: List<String>): List<String> {
+            if (rollupChildToParent.isEmpty() && rollupParentIds.isEmpty()) return sortedPassingIds
             val result = mutableListOf<String>()
-            val emittedH1s = HashSet<String>()
+            val emittedParents = HashSet<String>()
             for (sid in sortedPassingIds) {
-                val targetH1 = rollupChildToH1[sid]
-                if (targetH1 != null) {
-                    if (emittedH1s.add(targetH1)) result.add(targetH1)
+                val targetParent = rollupChildToParent[sid]
+                if (targetParent != null) {
+                    if (emittedParents.add(targetParent)) result.add(targetParent)
                     continue
                 }
-                if (sid in rollupH1Ids) {
-                    if (emittedH1s.add(sid)) result.add(sid)
+                if (sid in rollupParentIds) {
+                    if (emittedParents.add(sid)) result.add(sid)
                     continue
                 }
                 result.add(sid)
@@ -750,7 +752,7 @@ object DecisionGates {
                 }.thenByDescending { it.confidence }
             )
             .map { it.id }
-        val sectionsPassing = applyH1Rollup(rawSectionsPassing)
+        val sectionsPassing = applyLeafGroupRollup(rawSectionsPassing)
 
         val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50) {
             rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
@@ -758,7 +760,7 @@ object DecisionGates {
             null
         }
         val sectionsPassingWithoutSr = if (summaryRecItem != null) {
-            applyH1Rollup(rawSectionsPassing.filter { it != summaryRecItem.id })
+            applyLeafGroupRollup(rawSectionsPassing.filter { it != summaryRecItem.id })
         } else {
             sectionsPassing
         }
