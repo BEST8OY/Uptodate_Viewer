@@ -119,14 +119,12 @@ class PathwayViewerViewModel(
     fun selectRadioOption(extension: PathwayExtension, innerNodeId: String, optionId: String) {
         val s = session ?: return
         s.selectRadioOption(extension, innerNodeId, optionId)
-        s.tryAutoRoute()
         publish(s)
     }
 
     fun toggleMultiOption(extension: PathwayExtension, innerNodeId: String, optionId: String) {
         val s = session ?: return
         s.toggleMultiOption(extension, innerNodeId, optionId)
-        s.tryAutoRoute()
         publish(s)
     }
 
@@ -139,7 +137,6 @@ class PathwayViewerViewModel(
     fun selectMatrixResponse(extension: PathwayExtension, innerNodeId: String, rowOptionId: String, responseValue: String) {
         val s = session ?: return
         s.selectMatrixResponse(extension, innerNodeId, rowOptionId, responseValue)
-        s.tryAutoRoute()
         publish(s)
     }
 

@@ -113,30 +113,46 @@ class PathwaySession(
     }
 
     /**
-     * Builds the clinician's chronological Review Plan across `activePathNodeIds`:
-     * selected branch answers, completed order set/calculator summaries, and resolved
-     * `isSummaryLink = true` content extensions (skipping any with unset `$(...)` placeholders).
+     * Builds the clinician's chronological Review Plan across `activePathNodeIds` (UpToDate parity):
+     * - Binds answered branch labels into an ephemeral `reviewVars` map so `isSummaryLink` templates
+     *   referencing `$(node.variable)` resolve cleanly without mutating `snapshot.variables`.
+     * - Excludes the root scope/overview node and pass-through/unanswered steps that carry no summary items.
+     * - Includes both `COMPLETED` and `SKIPPED` order sets/calculators.
+     * - Omits the redundant `Selected: ...` line when a resolved `isSummaryLink` already incorporates `node.variable`.
      */
     fun buildReviewPlan(): List<ReviewPlanStep> {
-        val vars = snapshot.variables
-        return snapshot.activePathNodeIds.mapIndexedNotNull { idx, nodeId ->
-            val node = document.contentNode(nodeId) ?: return@mapIndexedNotNull null
-            val selectedLink = snapshot.selectedLinkByNode[nodeId]?.let { document.contentLink(it) }
-            val selectedAnswerHtml = if (nodeId != snapshot.currentNodeId && selectedLink != null) {
-                selectedLink.title.ifBlank { selectedLink.shortLabel }.takeIf { it.isNotBlank() }
-            } else {
-                null
+        val reviewVars = snapshot.variables.toMutableMap()
+        val steps = mutableListOf<ReviewPlanStep>()
+
+        snapshot.activePathNodeIds.forEachIndexed { idx, nodeId ->
+            val node = document.contentNode(nodeId) ?: return@forEachIndexed
+            val isCurrent = nodeId == snapshot.currentNodeId
+            val selectedLink = if (!isCurrent) snapshot.selectedLinkByNode[nodeId]?.let { document.contentLink(it) } else null
+            val rawAnswerHtml = selectedLink?.let { it.title.ifBlank { it.shortLabel } }
+                ?.takeIf { raw ->
+                    val plain = PathwayHtmlSanitizer.stripToPlainText(raw).replace('\u00A0', ' ').trim()
+                    plain.isNotEmpty() && !isPassThroughLabel(plain)
+                }
+            val answerPlain = rawAnswerHtml?.let {
+                PathwayHtmlSanitizer.stripToPlainText(it).replace('\u00A0', ' ').trim()
+            }
+            if (node.variable.isNotBlank() && !answerPlain.isNullOrBlank()) {
+                reviewVars.putIfAbsent(node.variable, PathwayValue.StringValue(answerPlain))
             }
 
             val items = mutableListOf<ReviewPlanSummaryItem>()
+            var summaryConsumedNodeVar = false
             for (link in getVisibleExtensionLinks(nodeId, includeSummaryLinks = true)) {
                 val extNode = document.extensionNode(link.to) ?: continue
                 when (val ext = extNode.extension) {
                     is PathwayExtension.Content -> {
                         if (!link.isSummaryLink || ext.content.isBlank()) continue
                         val sentinel = "\u0000"
-                        val resolved = PathwayExpressionEngine.interpolateVariables(ext.content, vars, unsetFallback = sentinel)
+                        val resolved = PathwayExpressionEngine.interpolateVariables(ext.content, reviewVars, unsetFallback = sentinel)
                         if (resolved.contains(sentinel)) continue
+                        if (node.variable.isNotBlank() && ext.content.contains("$(${node.variable})")) {
+                            summaryConsumedNodeVar = true
+                        }
                         items.add(
                             ReviewPlanSummaryItem(
                                 id = link.id,
@@ -147,13 +163,17 @@ class PathwaySession(
                     }
                     is PathwayExtension.OrderSet -> {
                         val trace = evaluateExtension(ext)
-                        if (trace.status == ExtensionCompletionStatus.COMPLETED && trace.summaryHtml.isNotBlank()) {
-                            val title = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { ext.title })
+                        if (
+                            (trace.status == ExtensionCompletionStatus.COMPLETED || trace.status == ExtensionCompletionStatus.SKIPPED) &&
+                            trace.summaryHtml.isNotBlank()
+                        ) {
+                            val baseTitle = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { ext.title })
                                 .ifBlank { "Order Set" }
+                            val label = if (trace.status == ExtensionCompletionStatus.SKIPPED) "$baseTitle (Skipped)" else baseTitle
                             items.add(
                                 ReviewPlanSummaryItem(
                                     id = ext.id,
-                                    label = title,
+                                    label = label,
                                     htmlContent = trace.summaryHtml
                                 )
                             )
@@ -161,13 +181,17 @@ class PathwaySession(
                     }
                     is PathwayExtension.Calculator -> {
                         val trace = evaluateExtension(ext)
-                        if (trace.status == ExtensionCompletionStatus.COMPLETED && trace.summaryHtml.isNotBlank()) {
-                            val title = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { ext.title })
+                        if (
+                            (trace.status == ExtensionCompletionStatus.COMPLETED || trace.status == ExtensionCompletionStatus.SKIPPED) &&
+                            trace.summaryHtml.isNotBlank()
+                        ) {
+                            val baseTitle = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { ext.title })
                                 .ifBlank { "Calculator" }
+                            val label = if (trace.status == ExtensionCompletionStatus.SKIPPED) "$baseTitle (Skipped)" else baseTitle
                             items.add(
                                 ReviewPlanSummaryItem(
                                     id = ext.id,
-                                    label = title,
+                                    label = label,
                                     htmlContent = trace.summaryHtml
                                 )
                             )
@@ -176,15 +200,28 @@ class PathwaySession(
                 }
             }
 
-            ReviewPlanStep(
-                stepNumber = idx + 1,
-                nodeId = nodeId,
-                titleHtml = PathwayHtmlSanitizer.collapseFlowchartBreaks(node.title),
-                selectedAnswerHtml = selectedAnswerHtml?.let { PathwayHtmlSanitizer.collapseFlowchartBreaks(it) },
-                summaryItems = items,
-                isCurrentStep = nodeId == snapshot.currentNodeId
+            // Exclude root scope/overview node and pass-through/unanswered steps with no summary content.
+            val isRootWithoutSummary = nodeId == document.rootNodeId && items.isEmpty()
+            val hasMeaningfulDecision = rawAnswerHtml != null || items.isNotEmpty()
+            if (isRootWithoutSummary || !hasMeaningfulDecision) return@forEachIndexed
+
+            steps.add(
+                ReviewPlanStep(
+                    stepNumber = idx + 1,
+                    nodeId = nodeId,
+                    titleHtml = PathwayHtmlSanitizer.collapseFlowchartBreaks(node.title),
+                    selectedAnswerHtml = if (summaryConsumedNodeVar) null else rawAnswerHtml?.let { PathwayHtmlSanitizer.collapseFlowchartBreaks(it) },
+                    summaryItems = items,
+                    isCurrentStep = isCurrent
+                )
             )
         }
+        return steps
+    }
+
+    private fun isPassThroughLabel(plain: String): Boolean {
+        val norm = plain.lowercase()
+        return norm == "continue" || norm == "next" || norm == "fill in option label"
     }
 
     fun formatReviewPlanPlainText(): String {
@@ -297,6 +334,14 @@ class PathwaySession(
         var hops = 0
         val seen = mutableSetOf(snapshot.currentNodeId)
         while (hops < MAX_AUTO_ROUTE_HOPS) {
+            // Never auto-route away from a step while an interactive calculator/order set is still IN_PROGRESS.
+            val hasIncompleteExtension = getVisibleExtensionLinks(snapshot.currentNodeId).any { link ->
+                val ext = document.extensionNode(link.to)?.extension ?: return@any false
+                (ext is PathwayExtension.Calculator || ext is PathwayExtension.OrderSet) &&
+                    evaluateExtension(ext).status == ExtensionCompletionStatus.IN_PROGRESS
+            }
+            if (hasIncompleteExtension) break
+
             val links = getOutgoingLinks(snapshot.currentNodeId)
             val match = links.firstOrNull { shouldAutoRoute(it, snapshot.variables) } ?: break
             if (match.to in seen) break
@@ -550,7 +595,10 @@ class PathwaySession(
                         current = nextNode(node.id, 0)
                     }
                     is ExtensionInnerNode.TextValue -> {
-                        val interpolated = PathwayExpressionEngine.interpolateVariables(node.value, mergedVars, "")
+                        // 61 calculator and 14 orderSet text nodes store their template in `description` with blank `value`.
+                        // Prefer `value` first because dual-field nodes (e.g. Geneva 120061) keep current text in `value`.
+                        val template = node.value.ifBlank { node.description }.ifBlank { node.text }
+                        val interpolated = PathwayExpressionEngine.interpolateVariables(template, mergedVars, "")
                         if (node.variable.isNotBlank()) {
                             setVar(node.variable, PathwayValue.fromRaw(interpolated))
                         }

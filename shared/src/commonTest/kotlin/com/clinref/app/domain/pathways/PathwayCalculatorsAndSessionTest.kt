@@ -334,7 +334,7 @@ class PathwayCalculatorsAndSessionTest {
     }
 
     @Test
-    fun `buildReviewPlan collects branch answers, resolved summaries, and skips unset placeholders`() {
+    fun `buildReviewPlan matches UpToDate summary by skipping root, binding node variables, and including skipped summaries`() {
         val os = PathwayExtension.OrderSet(
             id = "os1",
             title = "IVC filter referral",
@@ -345,7 +345,11 @@ class PathwayCalculatorsAndSessionTest {
                     variable = "ivc_choice",
                     options = listOf(ChoiceOption(id = "o1", title = "Refer", selectedValue = "Refer for IVC filter"))
                 ),
-                ExtensionInnerNode.Endpoint("e", summary = "<p>Decision: $(ivc_choice)</p>")
+                ExtensionInnerNode.Endpoint(
+                    "e",
+                    summary = "<p>Decision: $(ivc_choice)</p>",
+                    decisionSummarySkipped = "<p>IVC filter referral deferred.</p>"
+                )
             ),
             connections = listOf(
                 ExtensionConnection("c1", "s:out:0", "r1:in"),
@@ -354,19 +358,26 @@ class PathwayCalculatorsAndSessionTest {
         )
         val doc = PathwayDocument(
             id = "plan_test",
-            rootNodeId = "n1",
+            rootNodeId = "root",
             title = "PE Pathway",
             nodes = mapOf(
+                "root" to PathwayNode.ContentNode(
+                    id = "root",
+                    title = "<p>Pathway scope, required tests, warnings, and exclusions</p>",
+                    childrenIds = listOf("l_start")
+                ),
+                "l_start" to PathwayNode.ContentLink(id = "l_start", from = "root", to = "n1", title = "Fill in Option Label"),
                 "n1" to PathwayNode.ContentNode(
                     id = "n1",
                     title = "<p>Is PE</p><p>confirmed?</p>",
+                    variable = "pe_confirmed",
                     childrenIds = listOf("l12"),
-                    extensionIds = listOf("el_unset")
+                    extensionIds = listOf("el_pe_sum")
                 ),
-                "el_unset" to PathwayNode.ExtensionLink(id = "el_unset", from = "n1", to = "en_unset", isSummaryLink = true),
-                "en_unset" to PathwayNode.ExtensionNode(
-                    id = "en_unset",
-                    extension = PathwayExtension.Content("c_unset", content = "<p>PE: $(unset_var).</p>")
+                "el_pe_sum" to PathwayNode.ExtensionLink(id = "el_pe_sum", from = "n1", to = "en_pe_sum", isSummaryLink = true),
+                "en_pe_sum" to PathwayNode.ExtensionNode(
+                    id = "en_pe_sum",
+                    extension = PathwayExtension.Content("c_pe", content = "<p>PE diagnosed: $(pe_confirmed).</p>")
                 ),
                 "l12" to PathwayNode.ContentLink(id = "l12", from = "n1", to = "n2", title = "<p>Yes</p>"),
                 "n2" to PathwayNode.ContentNode(
@@ -385,22 +396,37 @@ class PathwayCalculatorsAndSessionTest {
         )
 
         val session = PathwaySession(doc)
+        // Before any clinical decision, root scope step is excluded -> empty plan
+        assertTrue(session.buildReviewPlan().isEmpty())
+
+        assertTrue(session.selectContentLink("l_start"))
+        // Still unanswered on step 2 -> still empty plan
+        assertTrue(session.buildReviewPlan().isEmpty())
+
         assertTrue(session.selectContentLink("l12"))
         session.selectRadioOption(os, "r1", "o1")
 
         val plan = session.buildReviewPlan()
         assertEquals(2, plan.size)
+        // Step 1 (root) skipped; step numbering preserves pathway step index (2, 3)
+        assertEquals(2, plan[0].stepNumber)
         assertEquals("<p>Is PE confirmed?</p>", plan[0].titleHtml)
-        assertEquals("<p>Yes</p>", plan[0].selectedAnswerHtml)
-        assertTrue(plan[0].summaryItems.isEmpty(), "Unset \$(...) summary placeholder must be omitted")
+        // node.variable interpolated into isSummaryLink and redundant Selected: omitted
+        kotlin.test.assertNull(plan[0].selectedAnswerHtml)
+        assertEquals("<p>PE diagnosed: Yes.</p>", plan[0].summaryItems.single().htmlContent)
         assertEquals(2, plan[1].summaryItems.size)
         assertEquals("IVC filter referral", plan[1].summaryItems[1].label)
 
+        // Skipping order set still appears in Review Plan with (Skipped) label
+        session.skipExtension(os)
+        val skippedPlan = session.buildReviewPlan()
+        val skippedItem = skippedPlan[1].summaryItems.last()
+        assertEquals("IVC filter referral (Skipped)", skippedItem.label)
+        assertTrue(skippedItem.htmlContent.contains("deferred"))
+
         val copied = session.formatReviewPlanPlainText()
         assertTrue(copied.contains("PE Pathway"))
-        assertTrue(copied.contains("1. Is PE confirmed?"))
-        assertTrue(copied.contains("Answer: Yes"))
+        assertTrue(copied.contains("PE diagnosed: Yes."))
         assertTrue(copied.contains("Do not anticoagulate."))
-        assertTrue(copied.contains("Refer for IVC filter"))
     }
 }

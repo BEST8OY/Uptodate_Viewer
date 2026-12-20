@@ -334,6 +334,49 @@ class PathwayLiveDatabaseAuditTest {
             }
             assertTrue(adhfGraph.edges.any { it.label == "Yes" } && adhfGraph.edges.any { it.label == "No" })
 
+            // Verify real MME calculator (120884): description-only TextValue renders result AND never auto-routes mid-form
+            val mmeDoc = assertNotNull(parsedDocs["120884"])
+            val mmeStepId = "5cf7f065ab720a0010b3fde2"
+            val mmeCalc = mmeDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .first { it.id == "5cf7f8c9b8e74100125bf541" }
+            val mmeSession = PathwaySession(mmeDoc)
+            assertTrue(mmeSession.jumpToNode(mmeStepId))
+            val numRadio = mmeCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "opioid_number" }
+            val drugRadio = mmeCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "opioid_current" }
+            val morphineInput = mmeCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "morphine_dose" }
+            val oneOpt = numRadio.options.first { it.selectedValue == "1" }
+            val morphineOpt = drugRadio.options.first { it.selectedValue == "morphine" }
+            mmeSession.selectRadioOption(mmeCalc, numRadio.id, oneOpt.id)
+            assertEquals(0, mmeSession.tryAutoRoute(), "Must NOT auto-route while MME calculator is still IN_PROGRESS")
+            assertEquals(mmeStepId, mmeSession.currentNode?.id)
+            mmeSession.selectRadioOption(mmeCalc, drugRadio.id, morphineOpt.id)
+            assertEquals(0, mmeSession.tryAutoRoute(), "Must NOT auto-route before dose is entered")
+            mmeSession.updateInputValue(mmeCalc, morphineInput.id, "30")
+            val mmeState = mmeSession.getExtensionState(mmeCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, mmeState.status)
+            assertTrue(
+                mmeState.computedSummaryHtml.contains("30 mg orally per day"),
+                "Expected MME calculation in summary, got: '${mmeState.computedSummaryHtml}'"
+            )
+
+            // Two-opioid path: Morphine 30 mg (30 MME) + Oxycodone 20 mg (30 MME) = Total MME 60
+            val twoOpt = numRadio.options.first { it.selectedValue == "2" }
+            mmeSession.selectRadioOption(mmeCalc, numRadio.id, twoOpt.id)
+            val secondDrugRadio = mmeSession.evaluateExtension(mmeCalc).visibleNodes
+                .filterIsInstance<ExtensionInnerNode.Radio>()
+                .last()
+            val oxyOpt2 = secondDrugRadio.options.first { it.selectedValue == "oxycodone" }
+            val oxyInput2 = mmeCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "oxycodone_dose_2" }
+            mmeSession.selectRadioOption(mmeCalc, secondDrugRadio.id, oxyOpt2.id)
+            mmeSession.updateInputValue(mmeCalc, oxyInput2.id, "20")
+            val mmeTwoState = mmeSession.getExtensionState(mmeCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, mmeTwoState.status)
+            assertTrue(
+                mmeTwoState.computedSummaryHtml.contains("Total MME: 60"),
+                "Expected Total MME: 60 in summary, got: '${mmeTwoState.computedSummaryHtml}'"
+            )
+
             // Verify &thinsp; decoding (120065) and HTML-entity variable name interpolation (120428)
             assertEquals("a\u2009=\u2009b", decodeHtmlEntities("a&thinsp;=&thinsp;b"))
             assertEquals(

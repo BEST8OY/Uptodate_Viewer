@@ -607,7 +607,12 @@ private fun StepPanel(
 
             items(outgoingLinks, key = { "link_${it.id}" }) { link ->
                 val isSelected = snapshot.selectedLinkByNode[currentNode.id] == link.id
-                val rawLabelHtml = link.title.ifBlank { link.shortLabel }.ifBlank { "Continue" }
+                val candidateLabel = link.title.ifBlank { link.shortLabel }
+                val rawLabelHtml = if (PathwayHtmlSanitizer.stripToPlainText(candidateLabel).equals("Fill in Option Label", ignoreCase = true)) {
+                    "Continue"
+                } else {
+                    candidateLabel.ifBlank { "Continue" }
+                }
                 val labelHtml = remember(rawLabelHtml) {
                     PathwayHtmlSanitizer.collapseFlowchartBreaks(rawLabelHtml)
                 }
@@ -796,6 +801,24 @@ private fun ReviewPlanContent(
                     Icon(ClinRefIcons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Copy")
+                }
+            }
+        }
+
+        if (steps.isEmpty()) {
+            item(key = "plan_empty") {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "No decisions recorded yet. Answer a step, complete a calculator or order set, or reach a recommendation to build your review plan.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
                 }
             }
         }
