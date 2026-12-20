@@ -28,20 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Article
-import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.automirrored.filled.ShowChart
-import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SearchOff
-import androidx.compose.material.icons.filled.TableChart
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -217,7 +204,7 @@ internal fun OutlineOverlay(
                 },
                 leadingIcon = {
                     Icon(
-                        imageVector = Icons.Default.Search,
+                        imageVector = ClinRefIcons.Filled.Search,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -230,7 +217,7 @@ internal fun OutlineOverlay(
                     ) {
                         IconButton(onClick = { searchFieldState.clearText() }) {
                             Icon(
-                                imageVector = Icons.Default.Clear,
+                                imageVector = ClinRefIcons.Filled.Clear,
                                 contentDescription = "Clear search",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -370,7 +357,7 @@ internal fun OutlineOverlay(
                 OverviewTab.OUTLINE -> {
                     if (filteredSections.isEmpty()) {
                         OverviewEmptyState(
-                            icon = if (searchQuery.isNotBlank()) Icons.Default.SearchOff else Icons.Default.FolderOpen,
+                            icon = if (searchQuery.isNotBlank()) ClinRefIcons.Filled.SearchOff else ClinRefIcons.Filled.FolderOpen,
                             title = if (searchQuery.isNotBlank()) "No matching sections" else "No outline available",
                             subtitle = if (searchQuery.isNotBlank()) "Try another keyword" else "This document has no section outline"
                         )
@@ -410,7 +397,7 @@ internal fun OutlineOverlay(
                 OverviewTab.GRAPHICS -> {
                     if (filteredGraphics.isEmpty()) {
                         OverviewEmptyState(
-                            icon = if (searchQuery.isNotBlank()) Icons.Default.SearchOff else Icons.Default.FolderOpen,
+                            icon = if (searchQuery.isNotBlank()) ClinRefIcons.Filled.SearchOff else ClinRefIcons.Filled.FolderOpen,
                             title = if (searchQuery.isNotBlank()) "No matching graphics" else "No graphics available",
                             subtitle = if (searchQuery.isNotBlank()) "Try clearing your filter" else "This topic contains no tables or figures"
                         )
@@ -443,7 +430,7 @@ internal fun OutlineOverlay(
                 OverviewTab.RELATED -> {
                     if (filteredRelated.isEmpty()) {
                         OverviewEmptyState(
-                            icon = if (searchQuery.isNotBlank()) Icons.Default.SearchOff else Icons.Default.FolderOpen,
+                            icon = if (searchQuery.isNotBlank()) ClinRefIcons.Filled.SearchOff else ClinRefIcons.Filled.FolderOpen,
                             title = if (searchQuery.isNotBlank()) "No matching topics" else "No related topics",
                             subtitle = if (searchQuery.isNotBlank()) "Try another search term" else "No related topics are indexed for this entry"
                         )
@@ -513,14 +500,14 @@ private fun SummaryQuickJumpCard(
             },
             leadingContent = {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Article,
+                    imageVector = ClinRefIcons.AutoMirrored.Filled.Article,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
             trailingContent = {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                    imageVector = ClinRefIcons.AutoMirrored.Filled.OpenInNew,
                     contentDescription = "Jump to summary",
                     tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -648,7 +635,7 @@ private fun GraphicOverviewItem(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Icon(
-                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                imageVector = ClinRefIcons.AutoMirrored.Filled.OpenInNew,
                 contentDescription = "Open graphic",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 modifier = Modifier.size(16.dp)
@@ -684,7 +671,7 @@ private fun RelatedTopicItem(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                    imageVector = ClinRefIcons.AutoMirrored.Filled.MenuBook,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp)
@@ -701,7 +688,7 @@ private fun RelatedTopicItem(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Icon(
-                imageVector = Icons.AutoMirrored.Filled.Article,
+                imageVector = ClinRefIcons.AutoMirrored.Filled.Article,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.outlineVariant,
                 modifier = Modifier.size(18.dp)
@@ -716,12 +703,12 @@ private fun GraphicSubtypeBadge(
     modifier: Modifier = Modifier
 ) {
     val (icon, tint) = when (subtype) {
-        "graphic_table" -> Icons.Default.TableChart to MaterialTheme.colorScheme.primary
-        "graphic_algorithm" -> Icons.Default.AccountTree to MaterialTheme.colorScheme.tertiary
-        "graphic_diagnosticimage", "graphic_picture", "graphic_figure" -> Icons.Default.Image to MaterialTheme.colorScheme.secondary
-        "graphic_movie" -> Icons.Default.PlayCircle to MaterialTheme.colorScheme.error
-        "graphic_waveform" -> Icons.AutoMirrored.Filled.ShowChart to MaterialTheme.colorScheme.primary
-        else -> Icons.Default.Description to MaterialTheme.colorScheme.onSurfaceVariant
+        "graphic_table" -> ClinRefIcons.Filled.TableChart to MaterialTheme.colorScheme.primary
+        "graphic_algorithm" -> ClinRefIcons.Filled.AccountTree to MaterialTheme.colorScheme.tertiary
+        "graphic_diagnosticimage", "graphic_picture", "graphic_figure" -> ClinRefIcons.Filled.Image to MaterialTheme.colorScheme.secondary
+        "graphic_movie" -> ClinRefIcons.Filled.PlayCircle to MaterialTheme.colorScheme.error
+        "graphic_waveform" -> ClinRefIcons.AutoMirrored.Filled.ShowChart to MaterialTheme.colorScheme.primary
+        else -> ClinRefIcons.Filled.Description to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Box(

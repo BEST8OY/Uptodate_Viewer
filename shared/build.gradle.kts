@@ -45,7 +45,6 @@ kotlin {
             dependencies {
                 implementation(libs.kotlinx.serialization.json)
                 implementation(libs.kzstd)
-                implementation(libs.ksoup)
                 implementation(libs.sqlite.bundled)
                 implementation(libs.room3.runtime)
                 implementation(libs.koin.core)
@@ -61,7 +60,6 @@ kotlin {
                 implementation(libs.compose.foundation)
                 implementation(libs.compose.material3)
                 implementation(libs.compose.ui)
-                implementation(libs.compose.material.icons.extended)
                 implementation(libs.compose.components.resources)
                 implementation(libs.markdown.renderer)
                 implementation(libs.markdown.renderer.m3)

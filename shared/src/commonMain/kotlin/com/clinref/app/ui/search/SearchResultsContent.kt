@@ -13,15 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Article
-import androidx.compose.material.icons.automirrored.filled.ShowChart
-import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.SearchOff
-import androidx.compose.material.icons.filled.TableChart
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
@@ -141,7 +133,7 @@ fun SearchResultsContent(
             if (searchResults.isEmpty() && searchError == null && !isSearchLoading) {
                 item {
                     ClinRefEmptyState(
-                        icon = Icons.Default.SearchOff,
+                        icon = ClinRefIcons.Filled.SearchOff,
                         title = "No results found" +
                             if (selectedAudience != Audience.ALL) " for ${selectedAudience.label}" else "",
                         titleStyle = MaterialTheme.typography.bodyLarge,
@@ -262,15 +254,15 @@ private fun SearchResultTypeBadge(
     modifier: Modifier = Modifier
 ) {
     val (icon, tint) = when (result) {
-        is SearchResult.Topic -> Icons.AutoMirrored.Filled.Article to MaterialTheme.colorScheme.primary
+        is SearchResult.Topic -> ClinRefIcons.AutoMirrored.Filled.Article to MaterialTheme.colorScheme.primary
         is SearchResult.Graphic -> when (result.subtype) {
-            "graphic_table" -> Icons.Default.TableChart to MaterialTheme.colorScheme.primary
-            "graphic_algorithm" -> Icons.Default.AccountTree to MaterialTheme.colorScheme.tertiary
+            "graphic_table" -> ClinRefIcons.Filled.TableChart to MaterialTheme.colorScheme.primary
+            "graphic_algorithm" -> ClinRefIcons.Filled.AccountTree to MaterialTheme.colorScheme.tertiary
             "graphic_diagnosticimage", "graphic_picture", "graphic_figure" ->
-                Icons.Default.Image to MaterialTheme.colorScheme.secondary
-            "graphic_movie" -> Icons.Default.PlayCircle to MaterialTheme.colorScheme.error
-            "graphic_waveform" -> Icons.AutoMirrored.Filled.ShowChart to MaterialTheme.colorScheme.primary
-            else -> Icons.Default.Description to MaterialTheme.colorScheme.onSurfaceVariant
+                ClinRefIcons.Filled.Image to MaterialTheme.colorScheme.secondary
+            "graphic_movie" -> ClinRefIcons.Filled.PlayCircle to MaterialTheme.colorScheme.error
+            "graphic_waveform" -> ClinRefIcons.AutoMirrored.Filled.ShowChart to MaterialTheme.colorScheme.primary
+            else -> ClinRefIcons.Filled.Description to MaterialTheme.colorScheme.onSurfaceVariant
         }
     }
 

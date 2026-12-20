@@ -23,11 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Search
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -115,7 +111,7 @@ fun ModelSelectionSheet(
                 placeholder = { Text("e.g. nvidia/nemotron-3.5-super-vl:free") },
                 leadingIcon = {
                     Icon(
-                        imageVector = Icons.Default.Search,
+                        imageVector = ClinRefIcons.Filled.Search,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -128,7 +124,7 @@ fun ModelSelectionSheet(
                     ) {
                         IconButton(onClick = { searchFieldState.clearText() }) {
                             Icon(
-                                imageVector = Icons.Default.Clear,
+                                imageVector = ClinRefIcons.Filled.Clear,
                                 contentDescription = "Clear search"
                             )
                         }
@@ -172,7 +168,7 @@ fun ModelSelectionSheet(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Add,
+                            imageVector = ClinRefIcons.Filled.Add,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(20.dp)
@@ -244,7 +240,7 @@ fun ModelSelectionSheet(
                         trailingContent = {
                             if (isSelected) {
                                 Icon(
-                                    imageVector = Icons.Default.Check,
+                                    imageVector = ClinRefIcons.Filled.Check,
                                     contentDescription = "Selected",
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer
                                 )

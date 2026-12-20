@@ -41,21 +41,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Forum
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.PersonAdd
-import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.CheckCircle
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -325,7 +311,7 @@ fun ConversationListContent(
             onDismissRequest = onDismissDeleteConfirmation,
             icon = {
                 Icon(
-                    imageVector = Icons.Default.DeleteSweep,
+                    imageVector = ClinRefIcons.Filled.DeleteSweep,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.error
                 )
@@ -486,7 +472,7 @@ fun ConversationListContent(
                                         SectionHeader(
                                             title = "PINNED",
                                             count = uiState.pinnedConversations.size,
-                                            icon = Icons.Default.PushPin
+                                            icon = ClinRefIcons.Filled.PushPin
                                         )
                                     }
                                 }
@@ -518,7 +504,7 @@ fun ConversationListContent(
                                         SectionHeader(
                                             title = "RECENT SESSIONS",
                                             count = uiState.recentConversations.size,
-                                            icon = Icons.Default.History,
+                                            icon = ClinRefIcons.Filled.History,
                                             modifier = Modifier.padding(top = 4.dp)
                                         )
                                     }
@@ -603,7 +589,7 @@ fun ConversationListContent(
                     ) {
                         val imageVector by remember {
                             derivedStateOf {
-                                if (checkedProgress > 0.5f) Icons.Default.Close else Icons.Default.Add
+                                if (checkedProgress > 0.5f) ClinRefIcons.Filled.Close else ClinRefIcons.Filled.Add
                             }
                         }
                         Icon(
@@ -627,7 +613,7 @@ fun ConversationListContent(
                     },
                     icon = {
                         Icon(
-                            imageVector = Icons.Default.PersonAdd,
+                            imageVector = ClinRefIcons.Filled.PersonAdd,
                             contentDescription = null
                         )
                     },
@@ -646,7 +632,7 @@ fun ConversationListContent(
                     },
                     icon = {
                         Icon(
-                            imageVector = Icons.Default.Bolt,
+                            imageVector = ClinRefIcons.Filled.Bolt,
                             contentDescription = null
                         )
                     },
@@ -689,7 +675,7 @@ fun ConversationListContent(
                         modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Edit,
+                            imageVector = ClinRefIcons.Filled.Edit,
                             contentDescription = "Rename consultation"
                         )
                     }
@@ -703,7 +689,7 @@ fun ConversationListContent(
                     modifier = Modifier.pointerHoverIcon(if (hasSelection) PointerIcon.Hand else PointerIcon.Default)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PushPin,
+                        imageVector = ClinRefIcons.Filled.PushPin,
                         contentDescription = "Pin or unpin selected"
                     )
                 }
@@ -714,7 +700,7 @@ fun ConversationListContent(
                     modifier = Modifier.pointerHoverIcon(if (hasSelection) PointerIcon.Hand else PointerIcon.Default)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Delete,
+                        imageVector = ClinRefIcons.Filled.Delete,
                         contentDescription = "Delete selected"
                     )
                 }
@@ -750,7 +736,7 @@ private fun ClinicalMessengerHeader(
             },
             navigationIcon = {
                 IconButton(onClick = onToggleSelectionMode) {
-                    Icon(Icons.Default.Close, contentDescription = "Exit selection")
+                    Icon(ClinRefIcons.Filled.Close, contentDescription = "Exit selection")
                 }
             },
             actions = {
@@ -760,7 +746,7 @@ private fun ClinicalMessengerHeader(
                 if (notAllSelected) {
                     IconButton(onClick = onSelectAll) {
                         Icon(
-                            imageVector = Icons.Outlined.CheckCircle,
+                            imageVector = ClinRefIcons.Outlined.CheckCircle,
                             contentDescription = "Select All"
                         )
                     }
@@ -810,7 +796,7 @@ private fun ClinicalMessengerHeader(
                 actions = {
                     IconButton(onClick = onOpenSettings) {
                         Icon(
-                            imageVector = Icons.Default.Settings,
+                            imageVector = ClinRefIcons.Filled.Settings,
                             contentDescription = "AI Settings",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -861,7 +847,7 @@ private fun ClinicalMessengerHeader(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Search,
+                        imageVector = ClinRefIcons.Filled.Search,
                         contentDescription = null,
                         tint = if (isSearchFocused || textFieldState.text.isNotEmpty())
                             MaterialTheme.colorScheme.primary
@@ -910,7 +896,7 @@ private fun ClinicalMessengerHeader(
                                 .minimumInteractiveComponentSize()
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Close,
+                                imageVector = ClinRefIcons.Filled.Close,
                                 contentDescription = "Clear search",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(16.dp)
@@ -1030,13 +1016,13 @@ private fun LazyItemScope.ConversationSwipeableItem(
                 shape = shape,
                 startAction = DismissAction(
                     label = if (conversation.isPinned) "Unpin" else "Pin",
-                    icon = Icons.Default.PushPin,
+                    icon = ClinRefIcons.Filled.PushPin,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 ),
                 endAction = DismissAction(
                     label = "Delete",
-                    icon = Icons.Default.Delete,
+                    icon = ClinRefIcons.Filled.Delete,
                     containerColor = MaterialTheme.colorScheme.errorContainer,
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                 )
@@ -1154,7 +1140,7 @@ private fun ClinicalSessionCard(
                             modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.PushPin,
+                                imageVector = ClinRefIcons.Filled.PushPin,
                                 contentDescription = if (conversation.isPinned) "Unpin" else "Pin",
                                 tint = if (conversation.isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
@@ -1165,7 +1151,7 @@ private fun ClinicalSessionCard(
                             modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Delete,
+                                imageVector = ClinRefIcons.Filled.Delete,
                                 contentDescription = "Delete consultation",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
@@ -1174,7 +1160,7 @@ private fun ClinicalSessionCard(
                     }
                 } else if (conversation.isPinned) {
                     Icon(
-                        imageVector = Icons.Default.PushPin,
+                        imageVector = ClinRefIcons.Filled.PushPin,
                         contentDescription = "Pinned",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(16.dp)
@@ -1299,7 +1285,7 @@ private fun ClinicalDemographicAvatar(
                     )
                 } else {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Chat,
+                        imageVector = ClinRefIcons.AutoMirrored.Filled.Chat,
                         contentDescription = null,
                         tint = contentColor,
                         modifier = Modifier.size(18.dp)
@@ -1333,7 +1319,7 @@ private fun RenameSessionDialog(
         onDismissRequest = onDismiss,
         icon = {
             Icon(
-                imageVector = Icons.Default.Edit,
+                imageVector = ClinRefIcons.Filled.Edit,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary
             )
@@ -1377,7 +1363,7 @@ private fun EmptySessionsView(
     modifier: Modifier = Modifier
 ) {
     val isSearch = searchQuery.isNotBlank()
-    val icon = if (isSearch) Icons.Default.Search else Icons.Default.Forum
+    val icon = if (isSearch) ClinRefIcons.Filled.Search else ClinRefIcons.Filled.Forum
     val title = if (isSearch) "No Matching Consultations" else "No Consultations Yet"
     val description = if (isSearch) {
         "No consultations match \"$searchQuery\". Check your search term or try searching by clinical condition."
@@ -1406,7 +1392,7 @@ private fun EmptySessionsView(
             {
                 Spacer(modifier = Modifier.height(4.dp))
                 OutlinedButton(onClick = onClearSearch) {
-                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(ClinRefIcons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Clear Search")
                 }

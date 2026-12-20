@@ -60,7 +60,6 @@ dependencies {
 
     // Compose
     implementation(libs.compose.material3)
-    implementation(libs.compose.material.icons.extended)
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.tooling.preview)
 
@@ -97,9 +96,6 @@ dependencies {
     // Security (encrypted key storage)
     implementation(libs.security.crypto)
     compileOnly(libs.error.prone.annotations)
-
-    // HTML parsing
-    implementation(libs.jsoup)
 
     // Zstandard payload decompression
     implementation(libs.kzstd)

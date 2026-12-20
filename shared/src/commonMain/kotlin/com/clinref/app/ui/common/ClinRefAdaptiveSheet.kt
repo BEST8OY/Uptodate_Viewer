@@ -18,8 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -289,7 +288,7 @@ private fun SheetHeader(
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Close,
+                        imageVector = ClinRefIcons.Filled.Close,
                         contentDescription = "Close",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )

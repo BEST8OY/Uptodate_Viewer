@@ -39,10 +39,7 @@ import androidx.compose.foundation.text.contextmenu.modifier.filterTextContextMe
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.placeCursorAtEnd
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Settings
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -438,7 +435,7 @@ fun ChatScreen(
                             navigationIcon = {
                                 IconButton(onClick = onBack) {
                                     Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        imageVector = ClinRefIcons.AutoMirrored.Filled.ArrowBack,
                                         contentDescription = "Back",
                                         tint = MaterialTheme.colorScheme.onSurface
                                     )
@@ -451,7 +448,7 @@ fun ChatScreen(
                                         modifier = Modifier.minimumInteractiveComponentSize()
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Settings,
+                                            imageVector = ClinRefIcons.Filled.Settings,
                                             contentDescription = "AI Settings",
                                             tint = MaterialTheme.colorScheme.onSurface
                                         )
@@ -817,7 +814,7 @@ private fun ChatEmptyState(
         ) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                 Icon(
-                    imageVector = Icons.Default.AutoAwesome,
+                    imageVector = ClinRefIcons.Filled.AutoAwesome,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(28.dp)

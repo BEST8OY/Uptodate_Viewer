@@ -10,9 +10,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Refresh
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -93,7 +91,7 @@ actual fun SetupScreen(
                 shape = MaterialTheme.shapes.medium
             ) {
                 Icon(
-                    imageVector = Icons.Default.Folder,
+                    imageVector = ClinRefIcons.Filled.Folder,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
@@ -108,7 +106,7 @@ actual fun SetupScreen(
                 shape = MaterialTheme.shapes.medium
             ) {
                 Icon(
-                    imageVector = Icons.Default.Refresh,
+                    imageVector = ClinRefIcons.Filled.Refresh,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )

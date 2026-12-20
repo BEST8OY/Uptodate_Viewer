@@ -17,13 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Refresh
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.DropdownMenuGroup
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenuPopup
@@ -109,7 +103,7 @@ fun ChatMessageItem(
                                 modifier = Modifier.padding(14.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Error,
+                                    imageVector = ClinRefIcons.Filled.Error,
                                     contentDescription = "Clinical error",
                                     tint = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.size(18.dp)
@@ -177,7 +171,7 @@ fun ChatMessageItem(
                                     modifier = Modifier.fillMaxSize()
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.ContentCopy,
+                                        imageVector = ClinRefIcons.Filled.ContentCopy,
                                         contentDescription = "Copy message content",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp)
@@ -261,7 +255,7 @@ private fun UserMessageBubble(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Icon(
-                            imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            imageVector = if (isExpanded) ClinRefIcons.Filled.KeyboardArrowUp else ClinRefIcons.Filled.KeyboardArrowDown,
                             contentDescription = null,
                             tint = bubbleTextColor.copy(alpha = 0.85f),
                             modifier = Modifier.size(16.dp)
@@ -289,7 +283,7 @@ private fun UserMessageBubble(
                     shape = MenuDefaults.leadingItemShape,
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Default.ContentCopy,
+                            imageVector = ClinRefIcons.Filled.ContentCopy,
                             contentDescription = null,
                             modifier = Modifier.size(20.dp)
                         )
@@ -304,7 +298,7 @@ private fun UserMessageBubble(
                     shape = if (itemCount == 2) MenuDefaults.trailingItemShape else MenuDefaults.middleItemShape,
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Default.Edit,
+                            imageVector = ClinRefIcons.Filled.Edit,
                             contentDescription = null,
                             modifier = Modifier.size(20.dp)
                         )
@@ -320,7 +314,7 @@ private fun UserMessageBubble(
                         shape = MenuDefaults.trailingItemShape,
                         leadingIcon = {
                             Icon(
-                                imageVector = Icons.Default.Refresh,
+                                imageVector = ClinRefIcons.Filled.Refresh,
                                 contentDescription = null,
                                 modifier = Modifier.size(20.dp)
                             )

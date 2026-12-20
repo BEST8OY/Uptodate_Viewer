@@ -24,15 +24,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.automirrored.outlined.Chat
-import androidx.compose.material.icons.automirrored.outlined.List
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.Home
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -62,18 +54,18 @@ val TopLevelRoute.title: String
 
 val TopLevelRoute.icon: ImageVector
     get() = when (this) {
-        TocRoute -> Icons.Default.Home
-        HistoryRoute -> Icons.AutoMirrored.Filled.List
-        FavoritesRoute -> Icons.Default.Favorite
-        AiRoute -> Icons.AutoMirrored.Filled.Chat
+        TocRoute -> ClinRefIcons.Filled.Home
+        HistoryRoute -> ClinRefIcons.AutoMirrored.Filled.List
+        FavoritesRoute -> ClinRefIcons.Filled.Favorite
+        AiRoute -> ClinRefIcons.AutoMirrored.Filled.Chat
     }
 
 val TopLevelRoute.unselectedIcon: ImageVector
     get() = when (this) {
-        TocRoute -> Icons.Outlined.Home
-        HistoryRoute -> Icons.AutoMirrored.Outlined.List
-        FavoritesRoute -> Icons.Outlined.FavoriteBorder
-        AiRoute -> Icons.AutoMirrored.Outlined.Chat
+        TocRoute -> ClinRefIcons.Outlined.Home
+        HistoryRoute -> ClinRefIcons.AutoMirrored.Outlined.List
+        FavoritesRoute -> ClinRefIcons.Outlined.FavoriteBorder
+        AiRoute -> ClinRefIcons.AutoMirrored.Outlined.Chat
     }
 
 @Composable

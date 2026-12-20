@@ -1,8 +1,6 @@
 package com.clinref.app.ui.content
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,12 +30,12 @@ fun ContentTopBar(
             IconButton(onClick = onBackClick) {
                 if (isModal) {
                     Icon(
-                        imageVector = Icons.Default.Close,
+                        imageVector = ClinRefIcons.Filled.Close,
                         contentDescription = "Close article"
                     )
                 } else {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        imageVector = ClinRefIcons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back"
                     )
                 }

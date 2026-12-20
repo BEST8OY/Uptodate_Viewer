@@ -27,11 +27,7 @@ import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.maxLengthTrim
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Person
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -290,7 +286,7 @@ fun ChatInputBar(
                                 horizontalArrangement = Arrangement.spacedBy(ACTION_ROW_SPACING)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Person,
+                                    imageVector = ClinRefIcons.Filled.Person,
                                     contentDescription = null,
                                     modifier = Modifier.size(CHIP_ICON_SIZE),
                                     tint = MaterialTheme.colorScheme.primary
@@ -402,7 +398,7 @@ private fun ActionButtons(
                     .pointerHoverIcon(PointerIcon.Hand)
             ) {
                 Icon(
-                    imageVector = Icons.Default.Mic,
+                    imageVector = ClinRefIcons.Filled.Mic,
                     contentDescription = "Voice input",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(ACTION_ICON_SIZE)
@@ -431,7 +427,7 @@ private fun ActionButtons(
                     )
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Close,
+                        imageVector = ClinRefIcons.Filled.Close,
                         contentDescription = "Cancel generation",
                         tint = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.size(ACTION_ICON_SIZE)
@@ -457,7 +453,7 @@ private fun ActionButtons(
                     enabled = isTextNotBlank
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ArrowUpward,
+                        imageVector = ClinRefIcons.Filled.ArrowUpward,
                         contentDescription = "Send message",
                         tint = if (isTextNotBlank) {
                             MaterialTheme.colorScheme.onPrimary

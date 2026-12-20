@@ -15,11 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Search
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -228,7 +224,7 @@ private fun ReferenceItemView(
                         modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
+                            imageVector = ClinRefIcons.Filled.KeyboardArrowDown,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
@@ -242,7 +238,7 @@ private fun ReferenceItemView(
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        imageVector = ClinRefIcons.AutoMirrored.Filled.OpenInNew,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
@@ -255,7 +251,7 @@ private fun ReferenceItemView(
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Search,
+                        imageVector = ClinRefIcons.Filled.Search,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
@@ -268,7 +264,7 @@ private fun ReferenceItemView(
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ContentCopy,
+                        imageVector = ClinRefIcons.Filled.ContentCopy,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )

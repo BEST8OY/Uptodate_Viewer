@@ -18,17 +18,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.Search
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.AppBarRow
 import androidx.compose.material3.AppBarScope
 import androidx.compose.material3.DropdownMenuItem
@@ -205,7 +195,7 @@ internal fun ContentFloatingToolbar(
                                 .focusProperties { canFocus = interactive && isSearching }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.KeyboardArrowUp,
+                                imageVector = ClinRefIcons.Filled.KeyboardArrowUp,
                                 contentDescription = "Find Previous",
                                 modifier = Modifier.size(24.dp),
                                 tint = LocalContentColor.current
@@ -229,7 +219,7 @@ internal fun ContentFloatingToolbar(
                                 .focusProperties { canFocus = interactive && isSearching }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
+                                imageVector = ClinRefIcons.Filled.KeyboardArrowDown,
                                 contentDescription = "Find Next",
                                 modifier = Modifier.size(24.dp),
                                 tint = LocalContentColor.current
@@ -260,7 +250,7 @@ internal fun ContentFloatingToolbar(
                                 .focusProperties { canFocus = interactive && isSearching }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Close,
+                                imageVector = ClinRefIcons.Filled.Close,
                                 contentDescription = "Close Search",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -296,7 +286,7 @@ internal fun ContentFloatingToolbar(
                                     .pointerHoverIcon(PointerIcon.Hand)
                                     .focusProperties { canFocus = interactive && !isSearching }
                             ) {
-                                Icon(Icons.Default.Search, contentDescription = "Search")
+                                Icon(ClinRefIcons.Filled.Search, contentDescription = "Search")
                             }
                         }
                     },
@@ -306,7 +296,7 @@ internal fun ContentFloatingToolbar(
                             modifier = Modifier.widthIn(max = maxActionRowWidth)
                         ) {
                             toolbarOverflowAction(
-                                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                                icon = ClinRefIcons.AutoMirrored.Filled.ArrowBack,
                                 tooltip = "Back",
                                 menuLabel = "Back",
                                 contentDescription = "Back",
@@ -316,7 +306,7 @@ internal fun ContentFloatingToolbar(
                                 onClick = onBackClick
                             )
                             toolbarOverflowAction(
-                                icon = Icons.AutoMirrored.Filled.ArrowForward,
+                                icon = ClinRefIcons.AutoMirrored.Filled.ArrowForward,
                                 tooltip = "Forward",
                                 menuLabel = "Forward",
                                 contentDescription = "Forward",
@@ -326,7 +316,7 @@ internal fun ContentFloatingToolbar(
                                 onClick = onForwardClick
                             )
                             toolbarOverflowAction(
-                                icon = Icons.Default.Home,
+                                icon = ClinRefIcons.Filled.Home,
                                 tooltip = "Home / Contents",
                                 menuLabel = "Contents",
                                 contentDescription = "Contents",
@@ -336,7 +326,7 @@ internal fun ContentFloatingToolbar(
                                 onClick = onHomeClick
                             )
                             toolbarOverflowAction(
-                                icon = Icons.Default.Menu,
+                                icon = ClinRefIcons.Filled.Menu,
                                 tooltip = "Outline",
                                 menuLabel = "Outline",
                                 contentDescription = "Outline",
@@ -346,7 +336,7 @@ internal fun ContentFloatingToolbar(
                                 onClick = onOutlineClick
                             )
                             toolbarOverflowAction(
-                                icon = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                icon = if (isFavorite) ClinRefIcons.Filled.Favorite else ClinRefIcons.Filled.FavoriteBorder,
                                 tooltip = if (isFavorite) "Remove favorite" else "Add favorite",
                                 menuLabel = if (isFavorite) "Remove favorite" else "Add favorite",
                                 contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",

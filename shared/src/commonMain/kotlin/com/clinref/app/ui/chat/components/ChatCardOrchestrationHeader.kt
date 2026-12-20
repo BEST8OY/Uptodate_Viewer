@@ -24,12 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.TableChart
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
@@ -217,7 +212,7 @@ fun ChatCardOrchestrationHeader(
 
                     if (hasExpandableDetails) {
                         Icon(
-                            imageVector = Icons.Default.ExpandMore,
+                            imageVector = ClinRefIcons.Filled.ExpandMore,
                             contentDescription = if (isDetailsExpanded) "Collapse details" else "Expand details",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
@@ -315,7 +310,7 @@ private fun PhaseStepBadge(
         when {
             isError -> {
                 Icon(
-                    imageVector = Icons.Default.Error,
+                    imageVector = ClinRefIcons.Filled.Error,
                     contentDescription = "Failed",
                     tint = MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(18.dp)
@@ -329,7 +324,7 @@ private fun PhaseStepBadge(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Default.Check,
+                            imageVector = ClinRefIcons.Filled.Check,
                             contentDescription = "Completed",
                             tint = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.size(11.dp)
@@ -406,7 +401,7 @@ private fun DiscoveredSourcesRail(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
-                        imageVector = if (source.isGraphic) Icons.Default.TableChart else Icons.Default.Description,
+                        imageVector = if (source.isGraphic) ClinRefIcons.Filled.TableChart else ClinRefIcons.Filled.Description,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(14.dp)
@@ -453,7 +448,7 @@ private fun OrchestrationStepRow(
             }
             StreamingManager.StepStatus.COMPLETED -> {
                 Icon(
-                    imageVector = Icons.Default.Check,
+                    imageVector = ClinRefIcons.Filled.Check,
                     contentDescription = "Done",
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(12.dp)
@@ -461,7 +456,7 @@ private fun OrchestrationStepRow(
             }
             StreamingManager.StepStatus.FAILED -> {
                 Icon(
-                    imageVector = Icons.Default.Error,
+                    imageVector = ClinRefIcons.Filled.Error,
                     contentDescription = "Failed",
                     tint = MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(12.dp)

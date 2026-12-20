@@ -14,10 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Search
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.AppBarWithSearch
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -183,7 +180,7 @@ fun TocScreen(
                         searchViewModel.onQueryChanged("")
                         hasSearched = false
                     }) {
-                        Icon(Icons.Default.Clear, contentDescription = "Clear")
+                        Icon(ClinRefIcons.Filled.Clear, contentDescription = "Clear")
                     }
                 }
             }
@@ -237,7 +234,7 @@ fun TocScreen(
                         if (textFieldState.text.isEmpty() && suggestions.isEmpty()) {
                             item {
                                 ClinRefEmptyState(
-                                    icon = Icons.Default.Search,
+                                    icon = ClinRefIcons.Filled.Search,
                                     title = "Search for topics",
                                     titleStyle = MaterialTheme.typography.bodyLarge,
                                     scrollable = false,
@@ -265,7 +262,7 @@ fun TocScreen(
                                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
                                     leadingContent = {
                                         Icon(
-                                            imageVector = Icons.Default.Search,
+                                            imageVector = ClinRefIcons.Filled.Search,
                                             contentDescription = null,
                                             modifier = Modifier.size(20.dp),
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -327,7 +324,7 @@ fun TocScreen(
                     }
                     tocItems.isEmpty() -> {
                         ClinRefEmptyState(
-                            icon = Icons.Default.FolderOpen,
+                            icon = ClinRefIcons.Filled.FolderOpen,
                             title = "No topics found",
                             titleStyle = MaterialTheme.typography.bodyLarge,
                             contentPadding = PaddingValues(

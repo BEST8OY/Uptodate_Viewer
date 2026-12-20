@@ -30,17 +30,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.maxLengthReject
 import androidx.compose.foundation.text.input.then
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -208,7 +198,7 @@ fun AiSettingsContent(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            imageVector = ClinRefIcons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Navigate back"
                         )
                     }
@@ -285,7 +275,7 @@ fun AiSettingsContent(
                 // PANEL 1: API CONNECTION & PROVIDER SELECTION
                 SettingsGroupCard(
                     title = "Endpoint Configuration",
-                    icon = Icons.Default.Cloud
+                    icon = ClinRefIcons.Filled.Cloud
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -350,7 +340,7 @@ fun AiSettingsContent(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Security,
+                                    imageVector = ClinRefIcons.Filled.Security,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(16.dp)
@@ -369,7 +359,7 @@ fun AiSettingsContent(
                 // PANEL 2: MODEL PARAMETERS
                 SettingsGroupCard(
                     title = "Model Parameters",
-                    icon = Icons.Default.Tune
+                    icon = ClinRefIcons.Filled.Tune
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
                         // Accessible Model Picker
@@ -511,7 +501,7 @@ fun AiSettingsContent(
                 // PANEL 2B: RETRIEVAL INTELLIGENCE (GEMINI DECISIONS API)
                 SettingsGroupCard(
                     title = "Retrieval Intelligence",
-                    icon = Icons.Default.AutoAwesome
+                    icon = ClinRefIcons.Filled.AutoAwesome
                 ) {
                     Column(
                         modifier = Modifier
@@ -604,7 +594,7 @@ fun AiSettingsContent(
                         verticalAlignment = Alignment.Top
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Info,
+                            imageVector = ClinRefIcons.Filled.Info,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.padding(top = 2.dp)
@@ -681,14 +671,14 @@ fun AiSettingsContent(
                                     }
                                     is SettingsViewModel.TestResult.Success -> {
                                         Icon(
-                                            Icons.Default.CheckCircle,
+                                            ClinRefIcons.Filled.CheckCircle,
                                             contentDescription = "Succeeded",
                                             tint = MaterialTheme.colorScheme.primary
                                         )
                                     }
                                     is SettingsViewModel.TestResult.Error -> {
                                         Icon(
-                                            Icons.Default.Error,
+                                            ClinRefIcons.Filled.Error,
                                             contentDescription = "Failed",
                                             tint = MaterialTheme.colorScheme.error
                                         )
@@ -773,7 +763,7 @@ private fun ModelPickerField(
                 )
             }
             Icon(
-                imageVector = Icons.Default.Tune,
+                imageVector = ClinRefIcons.Filled.Tune,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary
             )
@@ -881,7 +871,7 @@ private fun ProviderCard(
                     Box(contentAlignment = Alignment.Center) {
                         if (isLocal) {
                             Icon(
-                                imageVector = Icons.Default.Security,
+                                imageVector = ClinRefIcons.Filled.Security,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer
@@ -911,7 +901,7 @@ private fun ProviderCard(
 
                 if (isSelected) {
                     Icon(
-                        imageVector = Icons.Default.CheckCircle,
+                        imageVector = ClinRefIcons.Filled.CheckCircle,
                         contentDescription = "Selected",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp)
@@ -1015,7 +1005,7 @@ private fun ApiKeyField(
         trailingIcon = {
             IconButton(onClick = onToggleVisibility) {
                 Icon(
-                    imageVector = if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    imageVector = if (visible) ClinRefIcons.Filled.VisibilityOff else ClinRefIcons.Filled.Visibility,
                     contentDescription = if (visible) "Hide API key" else "Show API key"
                 )
             }

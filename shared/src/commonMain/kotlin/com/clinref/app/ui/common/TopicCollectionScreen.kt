@@ -13,12 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.outlined.CheckCircle
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -202,7 +197,7 @@ fun TopicCollectionScreen(
                     title = { Text("${selectedIds.size} selected") },
                     navigationIcon = {
                         IconButton(onClick = { selectedIds = emptySet() }) {
-                            Icon(Icons.Default.Close, contentDescription = "Exit selection")
+                            Icon(ClinRefIcons.Filled.Close, contentDescription = "Exit selection")
                         }
                     },
                     actions = {
@@ -215,9 +210,9 @@ fun TopicCollectionScreen(
                         }) {
                             Icon(
                                 imageVector = if (selectedIds.size == entries.size && entries.isNotEmpty()) {
-                                    Icons.Filled.CheckCircle
+                                    ClinRefIcons.Filled.CheckCircle
                                 } else {
-                                    Icons.Outlined.CheckCircle
+                                    ClinRefIcons.Outlined.CheckCircle
                                 },
                                 contentDescription = "Select All",
                                 tint = MaterialTheme.colorScheme.primary,
@@ -233,7 +228,7 @@ fun TopicCollectionScreen(
                             enabled = selectedIds.isNotEmpty(),
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Delete,
+                                imageVector = ClinRefIcons.Filled.Delete,
                                 contentDescription = "Delete Selected",
                                 tint = if (selectedIds.isNotEmpty()) {
                                     MaterialTheme.colorScheme.error
@@ -273,7 +268,7 @@ fun TopicCollectionScreen(
                         if (entries.isNotEmpty()) {
                             IconButton(onClick = { showClearAllDialog = true }) {
                                 Icon(
-                                    Icons.Default.DeleteSweep,
+                                    ClinRefIcons.Filled.DeleteSweep,
                                     contentDescription = strings.clearAllActionDescription,
                                 )
                             }
@@ -424,7 +419,7 @@ private fun TopicCollectionItemRow(
                 shape = shapes.shape,
                 endAction = DismissAction(
                     label = strings.swipeActionLabel,
-                    icon = Icons.Default.DeleteSweep,
+                    icon = ClinRefIcons.Filled.DeleteSweep,
                 ),
             )
         },
@@ -497,7 +492,7 @@ private fun TopicCollectionItemRow(
                                 modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Close,
+                                    imageVector = ClinRefIcons.Filled.Close,
                                     contentDescription = strings.removeAccessibilityLabel,
                                     modifier = Modifier.size(18.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,

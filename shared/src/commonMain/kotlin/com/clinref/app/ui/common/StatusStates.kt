@@ -13,9 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Refresh
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -140,7 +138,7 @@ fun ClinRefErrorState(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Icon(
-                imageVector = Icons.Default.ErrorOutline,
+                imageVector = ClinRefIcons.Filled.ErrorOutline,
                 contentDescription = "Error",
                 modifier = Modifier.size(48.dp),
                 tint = MaterialTheme.colorScheme.error
@@ -165,7 +163,7 @@ fun ClinRefErrorState(
                         modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Refresh,
+                            imageVector = ClinRefIcons.Filled.Refresh,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )

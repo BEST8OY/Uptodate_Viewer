@@ -1,7 +1,6 @@
 package com.clinref.app.ui.history
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.History
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -23,8 +22,8 @@ private val HistoryStrings = TopicCollectionStrings(
     clearAllDialogText = "This will remove all items from your reading history.",
     clearAllActionDescription = "Clear all history",
     emptyStateText = "No reading history",
-    emptyStateIcon = Icons.Default.History,
-    itemLeadingIcon = Icons.Default.History,
+    emptyStateIcon = ClinRefIcons.Filled.History,
+    itemLeadingIcon = ClinRefIcons.Filled.History,
     removedSnackbarMessage = { count -> if (count == 1) "History removed" else "$count history items removed" },
     removeAccessibilityLabel = "Remove from history",
     swipeActionLabel = "Delete",

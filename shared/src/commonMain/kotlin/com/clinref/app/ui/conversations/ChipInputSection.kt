@@ -12,9 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -47,7 +45,7 @@ fun ChipInputSection(
             )
             Spacer(modifier = Modifier.width(8.dp))
             IconButton(onClick = onAdd) {
-                Icon(Icons.Default.Add, contentDescription = "Add $label")
+                Icon(ClinRefIcons.Filled.Add, contentDescription = "Add $label")
             }
         }
         if (items.isNotEmpty()) {
@@ -63,7 +61,7 @@ fun ChipInputSection(
                         label = { Text(item, style = MaterialTheme.typography.labelMedium) },
                         trailingIcon = {
                             Icon(
-                                imageVector = Icons.Default.Close,
+                                imageVector = ClinRefIcons.Filled.Close,
                                 contentDescription = "Remove $item",
                                 modifier = Modifier.size(16.dp)
                             )

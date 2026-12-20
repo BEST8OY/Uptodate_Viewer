@@ -1,8 +1,6 @@
 package com.clinref.app.ui.favorites
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
+import com.clinref.app.ui.icons.ClinRefIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -24,8 +22,8 @@ private val FavoritesStrings = TopicCollectionStrings(
     clearAllDialogText = "This will remove all items from your favorites.",
     clearAllActionDescription = "Clear all favorites",
     emptyStateText = "No favorites yet",
-    emptyStateIcon = Icons.Default.FavoriteBorder,
-    itemLeadingIcon = Icons.Default.Favorite,
+    emptyStateIcon = ClinRefIcons.Filled.FavoriteBorder,
+    itemLeadingIcon = ClinRefIcons.Filled.Favorite,
     removedSnackbarMessage = { count -> if (count == 1) "Favorite removed" else "$count favorites removed" },
     removeAccessibilityLabel = "Remove from favorites",
 )

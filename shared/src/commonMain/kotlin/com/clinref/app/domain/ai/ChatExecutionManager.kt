@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.util.UUID
+import kotlin.uuid.Uuid
 
 /**
  * Application-scoped singleton coordinator for clinical AI synthesis sessions.
@@ -84,7 +84,7 @@ class ChatExecutionManager(
             return false
         }
 
-        val pendingAssistantId = UUID.randomUUID().toString()
+        val pendingAssistantId = Uuid.random().toString()
         val turnContext = TurnContext(messageId = pendingAssistantId)
         activeTurn = turnContext
         _activeConversationId.value = conversationId
@@ -96,7 +96,7 @@ class ChatExecutionManager(
 
             val patientProfile: PatientProfile?
             val config: AiConfiguration
-            val userMessageId = UUID.randomUUID().toString()
+            val userMessageId = Uuid.random().toString()
             try {
                 val userMsg = MessageEntity(
                     id = userMessageId,
@@ -284,7 +284,7 @@ class ChatExecutionManager(
 
         scope.launch {
             val cancelMsg = MessageEntity(
-                id = pendingId ?: UUID.randomUUID().toString(),
+                id = pendingId ?: Uuid.random().toString(),
                 conversationId = conversationId,
                 role = "cancelled",
                 content = "[Clinical generation session terminated by operator]",

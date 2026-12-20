@@ -1061,7 +1061,7 @@ class ClinicalOrchestratorTest {
         assertFalse("Prompt MUST NOT include error message", historyContents.any { it.contains("An error occurred") })
         assertFalse("Prompt MUST NOT include cancelled message", historyContents.any { it.contains("Cancelled generation") })
 
-        firstPrompt.messages.zipWithNext { a, b ->
+        firstPrompt.messages.zipWithNext().forEach { (a, b) ->
             assertFalse("Prompt MUST NOT contain consecutive Message.User messages", a is Message.User && b is Message.User)
         }
     }

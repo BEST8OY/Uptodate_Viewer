@@ -8,7 +8,7 @@ import com.clinref.app.domain.ai.PatientProfile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.util.UUID
+import kotlin.uuid.Uuid
 data class ConversationBackup(
     val entity: ConversationEntity,
     val messages: List<MessageEntity> = emptyList()
@@ -31,7 +31,7 @@ class ConversationRepository(
     }
 
     suspend fun createConversation(title: String, patientProfile: PatientProfile): String {
-        val id = UUID.randomUUID().toString()
+        val id = Uuid.random().toString()
         val now = System.currentTimeMillis()
         conversationDao.insert(
             ConversationEntity(
