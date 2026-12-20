@@ -53,6 +53,21 @@ data class EvaluatedExtensionTrace(
     val variablesDelta: Map<String, PathwayValue>
 )
 
+data class ReviewPlanSummaryItem(
+    val id: String,
+    val label: String?,
+    val htmlContent: String
+)
+
+data class ReviewPlanStep(
+    val stepNumber: Int,
+    val nodeId: String,
+    val titleHtml: String,
+    val selectedAnswerHtml: String?,
+    val summaryItems: List<ReviewPlanSummaryItem>,
+    val isCurrentStep: Boolean
+)
+
 /**
  * Pure Kotlin stateful runtime for navigating pathways, evaluating `autoRouteFormula`
  * and `enableFormula`, running all 629 order sets and 19 calculators, and snapshotting/
@@ -95,6 +110,109 @@ class PathwaySession(
                     document.extensionNode(link.to) != null &&
                     isExtensionLinkVisible(link, snapshot.variables)
             }
+    }
+
+    /**
+     * Builds the clinician's chronological Review Plan across `activePathNodeIds`:
+     * selected branch answers, completed order set/calculator summaries, and resolved
+     * `isSummaryLink = true` content extensions (skipping any with unset `$(...)` placeholders).
+     */
+    fun buildReviewPlan(): List<ReviewPlanStep> {
+        val vars = snapshot.variables
+        return snapshot.activePathNodeIds.mapIndexedNotNull { idx, nodeId ->
+            val node = document.contentNode(nodeId) ?: return@mapIndexedNotNull null
+            val selectedLink = snapshot.selectedLinkByNode[nodeId]?.let { document.contentLink(it) }
+            val selectedAnswerHtml = if (nodeId != snapshot.currentNodeId && selectedLink != null) {
+                selectedLink.title.ifBlank { selectedLink.shortLabel }.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+
+            val items = mutableListOf<ReviewPlanSummaryItem>()
+            for (link in getVisibleExtensionLinks(nodeId, includeSummaryLinks = true)) {
+                val extNode = document.extensionNode(link.to) ?: continue
+                when (val ext = extNode.extension) {
+                    is PathwayExtension.Content -> {
+                        if (!link.isSummaryLink || ext.content.isBlank()) continue
+                        val sentinel = "\u0000"
+                        val resolved = PathwayExpressionEngine.interpolateVariables(ext.content, vars, unsetFallback = sentinel)
+                        if (resolved.contains(sentinel)) continue
+                        items.add(
+                            ReviewPlanSummaryItem(
+                                id = link.id,
+                                label = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { extNode.title }).takeIf { it.isNotBlank() },
+                                htmlContent = resolved
+                            )
+                        )
+                    }
+                    is PathwayExtension.OrderSet -> {
+                        val trace = evaluateExtension(ext)
+                        if (trace.status == ExtensionCompletionStatus.COMPLETED && trace.summaryHtml.isNotBlank()) {
+                            val title = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { ext.title })
+                                .ifBlank { "Order Set" }
+                            items.add(
+                                ReviewPlanSummaryItem(
+                                    id = ext.id,
+                                    label = title,
+                                    htmlContent = trace.summaryHtml
+                                )
+                            )
+                        }
+                    }
+                    is PathwayExtension.Calculator -> {
+                        val trace = evaluateExtension(ext)
+                        if (trace.status == ExtensionCompletionStatus.COMPLETED && trace.summaryHtml.isNotBlank()) {
+                            val title = PathwayHtmlSanitizer.stripToPlainText(link.title.ifBlank { ext.title })
+                                .ifBlank { "Calculator" }
+                            items.add(
+                                ReviewPlanSummaryItem(
+                                    id = ext.id,
+                                    label = title,
+                                    htmlContent = trace.summaryHtml
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            ReviewPlanStep(
+                stepNumber = idx + 1,
+                nodeId = nodeId,
+                titleHtml = PathwayHtmlSanitizer.collapseFlowchartBreaks(node.title),
+                selectedAnswerHtml = selectedAnswerHtml?.let { PathwayHtmlSanitizer.collapseFlowchartBreaks(it) },
+                summaryItems = items,
+                isCurrentStep = nodeId == snapshot.currentNodeId
+            )
+        }
+    }
+
+    fun formatReviewPlanPlainText(): String {
+        val sb = StringBuilder()
+        val title = PathwayHtmlSanitizer.stripToPlainText(document.title)
+        if (title.isNotBlank()) {
+            sb.appendLine(title)
+            sb.appendLine()
+        }
+        buildReviewPlan().forEach { step ->
+            val stepTitle = PathwayHtmlSanitizer.stripToPlainText(step.titleHtml).ifBlank { "Step ${step.stepNumber}" }
+            sb.appendLine("${step.stepNumber}. $stepTitle")
+            step.selectedAnswerHtml?.let { ans ->
+                sb.appendLine("   Answer: ${PathwayHtmlSanitizer.stripToPlainText(ans)}")
+            }
+            step.summaryItems.forEach { item ->
+                val text = PathwayHtmlSanitizer.stripToPlainText(item.htmlContent)
+                if (text.isNotBlank()) {
+                    if (!item.label.isNullOrBlank()) {
+                        sb.appendLine("   ${item.label}: $text")
+                    } else {
+                        sb.appendLine("   $text")
+                    }
+                }
+            }
+            sb.appendLine()
+        }
+        return sb.toString().trim()
     }
 
     fun getExtensionState(extensionId: String): ExtensionRunState {

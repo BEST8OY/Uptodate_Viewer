@@ -311,6 +311,29 @@ class PathwayLiveDatabaseAuditTest {
             }
             assertTrue(optionIdFailures.isEmpty(), "Blank/duplicate option IDs found: $optionIdFailures")
 
+            // Every pathway (65/65) must expose a non-blank utd-abbreviation resource
+            val missingAbbr = parsedDocs.entries.filter { (_, d) -> d.abbreviationsResource == null }.map { it.key }
+            assertTrue(missingAbbr.isEmpty(), "Pathways missing abbreviationsResource: $missingAbbr")
+
+            // Verify compact layered DAG layout on real 102-node 120904 pathway (no overlap, labels present)
+            val adhfDoc = assertNotNull(parsedDocs["120904"])
+            val adhfGraph = PathwayFlowchartLayout.compute(adhfDoc)
+            assertEquals(102, adhfGraph.nodes.size)
+            assertTrue(
+                adhfGraph.width < 4500f,
+                "Expected compact layered width < 4500dp (was 11244dp with tree slots), got ${adhfGraph.width}"
+            )
+            adhfGraph.nodes.groupBy { it.depth }.forEach { (depth, row) ->
+                val sorted = row.sortedBy { it.x }
+                for (i in 1 until sorted.size) {
+                    assertTrue(
+                        sorted[i].x >= sorted[i - 1].x + sorted[i - 1].width - 0.1f,
+                        "Overlapping nodes at depth $depth: ${sorted[i - 1].id} and ${sorted[i].id}"
+                    )
+                }
+            }
+            assertTrue(adhfGraph.edges.any { it.label == "Yes" } && adhfGraph.edges.any { it.label == "No" })
+
             // Verify &thinsp; decoding (120065) and HTML-entity variable name interpolation (120428)
             assertEquals("a\u2009=\u2009b", decodeHtmlEntities("a&thinsp;=&thinsp;b"))
             assertEquals(

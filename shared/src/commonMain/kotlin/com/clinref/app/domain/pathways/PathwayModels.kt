@@ -51,6 +51,15 @@ data class PathwayDocument(
     val notifications: List<PathwayResource>
         get() = resources.values.filter { it.resourceType == "notification" }
 
+    /**
+     * Canonical abbreviations list (`resourceType == "section"`, `title == "utd-abbreviation"`).
+     * Picks the longest non-blank entry when a pathway carries duplicate/empty copies (e.g. 129531, 130991).
+     */
+    val abbreviationsResource: PathwayResource?
+        get() = resources.values
+            .filter { it.resourceType == "section" && it.title.equals("utd-abbreviation", ignoreCase = true) && it.content.isNotBlank() }
+            .maxByOrNull { it.content.length }
+
     val contentExtensionCount: Int
         get() = nodes.values.count { (it as? PathwayNode.ExtensionNode)?.extension is PathwayExtension.Content }
 

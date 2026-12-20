@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,12 +73,14 @@ import com.clinref.app.domain.pathways.PathwayLinkReference
 import com.clinref.app.domain.pathways.PathwayLinkTarget
 import com.clinref.app.domain.pathways.PathwaySession
 import com.clinref.app.domain.pathways.PathwaySessionSnapshot
+import com.clinref.app.domain.pathways.ReviewPlanStep
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.BottomSafeInsetsExcludingIme
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.adaptive.TopAndHorizontalSafeInsets
 import com.clinref.app.ui.common.BackHandler
 import com.clinref.app.ui.common.ClinRefErrorState
+import com.clinref.app.ui.common.setPlainText
 import com.clinref.app.ui.icons.ClinRefIcons
 import org.koin.compose.viewmodel.koinViewModel
 
@@ -105,11 +108,14 @@ fun PathwayViewerScreen(
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val clipboard = LocalClipboard.current
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
     // Check pane width (not outer window width) so split supporting panes don't crush two columns.
     val useTwoPane = adaptiveInfo.widthDp >= AdaptiveTokens.BreakpointWidthExpanded && !adaptiveInfo.isCompactHeight
     var selectedTab by rememberSaveable(pathwayId) { mutableIntStateOf(0) }
     var showRestartDialog by remember { mutableStateOf(false) }
+    var showAbbreviationsSheet by remember { mutableStateOf(false) }
+    var showReviewPlanSheet by remember { mutableStateOf(false) }
 
     val stepListState = rememberLazyListState()
     var savedScale by remember(pathwayId) { mutableFloatStateOf(0.85f) }
@@ -125,8 +131,30 @@ fun PathwayViewerScreen(
         stepListState.scrollToItem(0)
     }
 
-    BackHandler(enabled = uiState.activePopup != null || showRestartDialog) {
-        if (showRestartDialog) showRestartDialog = false else viewModel.dismissPopup()
+    BackHandler(
+        enabled = uiState.activePopup != null || showRestartDialog || showAbbreviationsSheet || showReviewPlanSheet
+    ) {
+        when {
+            showRestartDialog -> showRestartDialog = false
+            showAbbreviationsSheet -> showAbbreviationsSheet = false
+            showReviewPlanSheet -> showReviewPlanSheet = false
+            else -> viewModel.dismissPopup()
+        }
+    }
+
+    val openReviewPlan: () -> Unit = {
+        if (useTwoPane) showReviewPlanSheet = true else selectedTab = 2
+    }
+
+    val copyReviewPlan: () -> Unit = {
+        val session = viewModel.getSession()
+        if (session != null) {
+            val text = session.formatReviewPlanPlainText()
+            if (text.isNotBlank()) {
+                clipboard.setPlainText(text)
+                viewModel.showNotice("Review plan copied")
+            }
+        }
     }
 
     val handleLinkClick: (PathwayLinkReference) -> Unit = { ref ->
@@ -179,6 +207,22 @@ fun PathwayViewerScreen(
                                 contentDescription = if (uiState.showNotifications) "Hide clinical updates" else "Show clinical updates ($notifCount)",
                                 tint = if (uiState.showNotifications) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                    if (useTwoPane && uiState.document != null) {
+                        IconButton(
+                            onClick = { showReviewPlanSheet = true },
+                            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                        ) {
+                            Icon(ClinRefIcons.Filled.Description, contentDescription = "Review plan")
+                        }
+                    }
+                    if (uiState.document?.abbreviationsResource != null) {
+                        IconButton(
+                            onClick = { showAbbreviationsSheet = true },
+                            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                        ) {
+                            Icon(ClinRefIcons.AutoMirrored.Filled.MenuBook, contentDescription = "Abbreviations")
                         }
                     }
                     IconButton(onClick = { showRestartDialog = true }, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)) {
@@ -238,6 +282,7 @@ fun PathwayViewerScreen(
                             showNotifications = uiState.showNotifications,
                             listState = stepListState,
                             onLinkClick = handleLinkClick,
+                            onOpenReviewPlan = openReviewPlan,
                             viewModel = viewModel,
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
@@ -256,9 +301,14 @@ fun PathwayViewerScreen(
                                 onClick = { selectedTab = 1 },
                                 text = { Text("Flowchart") }
                             )
+                            Tab(
+                                selected = selectedTab == 2,
+                                onClick = { selectedTab = 2 },
+                                text = { Text("Review plan") }
+                            )
                         }
-                        if (selectedTab == 0) {
-                            StepPanel(
+                        when (selectedTab) {
+                            0 -> StepPanel(
                                 document = doc,
                                 session = session,
                                 snapshot = snap,
@@ -266,11 +316,11 @@ fun PathwayViewerScreen(
                                 showNotifications = uiState.showNotifications,
                                 listState = stepListState,
                                 onLinkClick = handleLinkClick,
+                                onOpenReviewPlan = openReviewPlan,
                                 viewModel = viewModel,
                                 modifier = Modifier.weight(1f).fillMaxWidth()
                             )
-                        } else {
-                            PathwayFlowchartCanvas(
+                            1 -> PathwayFlowchartCanvas(
                                 graph = graph,
                                 snapshot = snap,
                                 initialScale = savedScale,
@@ -285,6 +335,20 @@ fun PathwayViewerScreen(
                                 },
                                 modifier = Modifier.weight(1f).fillMaxWidth()
                             )
+                            else -> {
+                                val planSteps = remember(doc, snap) { session.buildReviewPlan() }
+                                ReviewPlanContent(
+                                    steps = planSteps,
+                                    variables = snap.variables,
+                                    onLinkClick = handleLinkClick,
+                                    onJumpToStep = { nodeId ->
+                                        viewModel.jumpToNode(nodeId)
+                                        selectedTab = 0
+                                    },
+                                    onCopyPlan = copyReviewPlan,
+                                    modifier = Modifier.weight(1f).fillMaxWidth()
+                                )
+                            }
                         }
                     }
                 }
@@ -340,6 +404,61 @@ fun PathwayViewerScreen(
             }
         }
     }
+
+    if (showAbbreviationsSheet) {
+        val abbr = uiState.document?.abbreviationsResource
+        if (abbr != null) {
+            ModalBottomSheet(onDismissRequest = { showAbbreviationsSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Abbreviations",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    PathwayHtmlContent(
+                        html = abbr.content,
+                        variables = uiState.snapshot?.variables.orEmpty(),
+                        onLinkClick = { ref ->
+                            showAbbreviationsSheet = false
+                            handleLinkClick(ref)
+                        }
+                    )
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+
+    if (showReviewPlanSheet) {
+        val doc = uiState.document
+        val snap = uiState.snapshot
+        val session = viewModel.getSession()
+        if (doc != null && snap != null && session != null) {
+            val planSteps = remember(doc, snap) { session.buildReviewPlan() }
+            ModalBottomSheet(onDismissRequest = { showReviewPlanSheet = false }) {
+                ReviewPlanContent(
+                    steps = planSteps,
+                    variables = snap.variables,
+                    onLinkClick = { ref ->
+                        showReviewPlanSheet = false
+                        handleLinkClick(ref)
+                    },
+                    onJumpToStep = { nodeId ->
+                        showReviewPlanSheet = false
+                        viewModel.jumpToNode(nodeId)
+                    },
+                    onCopyPlan = copyReviewPlan,
+                    title = "Review plan",
+                    modifier = Modifier.fillMaxWidth().height(520.dp)
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -351,6 +470,7 @@ private fun StepPanel(
     showNotifications: Boolean,
     listState: LazyListState,
     onLinkClick: (PathwayLinkReference) -> Unit,
+    onOpenReviewPlan: () -> Unit,
     viewModel: PathwayViewerViewModel,
     modifier: Modifier = Modifier
 ) {
@@ -560,8 +680,15 @@ private fun StepPanel(
                         )
                         Text(
                             text = "End of pathway branch",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            modifier = Modifier.weight(1f)
                         )
+                        FilledTonalButton(
+                            onClick = onOpenReviewPlan,
+                            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                        ) {
+                            Text("Review plan")
+                        }
                     }
                 }
             }
@@ -619,6 +746,155 @@ private fun StepPanel(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewPlanContent(
+    steps: List<ReviewPlanStep>,
+    variables: Map<String, com.clinref.app.domain.pathways.PathwayValue>,
+    onLinkClick: (PathwayLinkReference) -> Unit,
+    onJumpToStep: (String) -> Unit,
+    onCopyPlan: () -> Unit,
+    title: String? = null,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 72.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "plan_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title ?: "Decision path (${steps.size} ${if (steps.size == 1) "step" else "steps"})",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    if (title != null) {
+                        Text(
+                            text = "${steps.size} ${if (steps.size == 1) "step" else "steps"} reviewed",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onCopyPlan,
+                    enabled = steps.isNotEmpty(),
+                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    Icon(ClinRefIcons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Copy")
+                }
+            }
+        }
+
+        items(steps, key = { "plan_${it.stepNumber}_${it.nodeId}" }) { step ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (step.isCurrentStep) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                },
+                contentColor = if (step.isCurrentStep) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (step.isCurrentStep) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onJumpToStep(step.nodeId) }
+                    .pointerHoverIcon(PointerIcon.Hand)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (step.isCurrentStep) "Step ${step.stepNumber} · Current" else "Step ${step.stepNumber}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Icon(
+                            imageVector = ClinRefIcons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Jump to step ${step.stepNumber}",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (step.titleHtml.isNotBlank()) {
+                        PathwayHtmlContent(
+                            html = step.titleHtml,
+                            variables = variables,
+                            onLinkClick = onLinkClick,
+                            baseTextStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+
+                    step.selectedAnswerHtml?.let { answerHtml ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Text(
+                                text = "Selected:",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Box(modifier = Modifier.weight(1f)) {
+                                PathwayHtmlContent(
+                                    html = answerHtml,
+                                    variables = variables,
+                                    onLinkClick = onLinkClick,
+                                    baseTextStyle = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+
+                    step.summaryItems.forEach { summaryItem ->
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            summaryItem.label?.let { lbl ->
+                                Text(
+                                    text = lbl,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            PathwayHtmlContent(
+                                html = summaryItem.htmlContent,
+                                variables = variables,
+                                onLinkClick = onLinkClick,
+                                baseTextStyle = MaterialTheme.typography.bodySmall
+                            )
                         }
                     }
                 }
