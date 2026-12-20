@@ -468,7 +468,12 @@ class PathwaySession(
                         val selectedOptId = state.radioSelections[node.id]
                         val selectedOpt = selectedOptId?.let { id -> node.options.firstOrNull { it.id == id } }
                         if (selectedOpt != null) {
-                            val valObj = PathwayValue.fromRaw(selectedOpt.selectedValue.ifEmpty { selectedOpt.title })
+                            val rawValue = PathwayExpressionEngine.interpolateVariables(
+                                selectedOpt.selectedValue.ifEmpty { selectedOpt.title },
+                                mergedVars,
+                                unsetFallback = ""
+                            )
+                            val valObj = PathwayValue.fromRaw(rawValue)
                             setVar(node.variable, valObj)
                             node.options.forEach { opt ->
                                 if (opt.id == selectedOpt.id && opt.variable.isNotBlank()) {

@@ -444,10 +444,22 @@ object PathwayDocumentParser {
 
     private fun parseChoiceOptions(arr: JsonArray?): List<ChoiceOption> {
         if (arr == null) return emptyList()
-        return arr.mapNotNull { elem ->
-            val obj = elem as? JsonObject ?: return@mapNotNull null
+        val usedIds = HashSet<String>(arr.size)
+        return arr.mapIndexedNotNull { idx, elem ->
+            val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val rawId = obj.str("id")
+            val optionId = if (rawId.isNotEmpty() && usedIds.add(rawId)) {
+                rawId
+            } else {
+                var candidate = "opt_$idx"
+                var suffix = 1
+                while (!usedIds.add(candidate)) {
+                    candidate = "opt_${idx}_${suffix++}"
+                }
+                candidate
+            }
             ChoiceOption(
-                id = obj.str("id"),
+                id = optionId,
                 title = obj.str("title"),
                 variable = obj.str("variable"),
                 selectedValue = obj.str("selectedValue"),

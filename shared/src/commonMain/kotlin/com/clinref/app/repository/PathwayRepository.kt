@@ -52,15 +52,17 @@ class PathwayRepository(
                 documentCache[key] = hit // promote to MRU for true LRU eviction
                 return@withContext hit
             }
-            val parsed = pathwayDao.getPathwayDocument(key) ?: return@withContext null
-            val canonicalKey = normalizePathwayId(parsed.id).ifEmpty { key }
+        }
+        val parsed = pathwayDao.getPathwayDocument(key) ?: return@withContext null
+        val canonicalKey = normalizePathwayId(parsed.id).ifEmpty { key }
+        synchronized(cacheLock) {
             while (documentCache.size >= MAX_CACHE_SIZE) {
                 val oldest = documentCache.entries.firstOrNull()?.key ?: break
                 documentCache.remove(oldest)
             }
             documentCache[canonicalKey] = parsed
-            parsed
         }
+        parsed
     }
 
     suspend fun getAvailablePathwayIds(): Set<String> = withContext(ioDispatcher) {

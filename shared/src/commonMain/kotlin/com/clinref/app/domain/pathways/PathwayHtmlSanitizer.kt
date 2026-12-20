@@ -349,9 +349,6 @@ object PathwayHtmlSanitizer {
                 if (children.isEmpty()) null else listOf(Block.BlockQuote(children))
             }
             "div" -> {
-                // Skip tooltip-only hidden UI chrome elements from the legacy Angular editor
-                val cls = el.attrs["class"].orEmpty()
-                if (cls.contains("wk-tooltip") || cls.contains("tf-content-tooltip")) return null
                 convertBlockChildren(el.children).takeIf { it.isNotEmpty() }
             }
             else -> convertBlockChildren(el.children).takeIf { it.isNotEmpty() }
@@ -400,7 +397,7 @@ object PathwayHtmlSanitizer {
                             val resourceId = node.attrs["tf-resource-id"]?.trim()?.takeIf { it.isNotEmpty() }
                             val isPopup = cls.contains("tf-info-popup")
                             when {
-                                cls.contains("wk-tooltip") || cls.contains("tf-disabled-tooltip") -> {
+                                cls.contains("wk-tooltip") || cls.contains("tf-disabled-tooltip") || cls.contains("tf-content-tooltip") -> {
                                     // Drop legacy Angular floating tooltip markup
                                 }
                                 dataType == "mention" -> {

@@ -8,7 +8,7 @@ import kotlin.math.exp
  * appearing in `utdpathways.db` (`contentLink.autoRouteFormula`, `extensionLink.formula`,
  * `function.expression`, `if.expression`, and `decision.options[].value`).
  *
- * Supported functions (audited across all 1,241 expressions in the database):
+ * Supported functions (audited across all 1,888 expressions in the database):
  * - `round(x, decimals = 0)`
  * - `tfFormat(x, decimals = 1)` (fixed-decimal string matching `vendor-wk.js`)
  * - `exp(x)`
@@ -32,7 +32,7 @@ object PathwayExpressionEngine {
     private val mentionAttrIdRegex = Regex("""data-id\s*=\s*["']([A-Za-z0-9_.-]+)["']""", RegexOption.IGNORE_CASE)
     private val mentionAttrTypeRegex = Regex("""data-type\s*=\s*["']mention["']""", RegexOption.IGNORE_CASE)
     private val templateTokenRegex = Regex(
-        """<span([^>]*)>.*?</span>|\$\(\s*([A-Za-z0-9_.-]+)\s*(?:\|\s*(?:"([^"]*)"|'([^']*)'|&quot;(.*?)&quot;)\s*)?\)""",
+        """<span([^>]*)>.*?</span>|\$\(\s*((?:[A-Za-z0-9_.<>-]|&[a-zA-Z]+;)+)\s*(?:\|\s*(?:"([^"]*)"|'([^']*)'|&quot;(.*?)&quot;)\s*)?\)""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
 
@@ -132,7 +132,7 @@ object PathwayExpressionEngine {
                 val id = mentionAttrIdRegex.find(spanAttrs)?.groupValues?.get(1) ?: return@replace m.value
                 variables[id]?.asDisplayString() ?: unsetFallback
             } else {
-                val varName = m.groupValues[2]
+                val varName = decodeHtmlEntities(m.groupValues[2])
                 val explicitFallback = when {
                     m.groups[3] != null -> decodeHtmlEntities(m.groupValues[3])
                     m.groups[4] != null -> decodeHtmlEntities(m.groupValues[4])
@@ -528,6 +528,7 @@ private val namedEntities = mapOf(
     "quot" to "\"",
     "apos" to "'",
     "nbsp" to " ",
+    "thinsp" to "\u2009",
     "rsquo" to "’",
     "lsquo" to "‘",
     "rdquo" to "”",

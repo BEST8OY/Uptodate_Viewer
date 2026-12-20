@@ -285,7 +285,41 @@ class PathwayLiveDatabaseAuditTest {
             }
             val curbState = curbSession.getExtensionState(curbCalc.id)
             assertEquals(ExtensionCompletionStatus.COMPLETED, curbState.status)
+            assertEquals("2", curbSession.getSnapshot().variables["CURB65_features"]?.asDisplayString())
             assertTrue(curbState.computedSummaryHtml.isNotBlank())
+
+            // Every Radio and Multi option across all 65 docs must have a non-blank, unique id
+            val optionIdFailures = mutableListOf<String>()
+            for ((pid, doc) in parsedDocs) {
+                for (node in doc.nodes.values) {
+                    val innerNodes = when (val ext = (node as? PathwayNode.ExtensionNode)?.extension) {
+                        is PathwayExtension.OrderSet -> ext.nodes
+                        is PathwayExtension.Calculator -> ext.nodes
+                        else -> continue
+                    }
+                    for (inner in innerNodes) {
+                        val opts = when (inner) {
+                            is ExtensionInnerNode.Radio -> inner.options
+                            is ExtensionInnerNode.Multi -> inner.options
+                            else -> continue
+                        }
+                        if (opts.any { it.id.isBlank() } || opts.map { it.id }.toSet().size != opts.size) {
+                            optionIdFailures.add("$pid:${inner.id}")
+                        }
+                    }
+                }
+            }
+            assertTrue(optionIdFailures.isEmpty(), "Blank/duplicate option IDs found: $optionIdFailures")
+
+            // Verify &thinsp; decoding (120065) and HTML-entity variable name interpolation (120428)
+            assertEquals("a\u2009=\u2009b", decodeHtmlEntities("a&thinsp;=&thinsp;b"))
+            assertEquals(
+                "yes",
+                PathwayExpressionEngine.interpolateVariables(
+                    "$(solid_hypoechoic_&gt;1.5cm)",
+                    mapOf("solid_hypoechoic_>1.5cm" to PathwayValue.StringValue("yes"))
+                )
+            )
 
             // Verify missing ID lookup returns graceful Unavailable (never crashes)
             val crcDoc = assertNotNull(parsedDocs["120417"])
@@ -343,6 +377,57 @@ class PathwayLiveDatabaseAuditTest {
                 assertEquals(firstMealOpt.selectedValue, v?.asDisplayString(), "Selecting 1 meal must NOT coerce to sentinel 1")
                 assertFalse(PathwayExpressionEngine.evaluateBoolean("$(prandial_to_adjust_meal) == 1", mealSession.getSnapshot().variables))
             }
+
+            // Verify Radio selectedValue $(...) interpolation on base/120323.html (basal_insulin_choice_hypo)
+            val insulinRadio = ExtensionInnerNode.Radio(
+                id = "r_insulin",
+                variable = "basal_insulin_choice_hypo",
+                options = listOf(
+                    ChoiceOption(id = "ins_0", title = "glargine", selectedValue = "glargine")
+                )
+            )
+            val interpRadio = ExtensionInnerNode.Radio(
+                id = "r_hypo",
+                variable = "hypo_action",
+                options = listOf(
+                    ChoiceOption(
+                        id = "opt_0",
+                        title = "Reduce dose",
+                        selectedValue = "Decrease $(basal_insulin_choice_hypo) dose by 20 to 50%"
+                    )
+                )
+            )
+            val interpExt = PathwayExtension.OrderSet(
+                id = "interp_ext",
+                nodes = listOf(
+                    ExtensionInnerNode.Start("s"),
+                    insulinRadio,
+                    interpRadio,
+                    ExtensionInnerNode.Endpoint("ep", summary = "$(hypo_action)")
+                ),
+                connections = listOf(
+                    ExtensionConnection("c0", "s:out:0", "r_insulin:in"),
+                    ExtensionConnection("c1", "r_insulin:out:0", "r_hypo:in"),
+                    ExtensionConnection("c2", "r_hypo:out:0", "ep:in")
+                )
+            )
+            val interpDoc = PathwayDocument(
+                id = "interp_doc",
+                rootNodeId = "n",
+                title = "Interp",
+                nodes = mapOf(
+                    "n" to PathwayNode.ContentNode(id = "n", extensionIds = listOf("el")),
+                    "el" to PathwayNode.ExtensionLink(id = "el", from = "n", to = "en"),
+                    "en" to PathwayNode.ExtensionNode(id = "en", extension = interpExt)
+                )
+            )
+            val interpSession = PathwaySession(interpDoc)
+            interpSession.selectRadioOption(interpExt, "r_insulin", "ins_0")
+            interpSession.selectRadioOption(interpExt, "r_hypo", "opt_0")
+            assertEquals(
+                "Decrease glargine dose by 20 to 50%",
+                interpSession.getSnapshot().variables["hypo_action"]?.asDisplayString()
+            )
 
             // Verify nested <a><a> flattening on base/119989.html
             val copdDoc = assertNotNull(parsedDocs["119989"])
