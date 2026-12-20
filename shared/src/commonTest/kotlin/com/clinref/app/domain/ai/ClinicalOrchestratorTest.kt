@@ -3106,7 +3106,7 @@ class ClinicalOrchestratorTest {
         coVerify(exactly = 1) { medicalDatabaseTools.getGraphicContent("122822") }
     }
 
-    private fun makeOverflowDecisionClient(topicId: String = "", topicScore: Double = 2.9, secScore: Double = 2.5): DecisionClient {
+    private fun makeMultiSectionDecisionClient(topicId: String = "", topicScore: Double = 2.9, secScore: Double = 2.5): DecisionClient {
         val json = AiJsonUtils.json
         return DecisionClient(
             transport = DecisionTransport { reqJson ->
@@ -3231,81 +3231,48 @@ class ClinicalOrchestratorTest {
     }
 
     @Test
-    fun `rerank auto-chained searchTopics with overview overflow exposes overflow to Stage 1 and clears latch after fetch`() = runTest {
+    fun `rerank auto-chained searchTopics with more sections than topKSections short-circuits directly to Stage 2`() = runTest {
         val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
-        val query = "sepsis overflow"
-        val topicId = "Topic-Overflow"
-        val topicTitle = "Sepsis management overflow"
-        val compactTopicId = "Topic-Followup"
+        val query = "sepsis broad"
+        val topicId = "Topic-Broad"
+        val topicTitle = "Sepsis management broad"
 
         coEvery { medicalDatabaseTools.searchTopics(query, 25) } returns SearchTopicsResponse(
             query = query,
             results = listOf(SearchResultTopicItem(topicId, topicTitle, "medical")),
             matchType = "exact"
         )
-        coEvery { medicalDatabaseTools.searchTopics("followup", 25) } returns SearchTopicsResponse(
-            query = "followup",
-            results = listOf(SearchResultTopicItem(compactTopicId, "Followup topic", "medical")),
-            matchType = "exact"
-        )
         coEvery { medicalDatabaseTools.getTopicOverview(topicId) } returns TopicOverviewResponse(
             topicId = topicId,
             title = topicTitle,
             topicType = "medical",
-            sections = (1..10).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx", level = 1) }
+            sections = (1..22).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx", level = 1) }
         )
-        coEvery { medicalDatabaseTools.getTopicOverview(compactTopicId) } returns TopicOverviewResponse(
-            topicId = compactTopicId,
-            title = "Followup topic",
-            topicType = "medical",
-            sections = listOf(OutlineSectionItem(id = "F1", title = "Followup", level = 1))
-        )
-        val prefetchedIds = (1..8).map { "S$it" }
+        val prefetchedIds = (1..19).map { "S$it" }
         coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) } returns TopicSectionsResponse(
             topicId = topicId,
             topicTitle = topicTitle,
             sectionTitles = prefetchedIds.associateWith { it.replace("S", "Section ") },
             markdown = prefetchedIds.joinToString("\n\n") { sid -> "=== Section: $sid ===\nPrefetched detail for $sid." }
         )
-        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("S9", "S10")) } returns TopicSectionsResponse(
-            topicId = topicId,
-            topicTitle = topicTitle,
-            sectionTitles = mapOf("S9" to "Section 9", "S10" to "Section 10"),
-            markdown = "=== Section: S9 ===\nOverflow section 9 clinical detail.\n\n=== Section: S10 ===\nOverflow section 10 clinical detail."
-        )
-        coEvery { medicalDatabaseTools.getTopicSectionsText(compactTopicId, listOf("F1")) } returns TopicSectionsResponse(
-            topicId = compactTopicId,
-            topicTitle = "Followup topic",
-            sectionTitles = mapOf("F1" to "Followup"),
-            markdown = "=== Section: F1 ===\nFollowup detail."
-        )
         every { medicalDatabaseTools.getTopicTitle(any()) } returns topicTitle
         every { medicalDatabaseTools.getSectionTitle(any(), any()) } returns "Section"
-
-        val decisionClient = makeOverflowDecisionClient()
 
         var round = 0
         executor.executeHandler = { _, _, _ ->
             round++
-            when (round) {
-                1 -> Message.Assistant(
+            if (round == 1) {
+                Message.Assistant(
                     parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"$query"}""")),
                     metaInfo = meta
                 )
-                2 -> Message.Assistant(
-                    parts = listOf(MessagePart.Tool.Call(id = "c2", tool = "getTopicSectionsText", args = """{"topicId":"$topicId","sectionIds":["S9","S10"]}""")),
-                    metaInfo = meta
-                )
-                3 -> Message.Assistant(
-                    parts = listOf(MessagePart.Tool.Call(id = "c3", tool = "searchTopics", args = """{"query":"followup"}""")),
-                    metaInfo = meta
-                )
-                else -> error("Round 3 auto-prefetched compact followup after overflow cleared — should short-circuit to Stage 2!")
+            } else {
+                error("Stage 1 should have short-circuited directly to Stage 2!")
             }
         }
         executor.streamingHandler = { _, _, _ ->
             flow {
-                emit(StreamFrame.TextDelta("Overflow section 9 clinical detail."))
+                emit(StreamFrame.TextDelta("Prefetched detail for S19."))
                 emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
             }
         }
@@ -3318,101 +3285,20 @@ class ClinicalOrchestratorTest {
             model = model,
             providerParams = null,
             streamingManager = streamingManager,
-            decisionClient = decisionClient,
-            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true, topKSections = 8)
+            decisionClient = makeMultiSectionDecisionClient(),
+            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
         )
 
-        assertEquals("Overflow section 9 clinical detail.", result.content)
-        // Round 1 (search+overflow blocks) -> Round 2 (fetch S9/S10 clears latch) -> Round 3 (compact search short-circuits!)
-        assertEquals(3, executor.executedPrompts.size)
-        val round1ToolResult = executor.executedPrompts[1].messages
-            .flatMap { it.parts }
-            .filterIsInstance<MessagePart.Tool.Result>()
-            .first { it.tool == "searchTopics" }
-            .output
-        val searchRerank = AiJsonUtils.json.parseToJsonElement(round1ToolResult).jsonObject["decisionRerank"]!!.jsonObject
-        val overflowArr = searchRerank["overflowSectionIds"]!!.jsonArray
-        assertEquals(listOf("S9", "S10"), overflowArr.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
-        assertTrue(overflowArr.all { it.jsonObject["topicId"]?.jsonPrimitive?.contentOrNull == topicId })
-        assertTrue(searchRerank["hint"]!!.jsonPrimitive.contentOrNull.orEmpty().contains("S9, S10"))
-        assertTrue(round1ToolResult.contains("Prefetched detail for S8."))
+        assertEquals("Prefetched detail for S19.", result.content)
+        assertEquals(1, executor.executedPrompts.size)
         coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) }
-        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("S9", "S10")) }
-        val synthesisMsg = executor.streamingPrompts.first().messages.last().parts.joinToString("\n") { it.toString() }
-        assertTrue(synthesisMsg.contains("Overflow section 9 clinical detail."))
     }
 
     @Test
-    fun `rerank direct getTopicOverview with overflow exposes overflow hint and blocks Stage 1 short-circuit`() = runTest {
+    fun `rerank auto-chained searchTopics with compact overview short-circuits to Stage 2 in Round 1`() = runTest {
         val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
-        val topicId = "Topic-DirectOverflow"
-        val topicTitle = "Direct overview overflow"
-        coEvery { medicalDatabaseTools.getTopicOverview(topicId) } returns TopicOverviewResponse(
-            topicId = topicId,
-            title = topicTitle,
-            topicType = "medical",
-            sections = (1..10).map { idx -> OutlineSectionItem(id = "S$idx", title = "Section $idx", level = 1) }
-        )
-        val prefetchedIds = (1..8).map { "S$it" }
-        coEvery { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) } returns TopicSectionsResponse(
-            topicId = topicId,
-            topicTitle = topicTitle,
-            sectionTitles = prefetchedIds.associateWith { "Section ${it.removePrefix("S")}" },
-            markdown = prefetchedIds.joinToString("\n\n") { sid -> "=== Section: $sid ===\nDetail for $sid." }
-        )
-        every { medicalDatabaseTools.getTopicTitle(topicId) } returns topicTitle
-        every { medicalDatabaseTools.getSectionTitle(any(), any()) } returns "Section"
-
-        var round = 0
-        executor.executeHandler = { _, _, _ ->
-            round++
-            if (round == 1) {
-                Message.Assistant(
-                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "getTopicOverview", args = """{"topicId":"$topicId"}""")),
-                    metaInfo = meta
-                )
-            } else {
-                Message.Assistant(parts = listOf(MessagePart.Text("Evidence retrieved.")), metaInfo = meta)
-            }
-        }
-        executor.streamingHandler = { _, _, _ ->
-            flow {
-                emit(StreamFrame.TextDelta("Direct overflow detail."))
-                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
-            }
-        }
-
-        val result = orchestrator.runTurn(
-            question = "Broad direct overview?",
-            patientProfile = PatientProfile(),
-            chatHistory = emptyList(),
-            executor = executor,
-            model = model,
-            providerParams = null,
-            streamingManager = streamingManager,
-            decisionClient = makeOverflowDecisionClient(),
-            decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true, topKSections = 8)
-        )
-
-        assertEquals("Direct overflow detail.", result.content)
-        assertEquals(2, executor.executedPrompts.size)
-        val ovToolResult = executor.executedPrompts[1].messages
-            .flatMap { it.parts }
-            .filterIsInstance<MessagePart.Tool.Result>()
-            .first { it.tool == "getTopicOverview" }
-            .output
-        val ovRerank = AiJsonUtils.json.parseToJsonElement(ovToolResult).jsonObject["decisionRerank"]!!.jsonObject
-        assertTrue(ovRerank["hint"]!!.jsonPrimitive.contentOrNull.orEmpty().contains("Additional relevant sections (overflowSectionIds): S9, S10."))
-        assertEquals(listOf("S9", "S10"), ovRerank["overflowSectionIds"]!!.jsonArray.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
-        coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) }
-        coVerify(exactly = 0) { medicalDatabaseTools.getTopicSectionsText(topicId, listOf("S9", "S10")) }
-    }
-
-    @Test
-    fun `rerank auto-chained searchTopics without overview overflow still short-circuits to Stage 2 in Round 1`() = runTest {
-        val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
-        val query = "sepsis no overflow"
-        val topicId = "Topic-NoOverflow"
+        val query = "sepsis compact"
+        val topicId = "Topic-Compact"
         val topicTitle = "Sepsis management compact"
 
         coEvery { medicalDatabaseTools.searchTopics(query, 25) } returns SearchTopicsResponse(
@@ -3445,7 +3331,7 @@ class ClinicalOrchestratorTest {
                     metaInfo = meta
                 )
             } else {
-                error("Stage 1 should have short-circuited directly to Stage 2 when overflow is empty!")
+                error("Stage 1 should have short-circuited directly to Stage 2!")
             }
         }
         executor.streamingHandler = { _, _, _ ->
@@ -3463,7 +3349,7 @@ class ClinicalOrchestratorTest {
             model = model,
             providerParams = null,
             streamingManager = streamingManager,
-            decisionClient = makeOverflowDecisionClient(),
+            decisionClient = makeMultiSectionDecisionClient(),
             decisionConfig = DecisionConfig(enableRetrievalRerank = true, autoPrefetch = true)
         )
 

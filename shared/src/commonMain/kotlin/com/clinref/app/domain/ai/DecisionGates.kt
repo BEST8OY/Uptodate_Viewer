@@ -45,8 +45,7 @@ data class DecisionConfig(
         const val DEFAULT_SECTION_THRESHOLD = 1.8
         const val DEFAULT_TABLE_THRESHOLD = 1.7
         const val DEFAULT_TOPIC_THRESHOLD = 1.5
-        const val DEFAULT_TOP_K_SECTIONS = 10
-        const val DEFAULT_MAX_OVERFLOW_SECTIONS = 12
+        const val DEFAULT_TOP_K_SECTIONS = 19
         const val DEFAULT_TOP_K_TABLES = 4
         const val DEFAULT_TOP_K_TOPICS = 5
         const val DEFAULT_SEARCH_DRUG_THRESHOLD = 0.70
@@ -91,7 +90,6 @@ data class OverviewRerankResult(
     val recommendedSectionIds: List<String> = emptyList(),
     val recommendedGraphicIds: List<String> = emptyList(),
     val recommendedRelatedTopics: List<RankedItem> = emptyList(),
-    val overflowSectionIds: List<RankedItem> = emptyList(),
     val needsDrugMonograph: Boolean = false,
     val drugMonographProb: Double = 0.0,
     val needsAdditionalSource: Boolean = false,
@@ -645,114 +643,41 @@ object DecisionGates {
         val rankedRelated = extractRankedItems(relKeyToItem, batch, kind = "related_topic") { it.id to it.title }
 
         // Leaf-first parent penalty:
-        // - Always penalize root (level 1) ancestors when any descendant passes threshold.
-        // - Penalize level 2+ parents whenever any descendant passes threshold so only the exact qualifying
-        //   leaf subsections are fetched (ancestor lead-in context is injected automatically by getTopicSectionsText),
-        //   unless >= 75% of direct children pass sectionScoreThreshold.
+        // Penalize any ancestor whenever a descendant passes sectionScoreThreshold so only the exact qualifying
+        // leaf subsections are fetched (ancestor lead-in context is injected automatically by getTopicSectionsText).
         val sectionLevelMap = overview.sections.associate { it.id to it.level }
         val descendantsMap = computeDescendantsMap(overview.sections)
-        val directChildrenMap = overview.sections
-            .filter { it.id.isNotBlank() && !it.parentId.isNullOrBlank() }
-            .groupBy { it.parentId!! }
         val scoreById = rankedSections.associate { it.id to it.score }
 
         val penalizedParents = HashSet<String>()
-        val retainedParents = HashSet<String>()
 
         for (sec in rankedSections) {
             if (sec.score < config.sectionScoreThreshold) continue
             val descendants = descendantsMap[sec.id].orEmpty()
             if (descendants.isEmpty()) continue
-            val descScores = descendants.mapNotNull { d -> scoreById[d.id]?.let { d to it } }
-            val qualifyingDesc = descScores.filter { it.second >= config.sectionScoreThreshold }
-            if (qualifyingDesc.isEmpty()) continue
-
-            val level = sectionLevelMap[sec.id] ?: 1
-            if (level == 1) {
-                penalizedParents.add(sec.id)
-                continue
+            val hasQualifyingDescendant = descendants.any { d ->
+                (scoreById[d.id] ?: 0.0) >= config.sectionScoreThreshold
             }
-
-            val directChildren = directChildrenMap[sec.id].orEmpty().ifEmpty { descendants }
-            val directPassingCount = directChildren.count { (scoreById[it.id] ?: 0.0) >= config.sectionScoreThreshold }
-            val mostlyAllChildrenPass = directChildren.isNotEmpty() &&
-                directPassingCount * 4 >= directChildren.size * 3
-            if (mostlyAllChildrenPass) {
-                retainedParents.add(sec.id)
-            } else {
+            if (hasQualifyingDescendant) {
                 penalizedParents.add(sec.id)
             }
         }
 
-        // Guard-railed all-leaf parent roll-up: when any multi-child parent (level >= 1) has
-        // descendants that are ALL direct leaf children (level = parent.level + 1, count >= 2) and
-        // >= 75% pass sectionScoreThreshold, emit the parent once at the highest child's position
-        // so sibling leaves don't exhaust topKSections/overflow (e.g., L3 "Other micronutrients" -> 5 L4 leaves).
-        val rollupChildToParent = HashMap<String, String>()
-        val rollupParentIds = HashSet<String>()
-        val rollupBestChildScore = HashMap<String, Double>()
-        val rankedSectionIdSet = rankedSections.mapTo(HashSet()) { it.id }
-        for (sec in overview.sections) {
-            if (sec.level < 1 || sec.id.isBlank() || sec.id !in rankedSectionIdSet) continue
-            if (isSummaryAndRecommendationsTitle(sec.title)) continue
-            val descendants = descendantsMap[sec.id].orEmpty()
-            if (descendants.isEmpty()) continue
-            val directChildren = directChildrenMap[sec.id].orEmpty()
-            if (directChildren.size < 2 || descendants.size != directChildren.size) continue
-            val allDirectLeaves = descendants.all { desc ->
-                desc.id.isNotBlank() &&
-                    desc.level == sec.level + 1 &&
-                    desc.parentId == sec.id &&
-                    descendantsMap[desc.id].orEmpty().isEmpty()
-            }
-            if (!allDirectLeaves) continue
-            val directIds = directChildren.map { it.id }.filter { it.isNotBlank() }
-            if (directIds.size < 2 || directIds.size != directChildren.size) continue
-            val directPassingCount = directIds.count { (scoreById[it] ?: 0.0) >= config.sectionScoreThreshold }
-            if (directPassingCount * 4 >= directIds.size * 3) {
-                rollupParentIds.add(sec.id)
-                rollupBestChildScore[sec.id] = directIds.maxOf { scoreById[it] ?: 0.0 }
-                directIds.forEach { childId -> rollupChildToParent[childId] = sec.id }
-            }
-        }
-
-        fun applyLeafGroupRollup(sortedPassingIds: List<String>): List<String> {
-            if (rollupChildToParent.isEmpty() && rollupParentIds.isEmpty()) return sortedPassingIds
-            val result = mutableListOf<String>()
-            val emittedParents = HashSet<String>()
-            for (sid in sortedPassingIds) {
-                val targetParent = rollupChildToParent[sid]
-                if (targetParent != null) {
-                    if (emittedParents.add(targetParent)) result.add(targetParent)
-                    continue
-                }
-                if (sid in rollupParentIds) {
-                    if (emittedParents.add(sid)) result.add(sid)
-                    continue
-                }
-                result.add(sid)
-            }
-            return result
-        }
-
-        val rawSectionsPassing = rankedSections
-            .filter { it.score >= config.sectionScoreThreshold }
+        val sectionsPassing = rankedSections
+            .filter { it.score >= config.sectionScoreThreshold && it.id !in penalizedParents }
             .sortedWith(
                 compareByDescending<RankedItem> { item ->
                     val level = sectionLevelMap[item.id] ?: 1
                     val specificityBonus = when {
-                        item.id in retainedParents -> 0.26
                         level <= 1 -> 0.0
                         level == 2 -> 0.20
                         level == 3 -> 0.22
                         else -> 0.24
                     }
-                    val ancestorPenalty = if (item.id in penalizedParents) -1.25 else 0.0
-                    item.score + specificityBonus + ancestorPenalty
+                    item.score + specificityBonus
                 }.thenByDescending { it.confidence }
             )
             .map { it.id }
-        val sectionsPassing = applyLeafGroupRollup(rawSectionsPassing)
 
         val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50) {
             rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
@@ -760,7 +685,7 @@ object DecisionGates {
             null
         }
         val sectionsPassingWithoutSr = if (summaryRecItem != null) {
-            applyLeafGroupRollup(rawSectionsPassing.filter { it != summaryRecItem.id })
+            sectionsPassing.filter { it != summaryRecItem.id }
         } else {
             sectionsPassing
         }
@@ -806,18 +731,6 @@ object DecisionGates {
             .filter { it.score >= config.topicScoreThreshold }
             .take(config.topKTopics)
 
-        val rankedSectionById = rankedSections.associateBy { it.id }
-        val overflowSectionIds = deduplicatedPassingWithoutSr
-            .drop(config.topKSections)
-            .mapNotNull { sid ->
-                rankedSectionById[sid]?.let { item ->
-                    val boostedScore = rollupBestChildScore[sid]
-                    if (boostedScore != null && boostedScore > item.score) item.copy(score = boostedScore) else item
-                }
-            }
-            .filter { !isSummaryAndRecommendationsTitle(it.title) }
-            .take(DecisionConfig.DEFAULT_MAX_OVERFLOW_SECTIONS)
-
         return OverviewRerankResult(
             topicId = overview.topicId,
             topicTitle = overview.title,
@@ -827,7 +740,6 @@ object DecisionGates {
             recommendedSectionIds = recommendedSectionIds,
             recommendedGraphicIds = recommendedGraphicIds,
             recommendedRelatedTopics = recommendedRelated,
-            overflowSectionIds = overflowSectionIds,
             needsDrugMonograph = !isDrugTopic && drugProb >= config.overviewDrugMonographThreshold,
             drugMonographProb = drugProb,
             needsAdditionalSource = additionalSourceProb >= DecisionConfig.DEFAULT_ADDITIONAL_SOURCE_THRESHOLD,
@@ -854,8 +766,7 @@ object DecisionGates {
         needsAdditionalSource: Boolean = false,
         needsTableData: Boolean = false,
         promisingRelatedSummary: String? = null,
-        prefetchedPreview: String? = null,
-        overflowByTopic: Map<String, List<RankedItem>> = emptyMap()
+        prefetchedPreview: String? = null
     ): String {
         if (!rerank.ok || (rerank.topTopics.isEmpty() && rerank.rankedTopics.isEmpty())) {
             return toolJson
@@ -923,13 +834,6 @@ object DecisionGates {
         } else if (rerank.requiresTableData) {
             hintParts.add("Structured table data likely needed.")
         }
-        val nonEmptyOverflow = overflowByTopic.filterValues { it.isNotEmpty() }
-        if (nonEmptyOverflow.isNotEmpty()) {
-            val overflowSummary = nonEmptyOverflow.entries.joinToString("; ") { (tid, items) ->
-                "$tid: ${items.joinToString(", ") { it.id }}"
-            }
-            hintParts.add("Additional relevant sections (overflowSectionIds): $overflowSummary.")
-        }
 
         val finalRequiresDrug = if (isChained && autoPrefetched && !needsDrugMonograph) {
             false
@@ -967,25 +871,6 @@ object DecisionGates {
                 put("needsRelatedTopic", needsRelatedTopic)
                 put("needsAdditionalSource", needsAdditionalSource)
                 put("needsTableData", needsTableData)
-                if (nonEmptyOverflow.isNotEmpty()) {
-                    put(
-                        "overflowSectionIds",
-                        buildJsonArray {
-                            nonEmptyOverflow.forEach { (tid, items) ->
-                                items.forEach { item ->
-                                    add(
-                                        buildJsonObject {
-                                            put("topicId", tid)
-                                            put("id", item.id)
-                                            put("title", item.title)
-                                            put("score", formatScore(item.score).toDouble())
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    )
-                }
                 if (!prefetchedPreview.isNullOrBlank()) {
                     put("prefetchedPreview", prefetchedPreview)
                 }
@@ -1019,8 +904,7 @@ object DecisionGates {
         val hasAnyRecommendation = rerank.recommendedSectionIds.isNotEmpty() ||
             rerank.recommendedGraphicIds.isNotEmpty() ||
             (needsRelatedTopic && rerank.recommendedRelatedTopics.isNotEmpty()) ||
-            rerank.needsDrugMonograph ||
-            rerank.overflowSectionIds.isNotEmpty()
+            rerank.needsDrugMonograph
         if (!hasAnyRecommendation && !autoPrefetched) {
             return toolJson
         }
@@ -1038,11 +922,6 @@ object DecisionGates {
             hintParts.add("$secPrefix: ${rerank.recommendedSectionIds.joinToString(", ")}.")
         } else if (rerank.rankedSections.isNotEmpty() && rerank.rankedSections.all { it.score < 1.0 }) {
             hintParts.add("All sections in this topic scored low relevance (<1.0); check relatedTopics or refine searchTopics.")
-        }
-        if (rerank.overflowSectionIds.isNotEmpty()) {
-            hintParts.add(
-                "Additional relevant sections (overflowSectionIds): ${rerank.overflowSectionIds.joinToString(", ") { it.id }}."
-            )
         }
         if (rerank.recommendedGraphicIds.isNotEmpty()) {
             val gfxPrefix = if (autoPrefetched) {
@@ -1099,20 +978,6 @@ object DecisionGates {
                     }
                 }
             )
-            put(
-                "overflowSectionIds",
-                buildJsonArray {
-                    rerank.overflowSectionIds.forEach { item ->
-                        add(
-                            buildJsonObject {
-                                put("id", item.id)
-                                put("title", item.title)
-                                put("score", formatScore(item.score).toDouble())
-                            }
-                        )
-                    }
-                }
-            )
             put("needsDrugMonograph", rerank.needsDrugMonograph)
             put("needsRelatedTopic", needsRelatedTopic)
             put("needsAdditionalSource", rerank.needsAdditionalSource)
@@ -1133,7 +998,6 @@ object DecisionGates {
             val sectionsArr = obj["sections"] as? kotlinx.serialization.json.JsonArray
             if (sectionsArr != null && sectionsArr.size > 15) {
                 val keptSectionIds = rerank.recommendedSectionIds.toSet() +
-                    rerank.overflowSectionIds.map { it.id }.toSet() +
                     rerank.rankedSections.filter { it.score >= 1.0 }.map { it.id }.toSet()
                 if (keptSectionIds.isNotEmpty()) {
                     val prunedArr = buildJsonArray {

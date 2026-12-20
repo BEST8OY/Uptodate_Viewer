@@ -253,7 +253,6 @@ def filter_subsumed_sections(
 _MAX_OUTLINE_SECTIONS_TO_SCORE = 250
 _MAX_TABLE_GRAPHICS_TO_SCORE = 25
 _MAX_RELATED_TOPICS_TO_SCORE = 25
-_DEFAULT_MAX_OVERFLOW_SECTIONS = 12
 
 _SECTION_SPLIT_RE = re.compile(r"(?=^===\s*Section:)", re.MULTILINE)
 _TABLE_SPLIT_RE = re.compile(r"(?=^###\s*Graphic Table:)", re.MULTILINE)
@@ -270,7 +269,7 @@ class DecisionConfig(BaseModel):
     table_score_threshold: float = 1.7
     topic_score_threshold: float = 1.5
 
-    top_k_sections: int = 10
+    top_k_sections: int = 19
     top_k_tables: int = 4
     top_k_topics: int = 5
 
@@ -354,7 +353,6 @@ class OverviewRerankResult(BaseModel):
     topic_id: str = ""
     topic_title: str = ""
     recommended_section_ids: list[str] = Field(default_factory=list)
-    overflow_section_ids: list[RankedItem] = Field(default_factory=list)
     recommended_graphic_ids: list[str] = Field(default_factory=list)
     recommended_related_topic_ids: list[str] = Field(default_factory=list)
     section_scores: list[RankedItem] = Field(default_factory=list)
@@ -722,17 +720,14 @@ def rank_overview_items(
     gfx_scores = _extract_items(gfx_map, "table")
     rel_scores = _extract_items(rel_map, "related_topic")
 
-    # Leaf-first parent penalty (mirrors Kotlin DecisionGates.kt).
+    # Leaf-first parent penalty (mirrors Kotlin DecisionGates.kt):
+    # Penalize any ancestor whenever a descendant passes section_score_threshold so only the
+    # exact qualifying leaf subsections are fetched (ancestor lead-in context is injected automatically).
     section_level_map = {str(s.get("id")): int(s.get("level", 1)) for s in sections if s.get("id")}
     descendants_map = compute_descendants_map(sections)
-    direct_children_map: dict[str, list[dict[str, Any]]] = {}
-    for s in sections:
-        if s.get("id") and s.get("parentId"):
-            direct_children_map.setdefault(str(s["parentId"]), []).append(s)
     score_by_id = {s.id: s.score for s in sec_scores}
 
     penalized_parents: set[str] = set()
-    retained_parents: set[str] = set()
 
     for sec in sec_scores:
         if sec.score < cfg.section_score_threshold:
@@ -740,31 +735,12 @@ def rank_overview_items(
         descendants = descendants_map.get(sec.id) or []
         if not descendants:
             continue
-        desc_scores = [(d, score_by_id[str(d["id"])]) for d in descendants if str(d.get("id")) in score_by_id]
-        qualifying_desc = [(d, sc) for d, sc in desc_scores if sc >= cfg.section_score_threshold]
-        if not qualifying_desc:
-            continue
-
-        lv = section_level_map.get(sec.id, 1)
-        if lv == 1:
-            penalized_parents.add(sec.id)
-            continue
-
-        direct_children = direct_children_map.get(sec.id) or descendants
-        direct_passing = sum(
-            1 for d in direct_children if score_by_id.get(str(d.get("id")), 0.0) >= cfg.section_score_threshold
-        )
-        mostly_all_pass = bool(direct_children) and (direct_passing * 4 >= len(direct_children) * 3)
-        if mostly_all_pass:
-            retained_parents.add(sec.id)
-        else:
+        if any(score_by_id.get(str(d.get("id")), 0.0) >= cfg.section_score_threshold for d in descendants):
             penalized_parents.add(sec.id)
 
     def _sec_sort_key(item: RankedItem) -> tuple[float, float]:
         level = section_level_map.get(item.id, 1)
-        if item.id in retained_parents:
-            specificity_bonus = 0.26
-        elif level <= 1:
+        if level <= 1:
             specificity_bonus = 0.0
         elif level == 2:
             specificity_bonus = 0.20
@@ -772,77 +748,14 @@ def rank_overview_items(
             specificity_bonus = 0.22
         else:
             specificity_bonus = 0.24
-        ancestor_penalty = -1.25 if item.id in penalized_parents else 0.0
-        return (item.score + specificity_bonus + ancestor_penalty, item.confidence)
+        return (item.score + specificity_bonus, item.confidence)
 
     qualifying_sections = [
-        item for item in sec_scores if item.score >= cfg.section_score_threshold
+        item for item in sec_scores
+        if item.score >= cfg.section_score_threshold and item.id not in penalized_parents
     ]
     qualifying_sections.sort(key=_sec_sort_key, reverse=True)
     sections_passing = [item.id for item in qualifying_sections]
-
-    # Guard-railed all-leaf parent roll-up: when any multi-child parent (level >= 1) has
-    # descendants that are ALL direct leaf children (level == parent_level + 1, count >= 2)
-    # and >= 75% pass threshold, emit the parent once at the highest child's sorted position.
-    rollup_child_to_parent: dict[str, str] = {}
-    rollup_parent_ids: set[str] = set()
-    rollup_best_child_score: dict[str, float] = {}
-    section_title_map = {str(s.get("id")): str(s.get("title") or "") for s in sections if s.get("id")}
-    for sid in score_by_id:
-        parent_level = section_level_map.get(sid, 1)
-        if parent_level < 1 or is_summary_and_recommendations_title(section_title_map.get(sid, "")):
-            continue
-        descendants = descendants_map.get(sid) or []
-        if not descendants:
-            continue
-        direct_children = direct_children_map.get(sid) or []
-        if len(direct_children) < 2 or len(descendants) != len(direct_children):
-            continue
-        direct_ids: list[str] = []
-        all_direct_leaf_children = True
-        for desc in descendants:
-            did = str(desc.get("id") or "").strip()
-            if not did:
-                all_direct_leaf_children = False
-                break
-            if (
-                int(desc.get("level", 1)) != parent_level + 1
-                or str(desc.get("parentId") or "") != sid
-                or descendants_map.get(did)
-            ):
-                all_direct_leaf_children = False
-                break
-            direct_ids.append(did)
-        if not all_direct_leaf_children or len(direct_ids) < 2 or len(direct_ids) != len(direct_children):
-            continue
-        direct_passing = sum(
-            1 for did in direct_ids if score_by_id.get(did, 0.0) >= cfg.section_score_threshold
-        )
-        if direct_passing * 4 >= len(direct_ids) * 3:
-            rollup_parent_ids.add(sid)
-            rollup_best_child_score[sid] = max(score_by_id.get(did, 0.0) for did in direct_ids)
-            for did in direct_ids:
-                rollup_child_to_parent[did] = sid
-
-    def _apply_leaf_group_rollup(sorted_ids: list[str]) -> list[str]:
-        if not rollup_child_to_parent and not rollup_parent_ids:
-            return sorted_ids
-        rolled: list[str] = []
-        emitted_parents: set[str] = set()
-        for sid in sorted_ids:
-            parent = rollup_child_to_parent.get(sid)
-            if parent is not None:
-                if parent not in emitted_parents:
-                    emitted_parents.add(parent)
-                    rolled.append(parent)
-                continue
-            if sid in rollup_parent_ids:
-                if sid not in emitted_parents:
-                    emitted_parents.add(sid)
-                    rolled.append(sid)
-                continue
-            rolled.append(sid)
-        return rolled
 
     rel_ans = batch.get_noul("is_topic_relevant")
     is_topic_relevant = rel_ans.noul if rel_ans else 1.0
@@ -857,8 +770,6 @@ def rank_overview_items(
         if sr_item is not None
         else sections_passing
     )
-    sections_passing_without_sr = _apply_leaf_group_rollup(sections_passing_without_sr)
-    sections_passing = _apply_leaf_group_rollup(sections_passing)
 
     full_filtered_without_sr = filter_subsumed_sections(sections_passing_without_sr, sections, descendants_map)
     dedup_passing = (
@@ -872,19 +783,6 @@ def rank_overview_items(
         base_rec_sections = filter_subsumed_sections(fallback_candidates, sections, descendants_map)
     else:
         base_rec_sections = []
-
-    sec_item_by_id = {item.id: item for item in sec_scores}
-    overflow_section_ids: list[RankedItem] = []
-    for sid in full_filtered_without_sr[cfg.top_k_sections:]:
-        item = sec_item_by_id.get(sid)
-        if item is None or is_summary_and_recommendations_title(item.title):
-            continue
-        boosted = rollup_best_child_score.get(sid)
-        if boosted is not None and boosted > item.score:
-            item = item.model_copy(update={"score": boosted})
-        overflow_section_ids.append(item)
-        if len(overflow_section_ids) >= _DEFAULT_MAX_OVERFLOW_SECTIONS:
-            break
 
     if (
         sr_item is not None
@@ -959,7 +857,6 @@ def rank_overview_items(
         topic_id=topic_id,
         topic_title=topic_title,
         recommended_section_ids=rec_sections,
-        overflow_section_ids=overflow_section_ids,
         recommended_graphic_ids=rec_graphics,
         recommended_related_topic_ids=rec_related,
         section_scores=sec_scores,
@@ -1038,7 +935,6 @@ def inject_search_rerank_into_json(
     needs_table_data: bool = False,
     promising_related_summary: Optional[str] = None,
     prefetched_preview: Optional[str] = None,
-    overflow_by_topic: Optional[dict[str, list[RankedItem]]] = None,
 ) -> str:
     """Injects calibrated search rerank and auto-chaining outcomes into searchTopics response JSON."""
     try:
@@ -1077,14 +973,6 @@ def inject_search_rerank_into_json(
         hint_parts.append(
             "Structured table data still needed (not yet retrieved—search for the relevant table or call getGraphicContent)."
         )
-    non_empty_overflow = {
-        tid: items for tid, items in (overflow_by_topic or {}).items() if items
-    }
-    if non_empty_overflow:
-        ov_summary = "; ".join(
-            f"{tid}: {', '.join(it.id for it in items)}" for tid, items in non_empty_overflow.items()
-        )
-        hint_parts.append(f"Additional relevant sections (overflowSectionIds): {ov_summary}.")
 
     preview_note = _preview_hint_note(prefetched_preview, effective_drug)
     if auto_prefetched:
@@ -1120,12 +1008,6 @@ def inject_search_rerank_into_json(
         payload["needsRelatedTopic"] = needs_related_topic
         payload["needsAdditionalSource"] = needs_additional_source
         payload["needsTableData"] = needs_table_data
-        if non_empty_overflow:
-            payload["overflowSectionIds"] = [
-                {"topicId": tid, "id": item.id, "title": item.title, "score": item.score}
-                for tid, items in non_empty_overflow.items()
-                for item in items
-            ]
         if prefetched_preview:
             payload["prefetchedPreview"] = prefetched_preview
 
@@ -1159,7 +1041,6 @@ def inject_overview_rerank_into_json(
         or rerank.recommended_graphic_ids
         or (needs_related_topic and rerank.recommended_related_topic_ids)
         or rerank.needs_drug_monograph
-        or rerank.overflow_section_ids
     )
     if not has_any_rec and not auto_prefetched:
         return raw_json
@@ -1170,10 +1051,6 @@ def inject_overview_rerank_into_json(
         hint_parts.append(f"{sec_prefix}: {', '.join(rerank.recommended_section_ids)}.")
     elif rerank.section_scores and all(s.score < 1.0 for s in rerank.section_scores):
         hint_parts.append("All sections in this topic scored low relevance (<1.0); check relatedTopics or refine searchTopics.")
-
-    if rerank.overflow_section_ids:
-        overflow_ids_str = ", ".join(item.id for item in rerank.overflow_section_ids)
-        hint_parts.append(f"Additional relevant sections (overflowSectionIds): {overflow_ids_str}.")
 
     if rerank.recommended_graphic_ids:
         gfx_prefix = "Auto-prefetched table graphicIds" if auto_prefetched else "Recommended table graphicIds for getGraphicContent"
@@ -1203,10 +1080,6 @@ def inject_overview_rerank_into_json(
     )
     payload: dict[str, Any] = {
         "recommendedSectionIds": rerank.recommended_section_ids,
-        "overflowSectionIds": [
-            {"id": item.id, "title": item.title, "score": item.score}
-            for item in rerank.overflow_section_ids
-        ],
         "recommendedGraphicIds": rerank.recommended_graphic_ids,
         "recommendedRelatedTopics": exposed_related,
         "needsDrugMonograph": rerank.needs_drug_monograph,
@@ -1226,7 +1099,6 @@ def inject_overview_rerank_into_json(
     if prune_low_scoring_sections and rerank.section_scores and isinstance(sections_list, list) and len(sections_list) > 15:
         kept_ids = (
             set(rerank.recommended_section_ids)
-            | {s.id for s in rerank.overflow_section_ids}
             | {s.id for s in rerank.section_scores if s.score >= 1.0}
         )
         if kept_ids:

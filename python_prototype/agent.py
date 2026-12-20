@@ -844,7 +844,6 @@ def create_clinical_agent(
             "satisfied_table": has_fetched_table,
             "needs_additional_source": needs_additional_source,
             "needs_related": related_needed,
-            "overflow_items": list(ov_rerank.overflow_section_ids),
             "dominant_related": uninspected_related if related_needed else None,
             "sections_md": prefetched_sec_md,
             "tables_md": tables_joined,
@@ -1144,7 +1143,6 @@ def create_clinical_agent(
                 any_needs_drug = False
                 any_needs_related = False
                 any_needs_additional = False
-                overflow_by_topic: dict[str, list[Any]] = {}
                 any_table_fetched = bool(tc.fetched_graphics)
                 dominant_related_id = None
                 dominant_related_summary = None
@@ -1192,8 +1190,6 @@ def create_clinical_agent(
                         any_table_fetched = True
                     if proc["needs_additional_source"]:
                         any_needs_additional = True
-                    if proc["overflow_items"]:
-                        overflow_by_topic[proc["topic_id"]] = proc["overflow_items"]
                     if proc["needs_related"]:
                         any_needs_related = True
                         if dominant_related_summary is None and proc["dominant_related"] is not None:
@@ -1226,7 +1222,6 @@ def create_clinical_agent(
                     needs_table_data=effective_table_needed,
                     promising_related_summary=dominant_related_summary,
                     prefetched_preview=combined_preview,
-                    overflow_by_topic=overflow_by_topic,
                 )
 
                 telemetry.setdefault("search_reranks", []).append({
@@ -1240,7 +1235,6 @@ def create_clinical_agent(
                     "satisfiedTableData": any_table_fetched,
                     "needsAdditionalSource": any_needs_additional,
                     "needsRelatedTopic": any_needs_related,
-                    "overflowByTopic": {tid: [it.id for it in items] for tid, items in overflow_by_topic.items()},
                     "dominantRelatedTopicId": dominant_related_id,
                 })
                 _update_recorded_tool_result(tc, search_call_idx, search_res_idx, updated_search)
@@ -1280,7 +1274,6 @@ def create_clinical_agent(
             )
             ov_rerank = proc["rerank"]
             dom = proc["dominant_related"]
-            ov_items = proc["overflow_items"]
             telemetry.setdefault("overview_reranks", []).append({
                 "topicId": topic_id,
                 "autoPrefetched": proc["did_prefetch"],
@@ -1292,7 +1285,6 @@ def create_clinical_agent(
                 "satisfiedTableData": proc["satisfied_table"],
                 "needsAdditionalSource": proc["needs_additional_source"],
                 "needsRelatedTopic": proc["needs_related"],
-                "overflowByTopic": {topic_id: [it.id for it in ov_items]} if ov_items else {},
                 "dominantRelatedTopicId": dom.id if dom is not None else None,
             })
             return proc["updated_json"]
@@ -1303,12 +1295,6 @@ def create_clinical_agent(
             )
             if tid in (telemetry.get("drug_topic_ids") or []) and str(raw_dict.get("markdown") or "").strip():
                 telemetry["satisfied_drug_in_round"] = True
-            if not raw_dict.get("error"):
-                sec_titles = raw_dict.get("sectionTitles") or raw_dict.get("section_titles") or {}
-                sat_map = telemetry.setdefault("satisfied_sections_in_round", {})
-                sat_ids = {str(k).strip() for k in sec_titles.keys() if str(k).strip()}
-                if tid and sat_ids:
-                    sat_map.setdefault(tid, []).extend(sat_ids)
 
         return result_content
 
@@ -1319,7 +1305,6 @@ def create_clinical_agent(
         new_messages: list[BaseMessage] = []
         telemetry = dict(state.get("decision_telemetry") or {})
         telemetry.pop("satisfied_drug_in_round", None)
-        telemetry.pop("satisfied_sections_in_round", None)
         round_search_start = len(telemetry.get("search_reranks") or [])
         round_overview_start = len(telemetry.get("overview_reranks") or [])
         user_question = state.get("user_question", "")
@@ -1401,36 +1386,6 @@ def create_clinical_agent(
             if it.get("needsRelatedTopic") and dom_id and _norm_topic_id(dom_id) not in inspected_set and dom_id not in pending_related:
                 pending_related.append(dom_id)
         telemetry["pending_related_topic_ids"] = pending_related
-
-        pending_ov_map: dict[str, list[str]] = {
-            _norm_topic_id(tid): list(sids)
-            for tid, sids in (telemetry.get("pending_overflow_by_topic") or {}).items()
-            if sids
-        }
-        for tid, sat_sids in (telemetry.get("satisfied_sections_in_round") or {}).items():
-            norm_tid = _norm_topic_id(tid)
-            if norm_tid not in pending_ov_map:
-                continue
-            sat_upper = {s.upper() for s in sat_sids}
-            if "FULL" in sat_upper or "ALL" in sat_upper:
-                pending_ov_map.pop(norm_tid, None)
-            else:
-                sat_set = set(sat_sids)
-                remaining = [s for s in pending_ov_map[norm_tid] if s not in sat_set]
-                if remaining:
-                    pending_ov_map[norm_tid] = remaining
-                else:
-                    pending_ov_map.pop(norm_tid, None)
-        for it in round_items:
-            for tid, sids in (it.get("overflowByTopic") or {}).items():
-                norm_tid = _norm_topic_id(tid)
-                unfetched = [s for s in sids if not tc.has_fetched_section(norm_tid, s) and not tc.has_fetched_section(tid, s)]
-                if unfetched:
-                    existing = pending_ov_map.setdefault(norm_tid, [])
-                    for s in unfetched:
-                        if s not in existing:
-                            existing.append(s)
-        telemetry["pending_overflow_by_topic"] = pending_ov_map
         telemetry["last_round_all_prefetched"] = bool(round_items) and all(bool(it.get("autoPrefetched")) for it in round_items)
 
         out: dict[str, Any] = {
@@ -1454,7 +1409,6 @@ def create_clinical_agent(
         pending_related = bool(telemetry.get("pending_related_topic_ids"))
         pending_table = bool(telemetry.get("pending_table_data"))
         pending_additional = bool(telemetry.get("pending_additional_source"))
-        pending_overflow = any((telemetry.get("pending_overflow_by_topic") or {}).values())
 
         if (
             can_short_circuit
@@ -1463,7 +1417,6 @@ def create_clinical_agent(
             and not pending_related
             and not pending_table
             and not pending_additional
-            and not pending_overflow
             and tc.has_evidence
         ):
             return "node_clinical_synthesis"
