@@ -84,11 +84,15 @@ class PathwaySession(
             .filter { it.to in document.nodes }
     }
 
-    fun getVisibleExtensionLinks(nodeId: String = snapshot.currentNodeId): List<PathwayNode.ExtensionLink> {
+    fun getVisibleExtensionLinks(
+        nodeId: String = snapshot.currentNodeId,
+        includeSummaryLinks: Boolean = false
+    ): List<PathwayNode.ExtensionLink> {
         val node = document.contentNode(nodeId) ?: return emptyList()
         return node.extensionIds.mapNotNull { document.extensionLink(it) }
             .filter { link ->
-                document.extensionNode(link.to) != null &&
+                (includeSummaryLinks || !link.isSummaryLink) &&
+                    document.extensionNode(link.to) != null &&
                     isExtensionLinkVisible(link, snapshot.variables)
             }
     }

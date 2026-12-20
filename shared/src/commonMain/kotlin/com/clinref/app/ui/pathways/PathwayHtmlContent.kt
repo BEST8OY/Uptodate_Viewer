@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -104,6 +105,7 @@ private fun RenderBlock(
 ) {
     when (block) {
         is PathwayHtmlSanitizer.Block.Paragraph -> {
+            val contentColor = LocalContentColor.current
             val annotated = buildStyledAnnotatedString(
                 inlines = block.inlines,
                 variables = variables,
@@ -114,12 +116,13 @@ private fun RenderBlock(
             )
             Text(
                 text = annotated,
-                style = baseTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                style = baseTextStyle.copy(color = contentColor),
                 modifier = Modifier.padding(start = (block.indent * 16).dp)
             )
         }
 
         is PathwayHtmlSanitizer.Block.Heading -> {
+            val contentColor = LocalContentColor.current
             val style = when {
                 block.level <= 3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                 else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
@@ -134,7 +137,7 @@ private fun RenderBlock(
             )
             Text(
                 text = annotated,
-                style = style.copy(color = MaterialTheme.colorScheme.onSurface),
+                style = style.copy(color = contentColor),
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
@@ -213,7 +216,7 @@ private fun RenderBlock(
                             text = summaryText,
                             style = baseTextStyle.copy(
                                 fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = LocalContentColor.current
                             ),
                             modifier = Modifier.weight(1f)
                         )

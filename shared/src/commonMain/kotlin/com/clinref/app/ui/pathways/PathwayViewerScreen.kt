@@ -63,6 +63,7 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clinref.app.domain.pathways.EvaluatedExtensionTrace
 import com.clinref.app.domain.pathways.PathwayDocument
@@ -120,6 +121,10 @@ fun PathwayViewerScreen(
         viewModel.dismissNotice()
     }
 
+    LaunchedEffect(uiState.snapshot?.currentNodeId) {
+        stepListState.scrollToItem(0)
+    }
+
     BackHandler(enabled = uiState.activePopup != null || showRestartDialog) {
         if (showRestartDialog) showRestartDialog = false else viewModel.dismissPopup()
     }
@@ -148,7 +153,8 @@ fun PathwayViewerScreen(
                 title = {
                     Text(
                         text = uiState.document?.title ?: "Pathway",
-                        maxLines = 1,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 },
@@ -368,6 +374,7 @@ private fun StepPanel(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -416,11 +423,18 @@ private fun StepPanel(
 
         if (currentNode != null && currentNode.title.isNotBlank()) {
             item(key = "title_${currentNode.id}") {
+                val titleHtml = remember(currentNode.title) {
+                    PathwayHtmlSanitizer.collapseFlowchartBreaks(currentNode.title)
+                }
                 PathwayHtmlContent(
-                    html = currentNode.title,
+                    html = titleHtml,
                     variables = snapshot.variables,
                     onLinkClick = onLinkClick,
-                    baseTextStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    baseTextStyle = MaterialTheme.typography.titleLarge.copy(
+                        fontSize = 20.sp,
+                        lineHeight = 26.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 )
             }
         }
@@ -449,10 +463,15 @@ private fun StepPanel(
         if (currentNode != null && outgoingLinks.isNotEmpty() && !currentNode.hideQuestionAnswersBlock) {
             item(key = "question_header_${currentNode.id}") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (visibleExtensions.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
                     if (currentNode.questionForChildren.isNotBlank()) {
+                        val questionHtml = remember(currentNode.questionForChildren) {
+                            PathwayHtmlSanitizer.collapseFlowchartBreaks(currentNode.questionForChildren)
+                        }
                         PathwayHtmlContent(
-                            html = currentNode.questionForChildren,
+                            html = questionHtml,
                             variables = snapshot.variables,
                             onLinkClick = onLinkClick,
                             baseTextStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
@@ -468,7 +487,10 @@ private fun StepPanel(
 
             items(outgoingLinks, key = { "link_${it.id}" }) { link ->
                 val isSelected = snapshot.selectedLinkByNode[currentNode.id] == link.id
-                val labelHtml = link.title.ifBlank { link.shortLabel }.ifBlank { "Continue" }
+                val rawLabelHtml = link.title.ifBlank { link.shortLabel }.ifBlank { "Continue" }
+                val labelHtml = remember(rawLabelHtml) {
+                    PathwayHtmlSanitizer.collapseFlowchartBreaks(rawLabelHtml)
+                }
                 if (outgoingLinks.size == 1) {
                     FilledTonalButton(
                         onClick = { viewModel.selectContentLink(link.id) },
@@ -482,6 +504,7 @@ private fun StepPanel(
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                        contentColor = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                         border = BorderStroke(
                             1.dp,
                             if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant

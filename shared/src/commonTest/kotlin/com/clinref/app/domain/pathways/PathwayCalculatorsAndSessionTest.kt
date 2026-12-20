@@ -306,4 +306,30 @@ class PathwayCalculatorsAndSessionTest {
         assertEquals(1, graph.nodesById["a"]?.depth)
         assertEquals(2, graph.nodesById["m"]?.depth)
     }
+
+    @Test
+    fun `getVisibleExtensionLinks excludes summary links by default and collapseFlowchartBreaks flattens titles`() {
+        val doc = PathwayDocument(
+            id = "sum_test",
+            rootNodeId = "n1",
+            title = "Summary Filter",
+            nodes = mapOf(
+                "n1" to PathwayNode.ContentNode(id = "n1", extensionIds = listOf("el_norm", "el_sum")),
+                "el_norm" to PathwayNode.ExtensionLink(id = "el_norm", from = "n1", to = "en_norm", isSummaryLink = false),
+                "el_sum" to PathwayNode.ExtensionLink(id = "el_sum", from = "n1", to = "en_sum", isSummaryLink = true),
+                "en_norm" to PathwayNode.ExtensionNode(id = "en_norm", extension = PathwayExtension.Content("c1", content = "<p>Clinical guidance</p>")),
+                "en_sum" to PathwayNode.ExtensionNode(id = "en_sum", extension = PathwayExtension.Content("c2", content = "<p>PE diagnosed: $(pe).</p>"))
+            )
+        )
+        val session = PathwaySession(doc)
+        assertEquals(listOf("el_norm"), session.getVisibleExtensionLinks("n1").map { it.id })
+        assertEquals(listOf("el_norm", "el_sum"), session.getVisibleExtensionLinks("n1", includeSummaryLinks = true).map { it.id })
+
+        assertEquals(
+            "<p>Refer patient for immediate placement of an <strong>IVC filter</strong></p>",
+            PathwayHtmlSanitizer.collapseFlowchartBreaks("<p>Refer patient for</p>\n\n<p>immediate placement</p>\n\n<p>of an <strong>IVC<br/>filter</strong></p>")
+        )
+        val withList = "<p>Title</p><ul><li>Item 1</li><li>Item 2</li></ul>"
+        assertEquals(withList, PathwayHtmlSanitizer.collapseFlowchartBreaks(withList))
+    }
 }

@@ -70,6 +70,21 @@ object PathwayHtmlSanitizer {
     private val unsafeSchemeRegex = Regex("""^(?:javascript|vbscript|data):""", RegexOption.IGNORE_CASE)
     private val attrRegex = Regex("""([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
     private val whitespaceCollapse = Regex("""[ \t\r\n]+""")
+    private val structuralBlockTagRegex = Regex("""<\s*(?:ul|ol|li|table|blockquote|details)\b""", RegexOption.IGNORE_CASE)
+    private val paragraphJoinRegex = Regex("""</\s*p\s*>\s*<\s*p(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+    private val brTagRegex = Regex("""<\s*br\s*/?\s*>""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Flattens flowchart box line wraps (`</p><p>` and `<br>`) into single spaces for step headings,
+     * questions, and branch buttons while preserving inline formatting and leaving lists/tables intact.
+     */
+    fun collapseFlowchartBreaks(rawHtml: String): String {
+        if (rawHtml.isBlank() || structuralBlockTagRegex.containsMatchIn(rawHtml)) return rawHtml
+        return rawHtml
+            .replace(paragraphJoinRegex, " ")
+            .replace(brTagRegex, " ")
+            .trim()
+    }
 
     fun parseBlocks(rawHtml: String): List<Block> {
         if (rawHtml.isBlank()) return emptyList()
