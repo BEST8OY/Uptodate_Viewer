@@ -16,6 +16,7 @@ import com.clinref.app.ui.navigation.ContentRoute
 import com.clinref.app.ui.navigation.FavoritesRoute
 import com.clinref.app.ui.navigation.HistoryRoute
 import com.clinref.app.ui.navigation.Navigator
+import com.clinref.app.ui.navigation.PathwaysRoute
 import com.clinref.app.ui.navigation.TocRoute
 import com.clinref.app.ui.navigation.TopLevelRoute
 import com.clinref.app.ui.navigation.createTestNavigator
@@ -226,14 +227,14 @@ class UiConcurrencyStressTest {
 
     private fun createNavigator(
         startRoute: NavKey = TocRoute,
-        topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute)
+        topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute, PathwaysRoute)
     ): Navigator = createTestNavigator(startRoute, topLevelRoutes)
 
     @Test
     fun `adversarial 10,000 rapid navigation fuzzing - backstack invariants strictly preserved`() {
         val navigator = createNavigator()
         val random = Random(42) // Deterministic seed
-        val routes = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute)
+        val routes = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute, PathwaysRoute)
 
         for (step in 1..10_000) {
             when (random.nextInt(6)) {

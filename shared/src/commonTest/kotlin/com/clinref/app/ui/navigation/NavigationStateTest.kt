@@ -19,7 +19,7 @@ class NavigationStateTest {
 
     private fun createNavigator(
         startRoute: NavKey = TocRoute,
-        topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute)
+        topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute, PathwaysRoute)
     ): Navigator = createTestNavigator(startRoute, topLevelRoutes)
 
     @Test
@@ -340,5 +340,25 @@ class NavigationStateTest {
         assertTrue(predictiveAiToToc.targetContentEnter.toString().contains("Scale - null"))
         assertTrue(predictiveAiToToc.initialContentExit.toString().contains("Scale - null"))
         assertTrue(subRoutePop.targetContentEnter.toString().contains("Scale - ScaleConfig"))
+    }
+
+    @Test
+    fun `pathways tab supports PathwayViewerRoute to ContentRoute push pop and exit through home`() {
+        val navigator = createNavigator()
+        navigator.navigate(PathwaysRoute)
+        val viewer = PathwayViewerRoute("120060")
+        val topic = ContentRoute("8265")
+        navigator.navigate(viewer)
+        navigator.navigate(topic)
+        assertEquals(listOf<NavKey>(PathwaysRoute, viewer, topic), navigator.state.backStacks[PathwaysRoute]?.toList())
+
+        assertTrue(navigator.popSubRoute(topic))
+        assertEquals(listOf<NavKey>(PathwaysRoute, viewer), navigator.state.backStacks[PathwaysRoute]?.toList())
+
+        assertTrue(navigator.popSubRoute(viewer))
+        assertEquals(listOf<NavKey>(PathwaysRoute), navigator.state.backStacks[PathwaysRoute]?.toList())
+
+        navigator.goBack()
+        assertEquals(TocRoute, navigator.state.topLevelRoute)
     }
 }

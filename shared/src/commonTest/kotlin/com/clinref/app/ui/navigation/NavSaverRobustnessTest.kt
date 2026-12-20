@@ -127,6 +127,8 @@ class NavSaverRobustnessTest {
             HistoryRoute,
             FavoritesRoute,
             AiRoute,
+            PathwaysRoute,
+            PathwayViewerRoute(pathwayId = "120052"),
             ContentRoute(topicId = "t-100", sectionId = "s-200"),
             ContentRoute(topicId = "t-101", sectionId = null),
             AiSettingsRoute,

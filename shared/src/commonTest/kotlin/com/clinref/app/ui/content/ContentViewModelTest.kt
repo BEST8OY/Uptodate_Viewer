@@ -718,4 +718,90 @@ class ContentViewModelTest {
         assertNotNull(updatedHtml)
         assertTrue(updatedHtml?.contains("#006A60") == true)
     }
+
+    @Test
+    fun `handleOutlineAction routes narrative_icg pathway link to onNavigateToPathway instead of loadTopic`() = runTest(testDispatcher) {
+        val pathwayDao = mockk<com.clinref.app.data.pathways.PathwayDao>()
+        every { pathwayDao.isAvailable() } returns true
+        every { pathwayDao.getAvailablePathwayIds() } returns setOf("120060", "120061")
+        val vm = ContentViewModel(
+            contentRepository = contentRepository,
+            favoriteRepository = favoriteRepository,
+            historyRepository = historyRepository,
+            readingPositionRepository = readingPositionRepository,
+            ioDispatcher = testDispatcher,
+            pathwayRepository = com.clinref.app.repository.PathwayRepository(pathwayDao, testDispatcher)
+        )
+
+        // Exact payload shape from topic 8265 outlineRelatedPathwaysLinks / bodyHtml
+        val outlineJson = """{"meta":{"assetType":"topic","format":"json","source":"related_link"},"data":[{"id":"120060","type":"narrative","subtype":"narrative_icg"}]}"""
+        vm.handleOutlineAction(outlineJson)
+        advanceUntilIdle()
+        assertEquals("120060", vm.onNavigateToPathway.value)
+        assertNull(vm.pathwayNotice.value)
+        vm.clearNavigationToPathway()
+        assertNull(vm.onNavigateToPathway.value)
+
+        // Missing pathway ID degrades gracefully with a notice instead of broken navigation
+        val missingJson = """{"meta":{"assetType":"topic","format":"json","source":"see_link"},"data":[{"id":"120416","type":"narrative","subtype":"narrative_icg"}]}"""
+        vm.handleOutlineAction(missingJson)
+        advanceUntilIdle()
+        assertNull(vm.onNavigateToPathway.value)
+        assertEquals("Pathway 120416 is not available in utdpathways.db.", vm.pathwayNotice.value)
+    }
+
+    @Test
+    fun `handleOutlineAction reports notice when utdpathways db is absent`() = runTest(testDispatcher) {
+        val pathwayDao = mockk<com.clinref.app.data.pathways.PathwayDao>()
+        every { pathwayDao.isAvailable() } returns false
+        val vm = ContentViewModel(
+            contentRepository = contentRepository,
+            favoriteRepository = favoriteRepository,
+            historyRepository = historyRepository,
+            readingPositionRepository = readingPositionRepository,
+            ioDispatcher = testDispatcher,
+            pathwayRepository = com.clinref.app.repository.PathwayRepository(pathwayDao, testDispatcher)
+        )
+        val json = """{"meta":{"assetType":"topic","format":"json","source":"see_link"},"data":[{"id":"120061","type":"narrative","subtype":"narrative_icg"}]}"""
+        vm.handleOutlineAction(json)
+        advanceUntilIdle()
+        assertNull(vm.onNavigateToPathway.value)
+        assertEquals("Pathways database (utdpathways.db) is not installed.", vm.pathwayNotice.value)
+        vm.clearPathwayNotice()
+        assertNull(vm.pathwayNotice.value)
+    }
+
+    @Test
+    fun `narrative without subtype falls back to topic when absent from pathways db`() = runTest(testDispatcher) {
+        val pathwayDao = mockk<com.clinref.app.data.pathways.PathwayDao>()
+        every { pathwayDao.isAvailable() } returns true
+        every { pathwayDao.getAvailablePathwayIds() } returns setOf("120060")
+        every { contentRepository.getTopicContent("555") } returns ContentRepository.TopicContent(
+            bodyHtml = "<p>Topic 555</p>",
+            title = "Topic 555"
+        )
+        every { contentRepository.getTopicTitle("555") } returns "Topic 555"
+        coEvery { readingPositionRepository.get("555") } returns null
+
+        val vm = ContentViewModel(
+            contentRepository = contentRepository,
+            favoriteRepository = favoriteRepository,
+            historyRepository = historyRepository,
+            readingPositionRepository = readingPositionRepository,
+            ioDispatcher = testDispatcher,
+            pathwayRepository = com.clinref.app.repository.PathwayRepository(pathwayDao, testDispatcher)
+        )
+
+        // Present in pathways DB -> opens pathway
+        vm.handleOutlineAction("""{"meta":{"assetType":"topic"},"data":[{"id":"120060","type":"narrative"}]}""")
+        advanceUntilIdle()
+        assertEquals("120060", vm.onNavigateToPathway.value)
+        vm.clearNavigationToPathway()
+
+        // Absent from pathways DB -> falls back to regular topic load
+        vm.handleOutlineAction("""{"meta":{"assetType":"topic"},"data":[{"id":"555","type":"narrative"}]}""")
+        advanceUntilIdle()
+        assertNull(vm.onNavigateToPathway.value)
+        assertEquals("555", vm.currentTopicId.value)
+    }
 }

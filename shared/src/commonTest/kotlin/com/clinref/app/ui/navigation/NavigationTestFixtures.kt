@@ -9,7 +9,7 @@ import androidx.navigation3.runtime.NavKey
  */
 fun createTestNavigator(
     startRoute: NavKey = TocRoute,
-    topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute)
+    topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute, PathwaysRoute)
 ): Navigator {
     val topLevelState = mutableStateOf(startRoute)
     val backStacks = topLevelRoutes.associate { route ->

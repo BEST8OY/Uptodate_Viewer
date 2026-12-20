@@ -1,0 +1,392 @@
+package com.clinref.app.domain.pathways
+
+import com.clinref.app.data.DatabaseManager
+import com.clinref.app.data.pathways.PathwayDao
+import com.clinref.app.data.pathways.PathwayDocumentParser
+import com.clinref.shared.platform.getPlatformFileSystem
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Full end-to-end audit test over the real root `utdpathways.db` and `utdasset.sqlite`.
+ * Gracefully returns early if `utdpathways.db` is not present (e.g., CI without local DBs).
+ */
+class PathwayLiveDatabaseAuditTest {
+
+    private fun openLiveDbManager(): DatabaseManager? {
+        val fs = getPlatformFileSystem()
+        val candidates = listOf("..", ".")
+        val dbDir = candidates.firstOrNull { dir ->
+            fs.exists(fs.joinPath(dir, DatabaseManager.PATHWAYS_DB_FILE)) &&
+                DatabaseManager.DB_FILES.all { fs.exists(fs.joinPath(dir, it)) }
+        } ?: return null
+        val mgr = DatabaseManager()
+        if (!mgr.setDatabaseDirectory(dbDir)) return null
+        return mgr
+    }
+
+    @Test
+    fun `all 65 docs parse cleanly with exact counts, zero PII, valid expressions, HTML, layout, and link resolution`() {
+        val dbManager = openLiveDbManager() ?: return
+        try {
+            val dao = PathwayDao(dbManager)
+            assertTrue(dao.isAvailable())
+
+            // 1. TOC structure (inverted leaf flag handled properly)
+            val specialties = dao.getTocSpecialties()
+            assertEquals(18, specialties.size, "Expected 18 specialties")
+            assertEquals(127, specialties.sumOf { it.pathways.size }, "Expected 127 TOC pathway entries")
+            val canonical = dao.getCanonicalPathways()
+            assertEquals(65, canonical.size, "Expected 65 unique canonical pathways")
+
+            val rawDocs = dao.getAllCanonicalDocs()
+            assertEquals(65, rawDocs.size, "Expected 65 unique Docs rows")
+
+            val availableIds = dao.getAvailablePathwayIds()
+            assertEquals(65, availableIds.size)
+
+            val resolver = PathwayLinkResolver(
+                hasTopic = dao::hasTopicAsset,
+                hasGraphic = dao::hasGraphicAsset,
+                hasPathway = { it in availableIds }
+            )
+            val json = Json { encodeDefaults = false }
+
+            var contentExtCount = 0
+            var orderSetCount = 0
+            var calculatorCount = 0
+            var totalResources = 0
+            var htmlStringsChecked = 0
+            val exprParseFailures = mutableListOf<String>()
+
+            // Link resolution counters
+            var drgTopic = 0
+            var graphicOk = 0
+            var patTopic = 0
+            var guideTopic = 0
+            var labTopic = 0
+            var medTopic = 0
+            var medToPathway = 0
+            var medUnavailable = 0
+            var pathwayOk = 0
+            var pathwayUnavailable = 0
+
+            val piiTokens = listOf("id_token_payload", "subscriptionNumber", "uiProperties", "idToken", "@gmail.com", "@uptodate.com")
+            val parsedDocs = LinkedHashMap<String, PathwayDocument>()
+
+            for ((path, rawHtml) in rawDocs) {
+                val doc = PathwayDocumentParser.parseFromDocHtml(rawHtml)
+                parsedDocs[doc.id] = doc
+
+                contentExtCount += doc.contentExtensionCount
+                orderSetCount += doc.orderSetCount
+                calculatorCount += doc.calculatorCount
+                totalResources += doc.resources.size
+
+                // 2. Verify zero PII/account metadata enters parsed models
+                val serialized = json.encodeToString(doc)
+                for (tok in piiTokens) {
+                    assertFalse(serialized.contains(tok, ignoreCase = true), "PII/metadata token '$tok' leaked in $path")
+                }
+
+                // 3. Parse every expression across nodes and extensions
+                for (node in doc.nodes.values) {
+                    when (node) {
+                        is PathwayNode.ContentLink -> {
+                            if (node.autoRouteFormula.isNotBlank()) {
+                                val err = PathwayExpressionEngine.parseCheck(node.autoRouteFormula)
+                                if (err != null) {
+                                    exprParseFailures.add("$path contentLink(${node.id}, enabled=${node.isAutoRouteEnabled}): '${node.autoRouteFormula}' -> $err")
+                                }
+                            }
+                            if (node.title.contains('<')) {
+                                PathwayHtmlSanitizer.parseBlocks(node.title)
+                                htmlStringsChecked++
+                            }
+                        }
+                        is PathwayNode.ExtensionLink -> {
+                            if (node.formula.isNotBlank()) {
+                                val err = PathwayExpressionEngine.parseCheck(node.formula)
+                                if (err != null) {
+                                    exprParseFailures.add("$path extensionLink(${node.id}): '${node.formula}' -> $err")
+                                }
+                            }
+                        }
+                        is PathwayNode.ContentNode -> {
+                            if (node.title.contains('<')) {
+                                PathwayHtmlSanitizer.parseBlocks(node.title)
+                                htmlStringsChecked++
+                            }
+                        }
+                        is PathwayNode.ExtensionNode -> {
+                            when (val ext = node.extension) {
+                                is PathwayExtension.Content -> {
+                                    if (ext.content.contains('<')) {
+                                        val blocks = PathwayHtmlSanitizer.parseBlocks(ext.content)
+                                        assertTrue(blocks.isNotEmpty() || ext.content.isBlank())
+                                        htmlStringsChecked++
+                                    }
+                                }
+                                is PathwayExtension.OrderSet -> checkInnerNodeExpressions(path, "orderSet", ext.nodes, exprParseFailures)
+                                is PathwayExtension.Calculator -> checkInnerNodeExpressions(path, "calc", ext.nodes, exprParseFailures)
+                            }
+                        }
+                        is PathwayNode.RootNode -> {}
+                    }
+                }
+
+                // 4. Verify resource link resolution against live utdasset.sqlite + utdpathways.db
+                for (res in doc.resources.values) {
+                    val target = resolver.resolveResource(res)
+                    when (res.resourceType) {
+                        "utd-DRG" -> {
+                            assertIs<PathwayLinkTarget.NativeTopic>(target, "DRG ${res.contentId} in $path")
+                            drgTopic++
+                        }
+                        "utd-Graphic" -> {
+                            assertIs<PathwayLinkTarget.NativeGraphic>(target, "Graphic ${res.contentId} in $path")
+                            graphicOk++
+                        }
+                        "utd-PAT" -> {
+                            assertIs<PathwayLinkTarget.NativeTopic>(target, "PAT ${res.contentId} in $path")
+                            patTopic++
+                        }
+                        "utd-Society_Guidelines" -> {
+                            assertIs<PathwayLinkTarget.NativeTopic>(target, "Guideline ${res.contentId} in $path")
+                            guideTopic++
+                        }
+                        "utd-LabI" -> {
+                            val lab = assertIs<PathwayLinkTarget.NativeTopic>(target, "LabI ${res.contentId} in $path should resolve in topic_asset!")
+                            assertEquals("113470", lab.topicId)
+                            labTopic++
+                        }
+                        "utd-MED" -> when (target) {
+                            is PathwayLinkTarget.NativeTopic -> medTopic++
+                            is PathwayLinkTarget.NativePathway -> {
+                                assertEquals("120430", target.pathwayId)
+                                medToPathway++
+                            }
+                            is PathwayLinkTarget.Unavailable -> {
+                                assertTrue(res.contentId in setOf("109527", "112192", "2087"), "Unexpected missing MED: ${res.contentId}")
+                                medUnavailable++
+                            }
+                            else -> throw AssertionError("Unexpected target $target for utd-MED ${res.contentId}")
+                        }
+                        "utd-Pathway" -> when (target) {
+                            is PathwayLinkTarget.NativePathway -> pathwayOk++
+                            is PathwayLinkTarget.Unavailable -> {
+                                assertTrue(res.contentId in setOf("120416", "120485"), "Unexpected missing pathway: ${res.contentId}")
+                                pathwayUnavailable++
+                            }
+                            else -> throw AssertionError("Unexpected target $target for utd-Pathway ${res.contentId}")
+                        }
+                    }
+                }
+
+                // 5. Verify deterministic DAG layout with zero duplicate node IDs
+                val layout = PathwayFlowchartLayout.compute(doc)
+                assertEquals(layout.nodes.size, layout.nodes.map { it.id }.toSet().size, "Duplicate node IDs in layout for $path")
+                if (doc.id == "120904") {
+                    assertTrue(layout.nodes.isNotEmpty())
+                    val layoutAgain = PathwayFlowchartLayout.compute(doc)
+                    assertEquals(layout, layoutAgain, "Largest pathway layout must be deterministic")
+                }
+            }
+
+            assertEquals(2225, contentExtCount, "Expected 2225 content extensions")
+            assertEquals(629, orderSetCount, "Expected 629 order sets")
+            assertEquals(19, calculatorCount, "Expected 19 calculators")
+            assertEquals(4825, totalResources, "Expected 4825 resources")
+            assertTrue(htmlStringsChecked > 2000)
+
+            // 100% of active expressions parse cleanly; only 2 disabled (isAutoRouteEnabled=false)
+            // half-edited formulas exist in UpToDate's raw data ($bilir and $(common_etiologies_opt4)==).
+            assertEquals(2, exprParseFailures.size, "Unexpected expression parse failures: $exprParseFailures")
+            assertTrue(exprParseFailures.all { it.contains("enabled=false") }, "Active expression failed to parse: $exprParseFailures")
+            assertTrue(exprParseFailures.any { it.contains("\$bilir") })
+            assertTrue(exprParseFailures.any { it.contains("common_etiologies_opt4") })
+
+            assertEquals(1422, drgTopic)
+            assertEquals(403, graphicOk)
+            assertEquals(274, patTopic)
+            assertEquals(89, guideTopic)
+            assertEquals(1, labTopic)
+            assertEquals(1673, medTopic)
+            assertEquals(1, medToPathway)
+            assertEquals(12, medUnavailable)
+            assertEquals(221, pathwayOk)
+            assertEquals(6, pathwayUnavailable)
+
+            // 6. Verify ALL 19 calculators load & produce interactive traces, plus key exact numeric results
+            var verifiedCalcs = 0
+            for (doc in parsedDocs.values) {
+                for (node in doc.nodes.values) {
+                    val ext = (node as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator ?: continue
+                    val session = PathwaySession(doc)
+                    val trace = session.evaluateExtension(ext)
+                    assertTrue(trace.visibleNodes.isNotEmpty(), "Calculator ${ext.id} in ${doc.id} should expose interactive nodes")
+                    verifiedCalcs++
+                }
+            }
+            assertEquals(19, verifiedCalcs)
+
+            // Spot-check Corrected Serum Sodium (120063): Na=130, Glucose=500 -> 138
+            val sodiumDoc = assertNotNull(parsedDocs["120063"])
+            val sodiumCalc = sodiumDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .single()
+            val naSession = PathwaySession(sodiumDoc)
+            val naInput = sodiumCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "current_sodium" }
+            val gluInput = sodiumCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "current_glucose" }
+            naSession.updateInputValue(sodiumCalc, naInput.id, "130")
+            naSession.updateInputValue(sodiumCalc, gluInput.id, "500")
+            val naState = naSession.getExtensionState(sodiumCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, naState.status)
+            assertTrue(naState.computedSummaryHtml.contains("138"), "Expected 138 in ${naState.computedSummaryHtml}")
+
+            // Spot-check Prediabetes table calculator (122238):
+            // Branch A: all 3 "Not done" (0.1+0.1+0.1 == 0.3) -> IF port 1 (true) -> "No tests" info node (dead-end in DB)
+            val dmDoc = assertNotNull(parsedDocs["122238"])
+            val preDmCalc = dmDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .first { it.title.contains("Prediabetes", ignoreCase = true) }
+            val preSession = PathwaySession(dmDoc)
+            val preTable = preDmCalc.nodes.filterIsInstance<ExtensionInnerNode.TableSelect>().single()
+            preTable.options.forEach { row ->
+                preSession.selectMatrixResponse(preDmCalc, preTable.id, row.id, "0.1")
+            }
+            assertEquals("0.3", preSession.getSnapshot().variables[preTable.variable]?.asDisplayString())
+            val noTestsTrace = preSession.evaluateExtension(preDmCalc)
+            assertTrue(
+                noTestsTrace.visibleNodes.filterIsInstance<ExtensionInnerNode.Info>().any { it.title.contains("No tests", ignoreCase = true) },
+                "Expected 'No tests' branch when all rows are 0.1"
+            )
+            // Branch B: 1 test met (>= 1) -> COMPLETED with verdict
+            preSession.selectMatrixResponse(preDmCalc, preTable.id, preTable.options.first().id, "1")
+            assertEquals(ExtensionCompletionStatus.COMPLETED, preSession.getExtensionState(preDmCalc.id).status)
+            assertTrue(preSession.getExtensionState(preDmCalc.id).computedSummaryHtml.isNotBlank())
+
+            // Spot-check CURB-65 (120057) loads cleanly and computes numeric score
+            val pnaDoc = assertNotNull(parsedDocs["120057"])
+            val curbCalc = pnaDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .first { it.title.contains("CURB-65", ignoreCase = true) }
+            val curbSession = PathwaySession(pnaDoc)
+            val curbMulti = curbCalc.nodes.filterIsInstance<ExtensionInnerNode.Multi>().single()
+            curbMulti.options.take(2).forEach { opt ->
+                curbSession.toggleMultiOption(curbCalc, curbMulti.id, opt.id)
+            }
+            val curbState = curbSession.getExtensionState(curbCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, curbState.status)
+            assertTrue(curbState.computedSummaryHtml.isNotBlank())
+
+            // Verify missing ID lookup returns graceful Unavailable (never crashes)
+            val crcDoc = assertNotNull(parsedDocs["120417"])
+            val missingPathwayRes = crcDoc.resources.values.first { it.contentId == "120416" }
+            assertIs<PathwayLinkTarget.Unavailable>(resolver.resolveResource(missingPathwayRes))
+            assertNull(dao.getPathwayDocument("120416"))
+
+            // Verify reverse direction: topic 8265's Related Pathways links resolve into utdpathways.db
+            val contentDao = com.clinref.app.data.ContentDao(dbManager)
+            val topic8265 = assertNotNull(contentDao.getTopicContent("8265"))
+            val icgIds = Regex("""&quot;id&quot;:&quot;(\d+)&quot;,&quot;type&quot;:&quot;narrative&quot;,&quot;subtype&quot;:&quot;narrative_icg&quot;""")
+                .findAll(topic8265.bodyHtml + "\n" + topic8265.outlineHtml)
+                .map { it.groupValues[1] }
+                .toSet()
+            assertEquals(setOf("120060", "120061"), icgIds)
+            icgIds.forEach { pid ->
+                assertTrue(pid in availableIds, "Topic 8265 pathway $pid must be available in utdpathways.db")
+                assertNotNull(parsedDocs[pid])
+            }
+
+            // Verify live non-numeric Multi sentinel fix in base/120323.html (prandial_to_adjust_meal):
+            // isolate the Multi node in a minimal OrderSet graph so upstream radio gates don't block it.
+            val dm120323 = assertNotNull(parsedDocs["120323"])
+            val mealExt = dm120323.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.OrderSet }
+                .firstOrNull { ext -> ext.nodes.any { it is ExtensionInnerNode.Multi && it.variable == "prandial_to_adjust_meal" } }
+            if (mealExt != null) {
+                val mealMulti = mealExt.nodes.filterIsInstance<ExtensionInnerNode.Multi>().first { it.variable == "prandial_to_adjust_meal" }
+                val firstMealOpt = mealMulti.options.first { !it.isNoneOfAbove }
+                val isolatedExt = PathwayExtension.OrderSet(
+                    id = "isolated_meal",
+                    nodes = listOf(
+                        ExtensionInnerNode.Start("s"),
+                        mealMulti,
+                        ExtensionInnerNode.Endpoint("ep", summary = "$(prandial_to_adjust_meal)")
+                    ),
+                    connections = listOf(
+                        ExtensionConnection("c1", "s:out:0", "${mealMulti.id}:in"),
+                        ExtensionConnection("c2", "${mealMulti.id}:out:0", "ep:in")
+                    )
+                )
+                val isolatedDoc = PathwayDocument(
+                    id = "iso",
+                    rootNodeId = "n",
+                    title = "Iso",
+                    nodes = mapOf(
+                        "n" to PathwayNode.ContentNode(id = "n", extensionIds = listOf("el")),
+                        "el" to PathwayNode.ExtensionLink(id = "el", from = "n", to = "en"),
+                        "en" to PathwayNode.ExtensionNode(id = "en", extension = isolatedExt)
+                    )
+                )
+                val mealSession = PathwaySession(isolatedDoc)
+                mealSession.toggleMultiOption(isolatedExt, mealMulti.id, firstMealOpt.id)
+                val v = mealSession.getSnapshot().variables["prandial_to_adjust_meal"]
+                assertEquals(firstMealOpt.selectedValue, v?.asDisplayString(), "Selecting 1 meal must NOT coerce to sentinel 1")
+                assertFalse(PathwayExpressionEngine.evaluateBoolean("$(prandial_to_adjust_meal) == 1", mealSession.getSnapshot().variables))
+            }
+
+            // Verify nested <a><a> flattening on base/119989.html
+            val copdDoc = assertNotNull(parsedDocs["119989"])
+            for (node in copdDoc.nodes.values) {
+                val ext = (node as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Content ?: continue
+                for (block in PathwayHtmlSanitizer.parseBlocks(ext.content)) {
+                    if (block is PathwayHtmlSanitizer.Block.Paragraph) {
+                        block.inlines.filterIsInstance<PathwayHtmlSanitizer.Inline.Link>().forEach { link ->
+                            assertTrue(link.inlines.none { it is PathwayHtmlSanitizer.Inline.Link }, "Nested Inline.Link must be flattened")
+                        }
+                    }
+                }
+            }
+        } finally {
+            dbManager.closeAll()
+        }
+    }
+
+    private fun checkInnerNodeExpressions(
+        path: String,
+        kind: String,
+        nodes: List<ExtensionInnerNode>,
+        failures: MutableList<String>
+    ) {
+        for (inner in nodes) {
+            when (inner) {
+                is ExtensionInnerNode.FunctionNode ->
+                    PathwayExpressionEngine.parseCheck(inner.expression)?.let {
+                        failures.add("$path $kind.fn(${inner.id}): '${inner.expression}' -> $it")
+                    }
+                is ExtensionInnerNode.IfBranch ->
+                    PathwayExpressionEngine.parseCheck(inner.expression)?.let {
+                        failures.add("$path $kind.if(${inner.id}): '${inner.expression}' -> $it")
+                    }
+                is ExtensionInnerNode.Decision ->
+                    inner.options.forEach { opt ->
+                        if (opt.value.isNotBlank()) {
+                            PathwayExpressionEngine.parseCheck(opt.value)?.let {
+                                failures.add("$path $kind.decision(${inner.id}): '${opt.value}' -> $it")
+                            }
+                        }
+                    }
+                else -> {}
+            }
+        }
+    }
+}
