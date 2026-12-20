@@ -33,6 +33,14 @@ data object AiRoute : TopLevelRoute {
 }
 
 @Serializable
+data object PathwaysRoute : TopLevelRoute {
+    override val routeId = "pathways"
+}
+
+@Serializable
+data class PathwayViewerRoute(val pathwayId: String) : NavKey
+
+@Serializable
 data class ContentRoute(val topicId: String, val sectionId: String? = null) : NavKey
 
 @Serializable
@@ -45,7 +53,8 @@ val topLevelRoutes: List<TopLevelRoute> = listOf(
     TocRoute,
     HistoryRoute,
     FavoritesRoute,
-    AiRoute
+    AiRoute,
+    PathwaysRoute
 )
 
 val topLevelRoutesSet: Set<TopLevelRoute> = topLevelRoutes.toSet()
@@ -61,6 +70,8 @@ val navSavedStateConfig = SavedStateConfiguration {
             subclass(HistoryRoute::class, HistoryRoute.serializer())
             subclass(FavoritesRoute::class, FavoritesRoute.serializer())
             subclass(AiRoute::class, AiRoute.serializer())
+            subclass(PathwaysRoute::class, PathwaysRoute.serializer())
+            subclass(PathwayViewerRoute::class, PathwayViewerRoute.serializer())
             subclass(ContentRoute::class, ContentRoute.serializer())
             subclass(AiSettingsRoute::class, AiSettingsRoute.serializer())
             subclass(ChatRoute::class, ChatRoute.serializer())

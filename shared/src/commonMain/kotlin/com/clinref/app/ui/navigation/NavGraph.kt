@@ -60,6 +60,8 @@ import com.clinref.app.ui.content.GraphicSheet
 import com.clinref.app.ui.conversations.ConversationListScreen
 import com.clinref.app.ui.favorites.FavoritesScreen
 import com.clinref.app.ui.history.HistoryScreen
+import com.clinref.app.ui.pathways.PathwayBrowserScreen
+import com.clinref.app.ui.pathways.PathwayViewerScreen
 import com.clinref.app.ui.settings.AiSettingsScreen
 import com.clinref.app.ui.setup.SetupScreen
 import com.clinref.app.ui.toc.TocScreen
@@ -199,6 +201,9 @@ fun NavGraph(
                     onHome = { navigator.navigateToHome() },
                     onGraphicSelected = { graphicId ->
                         selectedGraphicId = graphicId
+                    },
+                    onPathwaySelected = { pathwayId ->
+                        navigator.navigate(PathwayViewerRoute(pathwayId))
                     }
                 )
             }
@@ -225,6 +230,30 @@ fun NavGraph(
                     onNavigateToHome = { navigator.navigateToHome() },
                     onBack = { navigator.popSubRoute(key) },
                     onNavigateToSettings = { navigator.navigate(AiSettingsRoute) }
+                )
+            }
+            entry<PathwaysRoute>(metadata = metadata { put(RouteKeyMetadata, PathwaysRoute) }) {
+                PathwayBrowserScreen(
+                    onPathwaySelected = { pathwayId ->
+                        navigator.navigate(PathwayViewerRoute(pathwayId))
+                    },
+                    reselectEvents = navigator.reselectEvents
+                )
+            }
+            entry<PathwayViewerRoute>(metadata = { key -> metadata { put(RouteKeyMetadata, key) } }) { key ->
+                PathwayViewerScreen(
+                    pathwayId = key.pathwayId,
+                    onBack = { navigator.popSubRoute(key) },
+                    onHome = { navigator.navigateToHome() },
+                    onOpenTopic = { topicId, sectionId ->
+                        navigator.navigate(ContentRoute(topicId, sectionId))
+                    },
+                    onOpenGraphic = { graphicId ->
+                        selectedGraphicId = graphicId
+                    },
+                    onOpenPathway = { nextPathwayId ->
+                        navigator.navigate(PathwayViewerRoute(nextPathwayId))
+                    }
                 )
             }
         }
@@ -315,6 +344,10 @@ fun NavGraph(
                         }
                         isModifier && event.key == Key.Four -> {
                             navigator.navigate(AiRoute)
+                            true
+                        }
+                        isModifier && event.key == Key.Five -> {
+                            navigator.navigate(PathwaysRoute)
                             true
                         }
                         else -> false
