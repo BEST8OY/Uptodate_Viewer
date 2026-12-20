@@ -20,6 +20,7 @@ class DatabaseManager(
     private val fileSystem: PlatformFileSystem = getPlatformFileSystem()
 ) {
     private val connections = mutableMapOf<String, SQLiteConnection>()
+    @kotlin.concurrent.Volatile
     private var dbDirectory: String? = null
 
     private val _isConfigured = MutableStateFlow(false)
@@ -27,6 +28,7 @@ class DatabaseManager(
 
     companion object {
         const val FTS_DB_FILE = "clinref_fts5.db"
+        const val PATHWAYS_DB_FILE = "utdpathways.db"
         val DB_FILES = listOf(
             "unidex.en.sqlite",
             "utdtoc.db",
@@ -84,16 +86,24 @@ class DatabaseManager(
     fun getFsearchDb(): SQLiteConnection = getConnection("fsearch.db")
     fun getAssetsDb(): SQLiteConnection = getConnection("utdasset.sqlite")
 
-    fun hasFtsDb(): Boolean {
+    fun hasFtsDb(): Boolean = hasOptionalDb(FTS_DB_FILE)
+    fun getFtsDbOrNull(): SQLiteConnection? = getOptionalDbOrNull(FTS_DB_FILE)
+
+    fun hasPathwaysDb(): Boolean = hasOptionalDb(PATHWAYS_DB_FILE)
+    fun getPathwaysDbOrNull(): SQLiteConnection? = getOptionalDbOrNull(PATHWAYS_DB_FILE)
+
+    private fun hasOptionalDb(dbName: String): Boolean {
         val dir = dbDirectory ?: return false
-        return fileSystem.exists(fileSystem.joinPath(dir, FTS_DB_FILE))
+        return fileSystem.exists(fileSystem.joinPath(dir, dbName))
     }
 
-    fun getFtsDbOrNull(): SQLiteConnection? {
-        val dir = dbDirectory ?: return null
-        val dbPath = fileSystem.joinPath(dir, FTS_DB_FILE)
-        if (!fileSystem.exists(dbPath)) return null
-        return getConnection(FTS_DB_FILE)
+    private fun getOptionalDbOrNull(dbName: String): SQLiteConnection? {
+        return synchronized(connections) {
+            val dir = dbDirectory ?: return@synchronized null
+            val dbPath = fileSystem.joinPath(dir, dbName)
+            if (!fileSystem.exists(dbPath)) return@synchronized null
+            connections.getOrPut(dbName) { driver.open(dbPath) }
+        }
     }
 
     fun closeAll() {
