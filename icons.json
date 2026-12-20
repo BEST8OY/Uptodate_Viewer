@@ -1,5 +1,5 @@
 [
-  { "group": "Filled", "name": "AccountTree", "symbol": "account_tree" },
+  { "group": "Filled", "name": "AccountTree", "symbol": "account_tree", "fill1": true },
   { "group": "Filled", "name": "Add", "symbol": "add" },
   { "group": "Filled", "name": "ArrowUpward", "symbol": "arrow_upward" },
   { "group": "Filled", "name": "AutoAwesome", "symbol": "star_shine" },
@@ -44,6 +44,7 @@
   { "group": "Filled", "name": "Tune", "symbol": "tune" },
   { "group": "Filled", "name": "Visibility", "symbol": "visibility" },
   { "group": "Filled", "name": "VisibilityOff", "symbol": "visibility_off" },
+  { "group": "Outlined", "name": "AccountTree", "symbol": "account_tree" },
   { "group": "Outlined", "name": "CheckCircle", "symbol": "check_circle" },
   { "group": "Outlined", "name": "FavoriteBorder", "symbol": "favorite" },
   { "group": "Outlined", "name": "Home", "symbol": "home" },
