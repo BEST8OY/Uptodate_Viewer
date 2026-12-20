@@ -1230,12 +1230,13 @@ def _overview_score_handler(scores_by_id: dict[str, float], default_score: float
     "child_scores, expected_rec",
     [
         ({"C1": 2.5, "C2": 2.5, "C3": 2.5, "C4": 2.5, "C5": 0.5}, ["C1", "C2", "C3", "C4"]),
-        ({"C1": 2.5, "C2": 2.5}, ["C1", "C2"]),
+        ({"C1": 2.5, "C2": 2.5}, ["H1"]),
         ({"C1": 2.5, "C2": 2.5, "C3": 2.5, "C4": 0.5}, ["C1", "C2", "C3"]),
         ({"C1": 2.5, "C2": 2.5, "C3": 0.5, "C4": 0.5}, ["C1", "C2"]),
+        ({"C1": 2.5, "C2": 2.5, "C3": 0.5}, ["C1", "C2"]),
     ],
 )
-def test_rank_overview_h1_all_leaf_no_rollup(child_scores, expected_rec):
+def test_rank_overview_h1_all_leaf_rollup_exact_100pct(child_scores, expected_rec):
     sections = [{"id": "H1", "title": "DIETARY REQUIREMENTS", "level": 1}] + [
         {"id": f"C{i}", "title": f"Child {i}", "level": 2, "parentId": "H1"}
         for i in range(1, len(child_scores) + 1)
@@ -1254,7 +1255,7 @@ def test_rank_overview_h1_all_leaf_no_rollup(child_scores, expected_rec):
     assert res.recommended_section_ids == expected_rec
 
 
-def test_rank_overview_nested_keeps_passing_leaves_without_rollup():
+def test_rank_overview_nested_rolls_up_level2_only():
     sections = [
         {"id": "H1", "title": "DIETARY REQUIREMENTS", "level": 1},
         {"id": "H2_A", "title": "Direct leaf A", "level": 2, "parentId": "H1"},
@@ -1275,14 +1276,14 @@ def test_rank_overview_nested_keeps_passing_leaves_without_rollup():
     )
     assert res.ok
     assert "H1" not in res.recommended_section_ids
-    assert "H2_B" not in res.recommended_section_ids
-    assert set(res.recommended_section_ids) == {"H2_A", "H3_B1", "H3_B2"}
+    assert set(res.recommended_section_ids) == {"H2_A", "H2_B"}
 
 
-def test_rank_overview_topic_453_returns_all_passing_leaves_without_rollup():
+def test_rank_overview_topic_453_recursive_rollup_without_collapsing_h1():
     sections = [
         {"id": "H_REQ", "title": "DIETARY REQUIREMENTS", "level": 1},
-        {"id": "H_FAT", "title": "Fat", "level": 3, "parentId": "H_REQ"},
+        {"id": "H_MAC", "title": "Macronutrients", "level": 2, "parentId": "H_REQ"},
+        {"id": "H_FAT", "title": "Fat", "level": 3, "parentId": "H_MAC"},
         {"id": "H_MIC", "title": "Micronutrients", "level": 2, "parentId": "H_REQ"},
         {"id": "H_OVW", "title": "Overview", "level": 3, "parentId": "H_MIC"},
         {"id": "H_MM", "title": "Multiple-micronutrient supplements", "level": 3, "parentId": "H_MIC"},
@@ -1327,24 +1328,86 @@ def test_rank_overview_topic_453_returns_all_passing_leaves_without_rollup():
         related_topics=[],
     )
     assert res.ok
-    assert res.recommended_section_ids == [
-        "H_FOL",
-        "H_CA",
-        "H_FE",
-        "H_IOD",
-        "H_MM",
-        "H_CHO",
-        "H_FAT",
-        "H_B12",
-        "H_OVW",
-        "H_VITA",
-        "H_ZN",
-        "H_SPEC",
-        "H_SR",
-    ]
+    assert res.recommended_section_ids == ["H_MIC", "H_FAT", "H_SPEC", "H_SR"]
     assert "H_OTH" not in res.recommended_section_ids
-    assert "H_MIC" not in res.recommended_section_ids
     assert "H_REQ" not in res.recommended_section_ids
+
+
+def test_rollup_selected_sections_edge_cases():
+    from decision_gates import rollup_selected_sections
+
+    def _ri(rid: str, title: str, score: float, confidence: float) -> RankedItem:
+        return RankedItem(id=rid, title=title, score=score, confidence=confidence, kind="section")
+
+    # 1. Low threshold (1.5): high-scoring parent (3.0) never overrides a single passing leaf (1.5)
+    sparse_sections = [
+        {"id": "H1", "title": "DIAGNOSIS", "level": 1},
+        {"id": "H2_A", "title": "Labs", "level": 2, "parentId": "H1"},
+        {"id": "H2_B", "title": "Imaging", "level": 2, "parentId": "H1"},
+    ]
+    sparse_ranked = [
+        _ri("H1", "DIAGNOSIS", 3.0, 0.95),
+        _ri("H2_A", "Labs", 1.5, 0.8),
+        _ri("H2_B", "Imaging", 0.4, 0.9),
+    ]
+    assert rollup_selected_sections(sparse_sections, sparse_ranked, threshold=1.5) == ["H2_A"]
+
+    # 2. Excluded direct child prevents parent from rolling up and swallowing it
+    excl_sections = [
+        {"id": "H2", "title": "Management", "level": 2},
+        {"id": "H3_A", "title": "First-line", "level": 3, "parentId": "H2"},
+        {"id": "H3_B", "title": "Second-line", "level": 3, "parentId": "H2"},
+    ]
+    excl_ranked = [
+        _ri("H2", "Management", 2.6, 0.9),
+        _ri("H3_A", "First-line", 2.6, 0.9),
+        _ri("H3_B", "Second-line", 2.8, 0.9),
+    ]
+    assert rollup_selected_sections(excl_sections, excl_ranked, threshold=2.0, excluded_ids={"H3_B"}) == ["H3_A"]
+
+    # 3. Low-scoring rolled-up parent sorts at its strongest child's score/confidence
+    sort_sections = [
+        {"id": "SIB", "title": "Sibling", "level": 2},
+        {"id": "GRP", "title": "Group", "level": 2},
+        {"id": "C1", "title": "Child 1", "level": 3, "parentId": "GRP"},
+        {"id": "C2", "title": "Child 2", "level": 3, "parentId": "GRP"},
+    ]
+    sort_ranked = [
+        _ri("SIB", "Sibling", 2.5, 0.9),
+        _ri("GRP", "Group", 1.1, 0.5),
+        _ri("C1", "Child 1", 2.2, 0.8),
+        _ri("C2", "Child 2", 2.8, 0.95),
+    ]
+    assert rollup_selected_sections(sort_sections, sort_ranked, threshold=2.0) == ["GRP", "SIB"]
+
+    # 4. 3/4 passing with an uncovered 4th child holding a selected grandchild does NOT roll up
+    grandchild_sections = [
+        {"id": "GRP", "title": "Regimens", "level": 2},
+        {"id": "C1", "title": "R1", "level": 3, "parentId": "GRP"},
+        {"id": "C2", "title": "R2", "level": 3, "parentId": "GRP"},
+        {"id": "C3", "title": "R3", "level": 3, "parentId": "GRP"},
+        {"id": "C4", "title": "R4", "level": 3, "parentId": "GRP"},
+        {"id": "C4_G", "title": "R4 Detail", "level": 4, "parentId": "C4"},
+        {"id": "C4_G2", "title": "R4 Other", "level": 4, "parentId": "C4"},
+        {"id": "SIB", "title": "Sibling", "level": 2},
+    ]
+    grandchild_ranked = [
+        _ri("GRP", "Regimens", 2.9, 0.8),
+        _ri("C1", "R1", 2.1, 0.9),
+        _ri("C2", "R2", 2.1, 0.9),
+        _ri("C3", "R3", 2.1, 0.9),
+        _ri("C4", "R4", 2.2, 0.9),
+        _ri("C4_G", "R4 Detail", 2.9, 0.9),
+        _ri("C4_G2", "R4 Other", 0.3, 0.9),
+        _ri("SIB", "Sibling", 2.5, 0.9),
+    ]
+    assert rollup_selected_sections(grandchild_sections, grandchild_ranked, threshold=2.0) == [
+        "C4_G",
+        "SIB",
+        "C1",
+        "C2",
+        "C3",
+    ]
 
 
 def test_inject_overview_rerank_omits_overflow_and_prunes_below_1():
@@ -1638,7 +1701,7 @@ def test_deep_4plus_h2_drills_down_and_off_mode_enriches_outline():
     )
     assert res.recommended_section_ids == ["H3_L1"]
 
-    # Equal tie with parent score still keeps leaf children (no roll-up)
+    # All direct children pass (2/2 = 100%): H2_INIT rolls up cleanly
     retain_sections = [
         {"id": "H1", "title": "APPROACH", "level": 1},
         {"id": "H2_INIT", "title": "Initiation", "level": 2, "parentId": "H1"},
@@ -1662,7 +1725,7 @@ def test_deep_4plus_h2_drills_down_and_off_mode_enriches_outline():
         graphics=[],
         related_topics=[],
     )
-    assert tie_res.recommended_section_ids == ["H3_DOAC", "H3_VKA"]
+    assert tie_res.recommended_section_ids == ["H2_INIT"]
 
     # OFF-mode enrichment preserves nested clinical Disclosures, strips REFERENCES, normalizes Topic-ID, and rolls up FTS
     off_sections = [

@@ -903,7 +903,7 @@ class DecisionGatesTest {
         )
         assertEquals(listOf("H3_DOAC"), drilled.recommendedSectionIds)
 
-        // Even when all direct children tie with parent score (2.6 == 2.6), keep leaf children (no roll-up)
+        // When all direct children pass (2/2 = 100%), H2_INIT rolls up cleanly
         val equalTieTransport = DecisionTransport { reqJson ->
             val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
             val answers = buildJsonObject {
@@ -919,13 +919,13 @@ class DecisionGatesTest {
             }
             json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
         }
-        val leafOnly = DecisionGates.rankOverviewItems(
+        val rolledUp = DecisionGates.rankOverviewItems(
             client = DecisionClient(equalTieTransport),
             question = "Compare DOAC vs VKA?",
             patientProfileText = "",
             overview = compactOverview
         )
-        assertEquals(listOf("H3_DOAC", "H3_VKA"), leafOnly.recommendedSectionIds)
+        assertEquals(listOf("H2_INIT"), rolledUp.recommendedSectionIds)
 
         // Deep H2 (5 children): single passing leaf drills cleanly to H3_L1
         val deepOverview = TopicOverviewResponse(
@@ -1012,7 +1012,7 @@ class DecisionGatesTest {
     }
 
     @Test
-    fun `rankOverviewItems keeps passing leaf children without rolling up parents across levels`() = runTest {
+    fun `rankOverviewItems drills down when sparse and keeps leaves at 75 percent coverage`() = runTest {
         // 3 total descendants (H3_A irrelevant <1.0, H3_B + H4_B1 >= 2.0): drills down to leaf
         val nestedCompact = TopicOverviewResponse(
             topicId = "T-Nested",
@@ -1051,7 +1051,7 @@ class DecisionGatesTest {
         assertEquals(listOf("H4_B1"), nestedRes.recommendedSectionIds)
         assertTrue("H2" !in nestedRes.recommendedSectionIds)
 
-        // Deep branch (4 direct children) where 3 of 4 (75%) pass -> returns only the 3 passing leaves, NOT H2_BROAD
+        // Deep branch (4 direct children) where 3 of 4 (75%) pass -> keeps only passing leaves (no 75% bloat)
         val broadPassOverview = TopicOverviewResponse(
             topicId = "T-75pct",
             title = "Electrolytes",
@@ -1086,13 +1086,12 @@ class DecisionGatesTest {
             overview = broadPassOverview
         )
         assertEquals(listOf("H3_R1", "H3_R2", "H3_R3"), broadRes.recommendedSectionIds)
-        assertFalse("H2_BROAD" in broadRes.recommendedSectionIds)
     }
 
     @Test
-    fun `rankOverviewItems does not roll up all-leaf H1 groups regardless of passing ratio`() = runTest {
+    fun `rankOverviewItems rolls up all-leaf H1 groups only at 100 percent coverage`() = runTest {
         fun overviewFor(childCount: Int) = TopicOverviewResponse(
-            topicId = "Topic-NoRollup-$childCount",
+            topicId = "Topic-Rollup-$childCount",
             title = "Topic",
             topicType = "medical",
             sections = listOf(OutlineSectionItem("H1", "DIETARY REQUIREMENTS", level = 1)) +
@@ -1129,22 +1128,24 @@ class DecisionGatesTest {
             ).recommendedSectionIds
         }
 
-        // Passing leaf children are kept directly (no roll-up into H1 even at 75%-100%)
+        // All-leaf H1 groups roll up only at 100% coverage; partial groups stay leaf-only
         assertEquals(listOf("H2_1", "H2_2", "H2_3", "H2_4"), rankCase(5, 4))
-        assertEquals(listOf("H2_1", "H2_2"), rankCase(2, 2))
+        assertEquals(listOf("H1"), rankCase(2, 2))
         assertEquals(listOf("H2_1", "H2_2", "H2_3"), rankCase(4, 3))
         assertEquals(listOf("H2_1", "H2_2"), rankCase(4, 2))
+        assertEquals(listOf("H2_1", "H2_2"), rankCase(3, 2))
     }
 
     @Test
-    fun `rankOverviewItems returns all passing leaf sections for Topic 453 without collapsing parents`() = runTest {
+    fun `rankOverviewItems recursively rolls up nested sections for Topic 453 without collapsing H1`() = runTest {
         val overview = TopicOverviewResponse(
             topicId = "453",
             title = "Nutrition in pregnancy",
             topicType = "medical",
             sections = listOf(
                 OutlineSectionItem("H_REQ", "DIETARY REQUIREMENTS", level = 1),
-                OutlineSectionItem("H_FAT", "Fat", level = 3, parentId = "H_REQ"),
+                OutlineSectionItem("H_MAC", "Macronutrients", level = 2, parentId = "H_REQ"),
+                OutlineSectionItem("H_FAT", "Fat", level = 3, parentId = "H_MAC"),
                 OutlineSectionItem("H_MIC", "Micronutrients", level = 2, parentId = "H_REQ"),
                 OutlineSectionItem("H_OVW", "Overview", level = 3, parentId = "H_MIC"),
                 OutlineSectionItem("H_MM", "Multiple-micronutrient supplements", level = 3, parentId = "H_MIC"),
@@ -1206,13 +1207,88 @@ class DecisionGatesTest {
         )
 
         assertTrue(res.ok)
-        assertEquals(
-            listOf("H_FOL", "H_CA", "H_FE", "H_IOD", "H_MM", "H_CHO", "H_FAT", "H_B12", "H_OVW", "H_VITA", "H_ZN", "H_SPEC", "H_SR"),
-            res.recommendedSectionIds
-        )
+        assertEquals(listOf("H_MIC", "H_FAT", "H_SPEC", "H_SR"), res.recommendedSectionIds)
         assertFalse(res.recommendedSectionIds.contains("H_OTH"))
-        assertFalse(res.recommendedSectionIds.contains("H_MIC"))
         assertFalse(res.recommendedSectionIds.contains("H_REQ"))
+    }
+
+    @Test
+    fun `rollupSelectedSections enforces leaf-first threshold, excluded guard, effective score sort, and no partial rollup`() {
+        // 1. Low threshold (1.5): high-scoring parent (3.0) never overrides a single passing leaf (1.5)
+        val sparseSections = listOf(
+            OutlineSectionItem("H1", "DIAGNOSIS", level = 1),
+            OutlineSectionItem("H2_A", "Labs", level = 2, parentId = "H1"),
+            OutlineSectionItem("H2_B", "Imaging", level = 2, parentId = "H1")
+        )
+        val sparseRanked = listOf(
+            RankedItem("H1", "DIAGNOSIS", score = 3.0, confidence = 0.95),
+            RankedItem("H2_A", "Labs", score = 1.5, confidence = 0.8),
+            RankedItem("H2_B", "Imaging", score = 0.4, confidence = 0.9)
+        )
+        assertEquals(
+            listOf("H2_A"),
+            DecisionGates.rollupSelectedSections(sparseSections, sparseRanked, threshold = 1.5)
+        )
+
+        // 2. Excluded direct child prevents parent from rolling up and swallowing it
+        val exclSections = listOf(
+            OutlineSectionItem("H2", "Management", level = 2),
+            OutlineSectionItem("H3_A", "First-line", level = 3, parentId = "H2"),
+            OutlineSectionItem("H3_B", "Second-line", level = 3, parentId = "H2")
+        )
+        val exclRanked = listOf(
+            RankedItem("H2", "Management", score = 2.6, confidence = 0.9),
+            RankedItem("H3_A", "First-line", score = 2.6, confidence = 0.9),
+            RankedItem("H3_B", "Second-line", score = 2.8, confidence = 0.9)
+        )
+        assertEquals(
+            listOf("H3_A"),
+            DecisionGates.rollupSelectedSections(exclSections, exclRanked, threshold = 2.0, excludedIds = setOf("H3_B"))
+        )
+
+        // 3. Low-scoring rolled-up parent sorts at its strongest child's score/confidence
+        val sortSections = listOf(
+            OutlineSectionItem("SIB", "Sibling", level = 2),
+            OutlineSectionItem("GRP", "Group", level = 2),
+            OutlineSectionItem("C1", "Child 1", level = 3, parentId = "GRP"),
+            OutlineSectionItem("C2", "Child 2", level = 3, parentId = "GRP")
+        )
+        val sortRanked = listOf(
+            RankedItem("SIB", "Sibling", score = 2.5, confidence = 0.9),
+            RankedItem("GRP", "Group", score = 1.1, confidence = 0.5),
+            RankedItem("C1", "Child 1", score = 2.2, confidence = 0.8),
+            RankedItem("C2", "Child 2", score = 2.8, confidence = 0.95)
+        )
+        assertEquals(
+            listOf("GRP", "SIB"),
+            DecisionGates.rollupSelectedSections(sortSections, sortRanked, threshold = 2.0)
+        )
+
+        // 4. 3/4 passing with an uncovered 4th child holding a selected grandchild does NOT roll up
+        val grandchildSections = listOf(
+            OutlineSectionItem("GRP", "Regimens", level = 2),
+            OutlineSectionItem("C1", "R1", level = 3, parentId = "GRP"),
+            OutlineSectionItem("C2", "R2", level = 3, parentId = "GRP"),
+            OutlineSectionItem("C3", "R3", level = 3, parentId = "GRP"),
+            OutlineSectionItem("C4", "R4", level = 3, parentId = "GRP"),
+            OutlineSectionItem("C4_G", "R4 Detail", level = 4, parentId = "C4"),
+            OutlineSectionItem("C4_G2", "R4 Other", level = 4, parentId = "C4"),
+            OutlineSectionItem("SIB", "Sibling", level = 2)
+        )
+        val grandchildRanked = listOf(
+            RankedItem("GRP", "Regimens", score = 2.9, confidence = 0.8),
+            RankedItem("C1", "R1", score = 2.1, confidence = 0.9),
+            RankedItem("C2", "R2", score = 2.1, confidence = 0.9),
+            RankedItem("C3", "R3", score = 2.1, confidence = 0.9),
+            RankedItem("C4", "R4", score = 2.2, confidence = 0.9),
+            RankedItem("C4_G", "R4 Detail", score = 2.9, confidence = 0.9),
+            RankedItem("C4_G2", "R4 Other", score = 0.3, confidence = 0.9),
+            RankedItem("SIB", "Sibling", score = 2.5, confidence = 0.9)
+        )
+        assertEquals(
+            listOf("C4_G", "SIB", "C1", "C2", "C3"),
+            DecisionGates.rollupSelectedSections(grandchildSections, grandchildRanked, threshold = 2.0)
+        )
     }
 
     @Test

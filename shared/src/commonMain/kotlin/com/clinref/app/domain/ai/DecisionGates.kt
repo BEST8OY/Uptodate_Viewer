@@ -202,6 +202,92 @@ object DecisionGates {
     fun computeDescendantCounts(sections: List<OutlineSectionItem>): Map<String, Int> =
         computeDescendantsMap(sections).mapValues { (_, list) -> list.size }
 
+    /**
+     * Pure $O(N)$ bottom-up sibling roll-up grounded in all 22,551 UpToDate topics:
+     * - Groups direct children by `parentId` (0 skipped-level jumps and 0 `parentId`/stack
+     *   mismatches across the full corpus).
+     * - Processes parents post-order (deepest `level` first) so nested groups collapse recursively.
+     * - Replaces a parent's direct children with the parent iff **100%** of its `>= 2` direct
+     *   children are selected, the parent itself is scored and not `excludedIds`/`S&R`, and either
+     *   `level >= 2` or all direct children are leaves (all-leaf H1 ≈ H2 median ~4k chars;
+     *   multi-tier H1 is ~2.2× larger at ~9k chars).
+     * - Rolled-up parents take `max(parent, direct children)` for `(score, confidence)`.
+     * - Non-rolled-up ancestors with any selected descendant are dropped (leaf-first invariant).
+     * - Output is guaranteed subsumption-free and contains no `excludedIds`.
+     */
+    fun rollupSelectedSections(
+        sections: List<OutlineSectionItem>,
+        rankedSections: List<RankedItem>,
+        threshold: Double,
+        excludedIds: Set<String> = emptySet()
+    ): List<String> {
+        if (rankedSections.isEmpty()) return emptyList()
+        val scoreById = rankedSections.associate { it.id to it.score }
+        val confById = rankedSections.associate { it.id to it.confidence }
+
+        val directChildrenMap = LinkedHashMap<String, MutableList<String>>()
+        for (sec in sections) {
+            val pid = sec.parentId?.takeIf { it.isNotBlank() } ?: continue
+            if (sec.id.isNotBlank()) {
+                directChildrenMap.getOrPut(pid) { mutableListOf() }.add(sec.id)
+            }
+        }
+
+        val selected = rankedSections
+            .filter { it.score >= threshold && it.id !in excludedIds }
+            .mapTo(LinkedHashSet()) { it.id }
+        if (selected.isEmpty()) return emptyList()
+
+        val effectiveScore = HashMap<String, Double>(scoreById)
+        val effectiveConf = HashMap<String, Double>(confById)
+        val hasSelectedDescendant = HashSet<String>()
+
+        val parentsPostOrder = sections
+            .filter { it.id.isNotBlank() && !directChildrenMap[it.id].isNullOrEmpty() }
+            .sortedByDescending { it.level }
+
+        for (parent in parentsPostOrder) {
+            val pid = parent.id
+            val directChildren = directChildrenMap[pid].orEmpty()
+            if (directChildren.none { it in selected || it in hasSelectedDescendant }) continue
+            hasSelectedDescendant.add(pid)
+
+            val allDirectLeaves = directChildren.all { directChildrenMap[it].isNullOrEmpty() }
+            val eligible = directChildren.size >= 2 &&
+                pid !in excludedIds &&
+                pid in scoreById &&
+                !isSummaryAndRecommendationsTitle(parent.title) &&
+                (parent.level >= 2 || allDirectLeaves)
+
+            if (eligible && directChildren.all { it in selected }) {
+                var bestScore = scoreById[pid] ?: 0.0
+                var bestConf = confById[pid] ?: 0.0
+                for (cid in directChildren) {
+                    val cs = effectiveScore[cid] ?: 0.0
+                    val cc = effectiveConf[cid] ?: 0.0
+                    if (cs > bestScore || (cs == bestScore && cc > bestConf)) {
+                        bestScore = cs
+                        bestConf = cc
+                    }
+                    selected.remove(cid)
+                }
+                effectiveScore[pid] = bestScore
+                effectiveConf[pid] = bestConf
+                selected.add(pid)
+            } else {
+                // Leaf-first invariant: never keep a broad ancestor alongside qualifying descendants.
+                selected.remove(pid)
+            }
+        }
+
+        val outlineOrder = sections.mapIndexed { idx, s -> s.id to idx }.toMap()
+        return selected.sortedWith(
+            compareByDescending<String> { effectiveScore[it] ?: 0.0 }
+                .thenByDescending { effectiveConf[it] ?: 0.0 }
+                .thenBy { outlineOrder[it] ?: Int.MAX_VALUE }
+        )
+    }
+
     data class SectionFtsMaps(
         val directSnippets: Map<String, String>,
         val descendantNotes: Map<String, Pair<String, String>>,
@@ -642,58 +728,30 @@ object DecisionGates {
         val rankedGraphics = extractRankedItems(gfxKeyToItem, batch, kind = "table") { it.id to it.title }
         val rankedRelated = extractRankedItems(relKeyToItem, batch, kind = "related_topic") { it.id to it.title }
 
-        // Leaf-first parent penalty:
-        // Penalize any ancestor whenever a descendant passes sectionScoreThreshold so only the exact qualifying
-        // leaf subsections are fetched (ancestor lead-in context is injected automatically by getTopicSectionsText).
-        val sectionLevelMap = overview.sections.associate { it.id to it.level }
         val descendantsMap = computeDescendantsMap(overview.sections)
-        val scoreById = rankedSections.associate { it.id to it.score }
-
-        val penalizedParents = HashSet<String>()
-
-        for (sec in rankedSections) {
-            if (sec.score < config.sectionScoreThreshold) continue
-            val descendants = descendantsMap[sec.id].orEmpty()
-            if (descendants.isEmpty()) continue
-            val hasQualifyingDescendant = descendants.any { d ->
-                (scoreById[d.id] ?: 0.0) >= config.sectionScoreThreshold
-            }
-            if (hasQualifyingDescendant) {
-                penalizedParents.add(sec.id)
-            }
-        }
-
-        val sectionsPassing = rankedSections
-            .filter { it.score >= config.sectionScoreThreshold && it.id !in penalizedParents }
-            .sortedWith(
-                compareByDescending<RankedItem> { item ->
-                    val level = sectionLevelMap[item.id] ?: 1
-                    val specificityBonus = when {
-                        level <= 1 -> 0.0
-                        level == 2 -> 0.20
-                        level == 3 -> 0.22
-                        else -> 0.24
-                    }
-                    item.score + specificityBonus
-                }.thenByDescending { it.confidence }
-            )
-            .map { it.id }
-
         val summaryRecItem = if (!isDrugTopic && isTopicRelevant >= 0.50) {
             rankedSections.firstOrNull { isSummaryAndRecommendationsTitle(it.title) }
         } else {
             null
         }
-        val sectionsPassingWithoutSr = if (summaryRecItem != null) {
-            sectionsPassing.filter { it != summaryRecItem.id }
-        } else {
-            sectionsPassing
-        }
-        val deduplicatedPassingWithoutSr = filterSubsumedSections(sectionsPassingWithoutSr, overview.sections, descendantsMap)
-        val deduplicatedPassing = deduplicatedPassingWithoutSr
+        val excludedFromRollup = if (summaryRecItem != null) setOf(summaryRecItem.id) else emptySet()
+
+        // Bottom-up 100%-only sibling roll-up (output is already subsumption-free).
+        val sectionsPassingWithoutSr = rollupSelectedSections(
+            sections = overview.sections,
+            rankedSections = rankedSections,
+            threshold = config.sectionScoreThreshold,
+            excludedIds = excludedFromRollup
+        )
+        val deduplicatedPassing = sectionsPassingWithoutSr
             .take(config.topKSections)
             .ifEmpty {
-                filterSubsumedSections(sectionsPassing, overview.sections, descendantsMap).take(config.topKSections)
+                rollupSelectedSections(
+                    sections = overview.sections,
+                    rankedSections = rankedSections,
+                    threshold = config.sectionScoreThreshold,
+                    excludedIds = emptySet()
+                ).take(config.topKSections)
             }
 
         val baseRecommendedSectionIds = if (deduplicatedPassing.isNotEmpty()) {

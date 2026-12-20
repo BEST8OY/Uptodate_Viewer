@@ -115,6 +115,92 @@ def compute_descendants_map(sections: list[dict[str, Any]]) -> dict[str, list[di
     return out
 
 
+def rollup_selected_sections(
+    sections: list[dict[str, Any]],
+    ranked_sections: list[RankedItem],
+    threshold: float,
+    excluded_ids: Optional[set[str]] = None,
+) -> list[str]:
+    """Lean O(N) bottom-up 100%-only sibling roll-up (mirrors Kotlin DecisionGates.rollupSelectedSections).
+
+    Groups direct children by `parentId` (0 skipped-level jumps and 0 mismatches across all
+    22,551 real UpToDate topics). Replaces a parent's direct children iff 100% of its >= 2
+    direct children are selected, the parent is scored and not excluded/S&R, and either
+    level >= 2 or all direct children are leaves.
+    """
+    if not ranked_sections:
+        return []
+    excluded = excluded_ids or set()
+    score_by_id = {item.id: item.score for item in ranked_sections}
+    conf_by_id = {item.id: item.confidence for item in ranked_sections}
+
+    direct_children_map: dict[str, list[str]] = {}
+    for sec in sections:
+        sid = str(sec.get("id") or "").strip()
+        pid = str(sec.get("parentId") or "").strip()
+        if sid and pid:
+            direct_children_map.setdefault(pid, []).append(sid)
+
+    selected: set[str] = {
+        item.id for item in ranked_sections if item.score >= threshold and item.id not in excluded
+    }
+    if not selected:
+        return []
+
+    effective_score = dict(score_by_id)
+    effective_conf = dict(conf_by_id)
+    has_selected_descendant: set[str] = set()
+
+    parents_post_order = sorted(
+        [s for s in sections if str(s.get("id") or "").strip() in direct_children_map],
+        key=lambda s: int(s.get("level", 1)),
+        reverse=True,
+    )
+
+    for parent in parents_post_order:
+        pid = str(parent["id"]).strip()
+        p_level = int(parent.get("level", 1))
+        p_title = str(parent.get("title") or "")
+        direct_children = direct_children_map.get(pid) or []
+        if not any(cid in selected or cid in has_selected_descendant for cid in direct_children):
+            continue
+        has_selected_descendant.add(pid)
+
+        all_direct_leaves = all(not direct_children_map.get(cid) for cid in direct_children)
+        eligible = (
+            len(direct_children) >= 2
+            and pid not in excluded
+            and pid in score_by_id
+            and not is_summary_and_recommendations_title(p_title)
+            and (p_level >= 2 or all_direct_leaves)
+        )
+
+        if eligible and all(cid in selected for cid in direct_children):
+            best_score = score_by_id.get(pid, 0.0)
+            best_conf = conf_by_id.get(pid, 0.0)
+            for cid in direct_children:
+                cs = effective_score.get(cid, 0.0)
+                cc = effective_conf.get(cid, 0.0)
+                if cs > best_score or (cs == best_score and cc > best_conf):
+                    best_score, best_conf = cs, cc
+                selected.discard(cid)
+            effective_score[pid] = best_score
+            effective_conf[pid] = best_conf
+            selected.add(pid)
+        else:
+            selected.discard(pid)
+
+    outline_order = {str(s["id"]): idx for idx, s in enumerate(sections) if s.get("id")}
+    return sorted(
+        selected,
+        key=lambda sid: (
+            -(effective_score.get(sid, 0.0)),
+            -(effective_conf.get(sid, 0.0)),
+            outline_order.get(sid, 10**9),
+        ),
+    )
+
+
 def compute_descendant_counts(sections: list[dict[str, Any]]) -> dict[str, int]:
     return {sid: len(desc) for sid, desc in compute_descendants_map(sections).items()}
 
@@ -720,43 +806,7 @@ def rank_overview_items(
     gfx_scores = _extract_items(gfx_map, "table")
     rel_scores = _extract_items(rel_map, "related_topic")
 
-    # Leaf-first parent penalty (mirrors Kotlin DecisionGates.kt):
-    # Penalize any ancestor whenever a descendant passes section_score_threshold so only the
-    # exact qualifying leaf subsections are fetched (ancestor lead-in context is injected automatically).
-    section_level_map = {str(s.get("id")): int(s.get("level", 1)) for s in sections if s.get("id")}
     descendants_map = compute_descendants_map(sections)
-    score_by_id = {s.id: s.score for s in sec_scores}
-
-    penalized_parents: set[str] = set()
-
-    for sec in sec_scores:
-        if sec.score < cfg.section_score_threshold:
-            continue
-        descendants = descendants_map.get(sec.id) or []
-        if not descendants:
-            continue
-        if any(score_by_id.get(str(d.get("id")), 0.0) >= cfg.section_score_threshold for d in descendants):
-            penalized_parents.add(sec.id)
-
-    def _sec_sort_key(item: RankedItem) -> tuple[float, float]:
-        level = section_level_map.get(item.id, 1)
-        if level <= 1:
-            specificity_bonus = 0.0
-        elif level == 2:
-            specificity_bonus = 0.20
-        elif level == 3:
-            specificity_bonus = 0.22
-        else:
-            specificity_bonus = 0.24
-        return (item.score + specificity_bonus, item.confidence)
-
-    qualifying_sections = [
-        item for item in sec_scores
-        if item.score >= cfg.section_score_threshold and item.id not in penalized_parents
-    ]
-    qualifying_sections.sort(key=_sec_sort_key, reverse=True)
-    sections_passing = [item.id for item in qualifying_sections]
-
     rel_ans = batch.get_noul("is_topic_relevant")
     is_topic_relevant = rel_ans.noul if rel_ans else 1.0
 
@@ -765,16 +815,23 @@ def rank_overview_items(
         if (not is_drug_topic and is_topic_relevant >= 0.50)
         else None
     )
-    sections_passing_without_sr = (
-        [sid for sid in sections_passing if sid != sr_item.id]
-        if sr_item is not None
-        else sections_passing
-    )
+    excluded_from_rollup = {sr_item.id} if sr_item is not None else set()
 
-    full_filtered_without_sr = filter_subsumed_sections(sections_passing_without_sr, sections, descendants_map)
+    # Bottom-up 100%-only sibling roll-up (output is already subsumption-free).
+    sections_passing_without_sr = rollup_selected_sections(
+        sections=sections,
+        ranked_sections=sec_scores,
+        threshold=cfg.section_score_threshold,
+        excluded_ids=excluded_from_rollup,
+    )
     dedup_passing = (
-        full_filtered_without_sr[: cfg.top_k_sections]
-        or filter_subsumed_sections(sections_passing, sections, descendants_map)[: cfg.top_k_sections]
+        sections_passing_without_sr[: cfg.top_k_sections]
+        or rollup_selected_sections(
+            sections=sections,
+            ranked_sections=sec_scores,
+            threshold=cfg.section_score_threshold,
+            excluded_ids=set(),
+        )[: cfg.top_k_sections]
     )
     if dedup_passing:
         base_rec_sections = dedup_passing
