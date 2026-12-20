@@ -26,6 +26,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -68,7 +70,9 @@ fun ContentScreen(
     onBack: () -> Unit,
     onHome: () -> Unit,
     onGraphicSelected: (String) -> Unit,
+    onPathwaySelected: (String) -> Unit = {},
     isModal: Boolean = false,
+    backEnabled: Boolean = true,
     viewModel: ContentViewModel = koinViewModel(),
     modifier: Modifier = Modifier
 ) {
@@ -97,7 +101,10 @@ fun ContentScreen(
     val activeSectionId by viewModel.activeSectionId.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val navigateToGraphic by viewModel.onNavigateToGraphic.collectAsStateWithLifecycle()
+    val navigateToPathway by viewModel.onNavigateToPathway.collectAsStateWithLifecycle()
+    val pathwayNotice by viewModel.pathwayNotice.collectAsStateWithLifecycle()
     val openExternalUrl by viewModel.onOpenExternalUrl.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
     val uriHandler = LocalUriHandler.current
 
     var showSearch by remember { mutableStateOf(false) }
@@ -185,7 +192,7 @@ fun ContentScreen(
             }
     }
 
-    BackHandler(enabled = showSearch || showOutline || canGoBack) {
+    BackHandler(enabled = backEnabled && (showSearch || showOutline || canGoBack)) {
         when {
             showSearch -> closeSearch()
             showOutline -> viewModel.dismissOutline()
@@ -210,6 +217,20 @@ fun ContentScreen(
         navigateToGraphic?.let { graphicId ->
             onGraphicSelected(graphicId)
             viewModel.clearNavigationToGraphic()
+        }
+    }
+
+    LaunchedEffect(navigateToPathway) {
+        navigateToPathway?.let { pathwayId ->
+            onPathwaySelected(pathwayId)
+            viewModel.clearNavigationToPathway()
+        }
+    }
+
+    LaunchedEffect(pathwayNotice) {
+        pathwayNotice?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearPathwayNotice()
         }
     }
 
@@ -263,6 +284,14 @@ fun ContentScreen(
                 } else false
             },
         contentWindowInsets = TopAndHorizontalSafeInsets,
+        snackbarHost = {
+            androidx.compose.material3.SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .windowInsetsPadding(BottomSafeInsetsExcludingIme)
+                    .padding(bottom = if (isToolbarVisible) 80.dp else 16.dp)
+            )
+        },
         topBar = {
             ContentTopBar(
                 title = articleTitle,

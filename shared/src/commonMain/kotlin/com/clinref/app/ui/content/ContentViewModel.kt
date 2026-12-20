@@ -7,6 +7,7 @@ import com.clinref.app.domain.ReadingPosition
 import com.clinref.app.repository.ContentRepository
 import com.clinref.app.repository.FavoriteRepository
 import com.clinref.app.repository.HistoryRepository
+import com.clinref.app.repository.PathwayRepository
 import com.clinref.app.repository.ReadingPositionRepository
 import com.clinref.app.util.HtmlNormalizer
 import com.clinref.app.util.UrlUtils
@@ -36,7 +37,8 @@ class ContentViewModel(
     private val historyRepository: HistoryRepository,
     private val readingPositionRepository: ReadingPositionRepository,
     private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val pathwayRepository: PathwayRepository? = null
 ) : ViewModel() {
 
     companion object {
@@ -50,6 +52,7 @@ class ContentViewModel(
     private var _rawHtml: String? = null
     private var _rawRev: String = ""
     private var currentLoadJob: Job? = null
+    private var pendingActionJob: Job? = null
     private var opened = false
     private var revisionCounter = 0L
 
@@ -74,6 +77,12 @@ class ContentViewModel(
 
     private val _onNavigateToGraphic = MutableStateFlow<String?>(null)
     val onNavigateToGraphic: StateFlow<String?> = _onNavigateToGraphic
+
+    private val _onNavigateToPathway = MutableStateFlow<String?>(null)
+    val onNavigateToPathway: StateFlow<String?> = _onNavigateToPathway.asStateFlow()
+
+    private val _pathwayNotice = MutableStateFlow<String?>(null)
+    val pathwayNotice: StateFlow<String?> = _pathwayNotice.asStateFlow()
 
     private val _onOpenExternalUrl = MutableStateFlow<String?>(null)
     val onOpenExternalUrl: StateFlow<String?> = _onOpenExternalUrl.asStateFlow()
@@ -330,16 +339,19 @@ class ContentViewModel(
         val data = runCatching { Json.parseToJsonElement(jsonStr).jsonObject }.getOrNull() ?: return
         val meta = data["meta"]?.jsonObject
         val items = data["data"]?.jsonArray
+        val firstItem = items?.firstOrNull()?.jsonObject
 
         val rawAssetType = meta?.get("assetType")?.jsonPrimitive?.content
-            ?: items?.firstOrNull()?.jsonObject?.get("type")?.jsonPrimitive?.content
+            ?: firstItem?.get("type")?.jsonPrimitive?.content
             ?: data["type"]?.jsonPrimitive?.content
         val assetType = rawAssetType?.lowercase()
+        val itemType = firstItem?.get("type")?.jsonPrimitive?.content?.lowercase()
+        val itemSubtype = firstItem?.get("subtype")?.jsonPrimitive?.content?.lowercase()
 
         val section = meta?.get("section")?.jsonPrimitive?.content
-            ?: items?.firstOrNull()?.jsonObject?.get("section")?.jsonPrimitive?.content
+            ?: firstItem?.get("section")?.jsonPrimitive?.content
             ?: meta?.get("v")?.jsonPrimitive?.content
-            ?: items?.firstOrNull()?.jsonObject?.get("v")?.jsonPrimitive?.content
+            ?: firstItem?.get("v")?.jsonPrimitive?.content
             ?: data["section"]?.jsonPrimitive?.content
 
         when {
@@ -347,15 +359,24 @@ class ContentViewModel(
                 handleAbstractAction(items)
             }
             assetType == "graphic" -> {
-                val graphicId = items?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
+                val graphicId = firstItem?.get("id")?.jsonPrimitive?.content
                     ?: meta?.get("id")?.jsonPrimitive?.content
                     ?: data["id"]?.jsonPrimitive?.content
                 if (graphicId != null) {
                     _onNavigateToGraphic.value = graphicId
                 }
             }
+            assetType == "pathway" || itemSubtype == "narrative_icg" -> {
+                val pathwayId = firstItem?.get("id")?.jsonPrimitive?.content
+                    ?: meta?.get("id")?.jsonPrimitive?.content
+                    ?: meta?.get("topicId")?.jsonPrimitive?.content
+                    ?: data["id"]?.jsonPrimitive?.content
+                if (pathwayId != null) {
+                    resolvePathwayLink(pathwayId, section = section, fallbackToTopic = false)
+                }
+            }
             assetType == "external" -> {
-                val rawUrl = items?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.content
+                val rawUrl = firstItem?.get("url")?.jsonPrimitive?.content
                     ?: meta?.get("url")?.jsonPrimitive?.content
                     ?: data["url"]?.jsonPrimitive?.content
                 if (rawUrl != null) {
@@ -366,17 +387,60 @@ class ContentViewModel(
                 handleResourceAction(meta, items)
             }
             assetType == "topic" || assetType == null -> {
-                val targetTopicId = items?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
+                val targetTopicId = firstItem?.get("id")?.jsonPrimitive?.content
                     ?: meta?.get("topicId")?.jsonPrimitive?.content
                     ?: meta?.get("id")?.jsonPrimitive?.content
                     ?: data["id"]?.jsonPrimitive?.content
 
-                if (targetTopicId != null && targetTopicId != _currentTopicId.value) {
+                if (targetTopicId != null && itemType == "narrative" && pathwayRepository != null) {
+                    resolvePathwayLink(targetTopicId, section = section, fallbackToTopic = true)
+                } else if (targetTopicId != null && targetTopicId != _currentTopicId.value) {
                     loadTopic(targetTopicId, sectionId = section)
                 } else if (section != null) {
                     scrollToSection(section)
                 }
             }
+        }
+    }
+
+    private fun resolvePathwayLink(targetId: String, section: String?, fallbackToTopic: Boolean) {
+        pendingActionJob?.cancel()
+        val repo = pathwayRepository
+        if (repo == null) {
+            if (!fallbackToTopic) {
+                _onNavigateToPathway.value = targetId
+            }
+            return
+        }
+        pendingActionJob = viewModelScope.launch {
+            try {
+                if (!repo.isAvailable()) {
+                    if (fallbackToTopic) openTopicOrSection(targetId, section)
+                    else _pathwayNotice.value = "Pathways database (utdpathways.db) is not installed."
+                    return@launch
+                }
+                val available = repo.getAvailablePathwayIds()
+                if (targetId in available) {
+                    _onNavigateToPathway.value = targetId
+                } else if (fallbackToTopic) {
+                    openTopicOrSection(targetId, section)
+                } else {
+                    _pathwayNotice.value = "Pathway $targetId is not available in utdpathways.db."
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                if (fallbackToTopic) openTopicOrSection(targetId, section)
+                else _pathwayNotice.value = "Pathway $targetId could not be opened."
+            }
+        }
+    }
+
+    private fun openTopicOrSection(targetId: String, section: String?) {
+        if (targetId != _currentTopicId.value) {
+            loadTopic(targetId, sectionId = section)
+        } else if (section != null) {
+            scrollToSection(section)
         }
     }
 
@@ -472,6 +536,14 @@ class ContentViewModel(
 
     fun clearNavigationToGraphic() {
         _onNavigateToGraphic.value = null
+    }
+
+    fun clearNavigationToPathway() {
+        _onNavigateToPathway.value = null
+    }
+
+    fun clearPathwayNotice() {
+        _pathwayNotice.value = null
     }
 
     fun setActiveSection(sectionId: String?) {

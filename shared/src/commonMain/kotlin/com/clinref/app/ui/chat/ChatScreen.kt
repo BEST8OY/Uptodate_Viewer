@@ -332,6 +332,10 @@ fun ChatScreen(
                     backEnabled = editingUserMessageId == null,
                     onInArticleGraphicSelected = { inArticleGraphicId = normalizeGraphicId(it) },
                     onDismissInArticleGraphic = { inArticleGraphicId = null },
+                    onInArticleTopicSelected = { tid, sid ->
+                        inArticleGraphicId = null
+                        activeOverlay = ChatOverlay.Article(tid, sid)
+                    },
                     onDismiss = {
                         activeOverlay = null
                         inArticleGraphicId = null
@@ -754,16 +758,35 @@ private fun ArticleOverlayPane(
     backEnabled: Boolean,
     onInArticleGraphicSelected: (String) -> Unit,
     onDismissInArticleGraphic: () -> Unit,
+    onInArticleTopicSelected: (String, String?) -> Unit,
     onDismiss: () -> Unit,
     onNavigateToHome: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    BackHandler(enabled = backEnabled) {
-        if (inArticleGraphicId != null) {
-            onDismissInArticleGraphic()
-        } else {
-            onDismiss()
+    var pathwayStack by rememberSaveable(overlay.topicId) { mutableStateOf(emptyList<String>()) }
+    val pathwayStoreOwners = remember(overlay.topicId) { mutableMapOf<String, ViewModelStoreOwner>() }
+    DisposableEffect(pathwayStack) {
+        val activeKeys = pathwayStack.mapIndexed { idx, pid -> "${idx + 1}:$pid" }.toSet()
+        val staleKeys = pathwayStoreOwners.keys.filter { it !in activeKeys }
+        staleKeys.forEach { key -> pathwayStoreOwners.remove(key)?.viewModelStore?.clear() }
+        onDispose { }
+    }
+    DisposableEffect(overlay.topicId) {
+        onDispose {
+            pathwayStoreOwners.values.forEach { it.viewModelStore.clear() }
+            pathwayStoreOwners.clear()
         }
+    }
+
+    val isCoveredBySubOverlay = inArticleGraphicId != null || pathwayStack.isNotEmpty()
+    BackHandler(enabled = backEnabled && !isCoveredBySubOverlay) {
+        onDismiss()
+    }
+    BackHandler(enabled = backEnabled && inArticleGraphicId == null && pathwayStack.isNotEmpty()) {
+        pathwayStack = pathwayStack.dropLast(1)
+    }
+    BackHandler(enabled = backEnabled && inArticleGraphicId != null) {
+        onDismissInArticleGraphic()
     }
 
     Surface(
@@ -773,23 +796,67 @@ private fun ArticleOverlayPane(
         CompositionLocalProvider(
             LocalViewModelStoreOwner provides articleStoreOwner
         ) {
-            ContentScreen(
-                topicId = overlay.topicId,
-                sectionId = overlay.sectionId,
-                isModal = true,
-                onBack = onDismiss,
-                onHome = {
-                    onDismiss()
-                    onNavigateToHome()
-                },
-                onGraphicSelected = onInArticleGraphicSelected
-            )
-
-            inArticleGraphicId?.let { graphicId ->
-                GraphicSheet(
-                    graphicId = graphicId,
-                    onDismiss = onDismissInArticleGraphic
+            Box(modifier = Modifier.fillMaxSize()) {
+                ContentScreen(
+                    topicId = overlay.topicId,
+                    sectionId = overlay.sectionId,
+                    isModal = true,
+                    backEnabled = backEnabled && !isCoveredBySubOverlay,
+                    onBack = onDismiss,
+                    onHome = {
+                        onDismiss()
+                        onNavigateToHome()
+                    },
+                    onGraphicSelected = onInArticleGraphicSelected,
+                    onPathwaySelected = { pid ->
+                        if (pathwayStack.lastOrNull() != pid) {
+                            pathwayStack = pathwayStack + pid
+                        }
+                    }
                 )
+
+                val activePathwayId = pathwayStack.lastOrNull()
+                if (activePathwayId != null) {
+                    val ownerKey = "${pathwayStack.size}:$activePathwayId"
+                    val pathwayStoreOwner = pathwayStoreOwners.getOrPut(ownerKey) {
+                        object : ViewModelStoreOwner {
+                            override val viewModelStore = ViewModelStore()
+                        }
+                    }
+                    CompositionLocalProvider(
+                        LocalViewModelStoreOwner provides pathwayStoreOwner
+                    ) {
+                        com.clinref.app.ui.pathways.PathwayViewerScreen(
+                            pathwayId = activePathwayId,
+                            onBack = { pathwayStack = pathwayStack.dropLast(1) },
+                            onHome = {
+                                pathwayStack = emptyList()
+                                onDismiss()
+                                onNavigateToHome()
+                            },
+                            onOpenTopic = { tid, sid ->
+                                pathwayStack = emptyList()
+                                onInArticleTopicSelected(tid, sid)
+                            },
+                            onOpenGraphic = onInArticleGraphicSelected,
+                            onOpenPathway = { nextId ->
+                                if (pathwayStack.lastOrNull() != nextId) {
+                                    pathwayStack = pathwayStack + nextId
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(10f)
+                        )
+                    }
+                }
+
+                inArticleGraphicId?.let { graphicId ->
+                    GraphicSheet(
+                        graphicId = graphicId,
+                        onDismiss = onDismissInArticleGraphic
+                    )
+                }
             }
         }
     }
