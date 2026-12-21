@@ -1,6 +1,6 @@
-# Pathways Calculators & Raw `utdpathways.db` Quirks
+# Pathway Quirks (`utdpathways.db`)
 
-Reference of all 19 calculators in `utdpathways.db`, engine-handled formatting/evaluation quirks, and raw UpToDate database anomalies preserved verbatim. Verified end-to-end by `PathwayLiveDatabaseAuditTest` (`all 19 calculators complete cleanly with formatted outputs and zero raw variable leaks`).
+Reference of all 19 calculators, engine-handled formatting/evaluation quirks, and raw UpToDate database anomalies preserved verbatim across `utdpathways.db`. Verified end-to-end by `PathwayLiveDatabaseAuditTest` (`all 19 calculators complete cleanly with formatted outputs and zero raw variable leaks`).
 
 ## Inventory (19 Calculators)
 
@@ -76,6 +76,7 @@ Leftover nodes inside UpToDate's JSON with no path from `start`. Our engine neve
 ### Raw Content / Formula Typos Preserved Verbatim
 - **`120063` — Corrected serum sodium**: endpoint HTML literally says `mg/dL` instead of `mEq/L`.
 - **`126698` — Lab value entry**: `albumin_SI` (range `0–70 g/L`) divides by `3.3` instead of `33` in the raw DB expression (`$(albumin_magnitude_SI)=round($(albumin_SI)/3.3, 1)`).
+- **`120413` — Acute pharyngitis in adults: Evaluation**: Step 3 carries an orphaned `isSummaryLink` (`690d3c4c7133c46ade3612f1`) with malformed template `$(covid19test |"No testing selected"_copy)` (undefined variable + `_copy` outside quotes). `buildReviewPlan()` skips any summary item still containing raw `$(` after interpolation.
 
 ### Pre-Interaction `COMPLETED` State on Optional `Multi` Calculators
 - On `Multi`-only calculators whose options specify `notSelectedValue = "0"` (e.g. **CURB-65** `120057`), `evaluateExtension` immediately evaluates to `COMPLETED` with score `0` (`Estimated mortality: 0.7%`) before the clinician taps any option or `"None"`, because unselected items default to `0`. This behavior is currently left intact.

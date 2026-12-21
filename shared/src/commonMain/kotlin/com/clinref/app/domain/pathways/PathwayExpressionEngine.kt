@@ -140,7 +140,7 @@ object PathwayExpressionEngine {
                     else -> null
                 }
                 val resolved = variables[varName]?.asDisplayString() ?: explicitFallback ?: unsetFallback
-                // Deduplicate trailing '%' when templates already write `$(var)%` (see docs/pathways-calculator-quirks.md).
+                // Deduplicate trailing '%' when templates already write `$(var)%` (see docs/pathway-quirks.md).
                 if (resolved.endsWith('%') && m.range.last + 1 < template.length && template[m.range.last + 1] == '%') {
                     resolved.dropLast(1)
                 } else {
@@ -426,7 +426,7 @@ object PathwayExpressionEngine {
 
     private fun evalNode(expr: Expr, variables: Map<String, PathwayValue>): PathwayValue? = when (expr) {
         is Expr.Literal -> {
-            // Expand nested `$(...)` inside string literals (see docs/pathways-calculator-quirks.md).
+            // Expand nested `$(...)` inside string literals (see docs/pathway-quirks.md).
             val v = expr.value
             if (v is PathwayValue.StringValue && v.value.contains("$(")) {
                 PathwayValue.StringValue(interpolateVariables(v.value, variables, unsetFallback = ""))

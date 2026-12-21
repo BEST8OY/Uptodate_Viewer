@@ -149,7 +149,8 @@ class PathwaySession(
                         if (!link.isSummaryLink || ext.content.isBlank()) continue
                         val sentinel = "\u0000"
                         val resolved = PathwayExpressionEngine.interpolateVariables(ext.content, reviewVars, unsetFallback = sentinel)
-                        if (resolved.contains(sentinel)) continue
+                        // Also drop malformed raw templates like `120413`'s `$(covid19test |"No testing selected"_copy)`.
+                        if (resolved.contains(sentinel) || resolved.contains("$(")) continue
                         if (node.variable.isNotBlank() && ext.content.contains("$(${node.variable})")) {
                             summaryConsumedNodeVar = true
                         }
@@ -541,7 +542,7 @@ class PathwaySession(
 
         /**
          * Formats `defaultUnit == "%"` and `OneDecimalPlace` for display while keeping the raw
-         * numeric value for comparisons/`autoRouteFormula`. See `docs/pathways-calculator-quirks.md`.
+         * numeric value for comparisons/`autoRouteFormula`. See `docs/pathway-quirks.md`.
          */
         private fun formatFunctionResult(
             value: PathwayValue,
@@ -562,7 +563,7 @@ class PathwaySession(
 
         /**
          * Evaluates a calculator or order-set inner graph from its `start` node.
-         * See `docs/pathways-calculator-quirks.md` for known raw DB anomalies.
+         * See `docs/pathway-quirks.md` for known raw DB anomalies.
          */
         private fun evaluateGraph(
             nodes: List<ExtensionInnerNode>,
@@ -764,7 +765,7 @@ class PathwaySession(
                     is ExtensionInnerNode.NumberInput -> {
                         visibleNodes.add(node)
                         val raw = state.inputValues[node.id].orEmpty().trim()
-                        // Always require non-empty input; see `docs/pathways-calculator-quirks.md` (`120417`).
+                        // Always require non-empty input; see `docs/pathway-quirks.md` (`120417`).
                         if (raw.isEmpty()) {
                             blocked = true
                             break

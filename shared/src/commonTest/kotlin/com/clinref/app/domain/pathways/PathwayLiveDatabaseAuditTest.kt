@@ -395,6 +395,14 @@ class PathwayLiveDatabaseAuditTest {
                 )
             )
 
+            // Verify malformed raw $(...) summary link in 120413 Step 3 is skipped by buildReviewPlan()
+            val pharyngitisDoc = assertNotNull(parsedDocs["120413"])
+            val pharyngitisSession = PathwaySession(pharyngitisDoc)
+            assertTrue(pharyngitisSession.jumpToNode("690d3c4c7133c46ade3612ef"))
+            val pharyngitisText = pharyngitisSession.formatReviewPlanPlainText()
+            assertFalse(pharyngitisText.contains("covid19test"), "Malformed summary link must be skipped, got:\n$pharyngitisText")
+            assertFalse(pharyngitisText.contains("$("), "Raw \$() leaked into Review plan:\n$pharyngitisText")
+
             // Verify missing ID lookup returns graceful Unavailable (never crashes)
             val crcDoc = assertNotNull(parsedDocs["120417"])
             val missingPathwayRes = crcDoc.resources.values.first { it.contentId == "120416" }
