@@ -520,10 +520,13 @@ sealed interface PathwayValue {
     fun asDisplayString(): String
 
     @Serializable
-    data class NumberValue(val value: Double) : PathwayValue {
+    data class NumberValue(
+        val value: Double,
+        val formatted: String? = null
+    ) : PathwayValue {
         override fun asNumberOrNull(): Double? = if (value.isNaN()) null else value
         override fun asBoolean(): Boolean = value != 0.0 && !value.isNaN()
-        override fun asDisplayString(): String = formatPathwayNumber(value)
+        override fun asDisplayString(): String = formatted ?: formatPathwayNumber(value)
     }
 
     @Serializable

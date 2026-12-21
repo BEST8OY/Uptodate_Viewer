@@ -539,6 +539,52 @@ class PathwaySession(
 
         private fun roundDecimalSafe(value: Double): Double = round(value * 1_000_000.0) / 1_000_000.0
 
+        /**
+         * Applies calculator `FunctionNode` display formatting (`defaultUnit == "%"` and
+         * `format == "OneDecimalPlace"`) while preserving the raw numeric value in
+         * [PathwayValue.NumberValue.value] for comparisons and `autoRouteFormula`.
+         *
+         * Raw `utdpathways.db` quirks:
+         * - CURB-65 (`120057`): scores 0–3 assign decimal strings (`"0.007"`–`"0.145"`) with
+         *   `defaultUnit = "%"`, whereas scores 4–5 assign pre-formatted `"40.0%"` with no unit.
+         * - PSI (`120057`): Class I assigns `"0.001"` (`defaultUnit = "%"`, no `%` in template),
+         *   while Classes II–V assign `"0.006"`–`"0.27"` (`defaultUnit = "%"`, `OneDecimalPlace`,
+         *   and `%` already present in template); `autoRouteFormula` compares the raw decimal.
+         * - VBAC (`120065`): computes `round(p * 100, 0) / 100` with `defaultUnit = "%"` and
+         *   routes on `$(VBAC_score) >= 0`.
+         * - Lab (`126698`) & MME (`120884`): `OneDecimalPlace` suppresses raw float tails (e.g. `r_value`).
+         */
+        private fun formatFunctionResult(
+            value: PathwayValue,
+            format: String,
+            defaultUnit: String
+        ): PathwayValue {
+            val isPercent = defaultUnit.trim() == "%"
+            val isOneDecimal = format.equals("OneDecimalPlace", ignoreCase = true)
+            if (!isPercent && !isOneDecimal) return value
+            val num = value.asNumberOrNull() ?: return value
+            val display = when {
+                isPercent && isOneDecimal -> "${formatFixedDecimals(num * 100.0, 1)}%"
+                isPercent -> "${formatPathwayNumber(num * 100.0)}%"
+                else -> formatPathwayNumber(roundHalfAwayFromZero(num, 1))
+            }
+            return PathwayValue.NumberValue(num, formatted = display)
+        }
+
+        /**
+         * Evaluates a calculator or order-set inner graph from its `start` node.
+         *
+         * Known raw `utdpathways.db` quirks (not engine bugs):
+         * - Unreachable draft nodes (never visited from `start`): `120056` CHA2DS2-VASc male/female
+         *   carry an embedded disconnected HAS-BLED subgraph (19 nodes each); `120417` has orphaned
+         *   `CRC_age_display2`; `138287` PHQ-9 has orphaned `phq_9_user_entry`.
+         * - Intentional dead-end `info` nodes (0 outgoing edges): `122238` Prediabetes `"No tests"`
+         *   and `126698` Lab value entry bilirubin warnings (`bilirubin_total < bilirubin_direct`).
+         * - Raw content/formula typos preserved verbatim: `120063` sodium endpoint prints `mg/dL`
+         *   instead of `mEq/L`; `126698` `albumin_SI` (g/L) divides by `3.3` instead of `33`.
+         * - Optional `Multi` nodes with `notSelectedValue = "0"` (e.g. CURB-65) evaluate to
+         *   `COMPLETED` with score `0` before the user toggles any option.
+         */
         private fun evaluateGraph(
             nodes: List<ExtensionInnerNode>,
             connections: List<ExtensionConnection>,
@@ -607,7 +653,8 @@ class PathwaySession(
                     is ExtensionInnerNode.FunctionNode -> {
                         val assigned = PathwayExpressionEngine.evaluateAssignment(node.expression, mergedVars)
                         if (assigned != null) {
-                            setVar(assigned.first, assigned.second)
+                            val formattedValue = formatFunctionResult(assigned.second, node.format, node.defaultUnit)
+                            setVar(assigned.first, formattedValue)
                         }
                         current = nextNode(node.id, 0)
                     }
@@ -736,6 +783,9 @@ class PathwaySession(
                     is ExtensionInnerNode.NumberInput -> {
                         visibleNodes.add(node)
                         val raw = state.inputValues[node.id].orEmpty().trim()
+                        // Deliberately require input even when raw JSON sets `required = false`:
+                        // in 120417, `age_relative_crc`/`age_relative_ap` explicitly instruct
+                        // "if unknown, enter 60" and feed directly into arithmetic (`- 10`, `smallerEq`).
                         if (raw.isEmpty()) {
                             blocked = true
                             break

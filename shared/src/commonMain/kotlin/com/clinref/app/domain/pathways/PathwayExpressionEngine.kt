@@ -139,7 +139,13 @@ object PathwayExpressionEngine {
                     m.groups[5] != null -> decodeHtmlEntities(m.groupValues[5])
                     else -> null
                 }
-                variables[varName]?.asDisplayString() ?: explicitFallback ?: unsetFallback
+                val resolved = variables[varName]?.asDisplayString() ?: explicitFallback ?: unsetFallback
+                // Deduplicate trailing '%' when a template already writes `$(var)%` (e.g. PSI 120057 Classes II-V).
+                if (resolved.endsWith('%') && m.range.last + 1 < template.length && template[m.range.last + 1] == '%') {
+                    resolved.dropLast(1)
+                } else {
+                    resolved
+                }
             }
         }
     }
@@ -419,7 +425,16 @@ object PathwayExpressionEngine {
     // ------------------------------------------------------------------
 
     private fun evalNode(expr: Expr, variables: Map<String, PathwayValue>): PathwayValue? = when (expr) {
-        is Expr.Literal -> expr.value
+        is Expr.Literal -> {
+            // 35 calculator function assignments (PE 120060/120061/120066, Lab 126698, CRC 120417)
+            // embed `$(...)` inside string literals; expand them at assignment time so plain-text exports don't leak raw tokens.
+            val v = expr.value
+            if (v is PathwayValue.StringValue && v.value.contains("$(")) {
+                PathwayValue.StringValue(interpolateVariables(v.value, variables, unsetFallback = ""))
+            } else {
+                v
+            }
+        }
         is Expr.VarRef -> variables[expr.name]
         is Expr.Unary -> {
             val v = evalNode(expr.operand, variables)

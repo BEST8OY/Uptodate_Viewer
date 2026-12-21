@@ -512,6 +512,248 @@ class PathwayLiveDatabaseAuditTest {
         }
     }
 
+    @Test
+    fun `all 19 calculators complete cleanly with formatted outputs and zero raw variable leaks`() {
+        val dbManager = openLiveDbManager() ?: return
+        try {
+            val dao = PathwayDao(dbManager)
+            val docs = dao.getAllCanonicalDocs().associate { (_, rawHtml) ->
+                val doc = PathwayDocumentParser.parseFromDocHtml(rawHtml)
+                doc.id to doc
+            }
+            val calcs = docs.values.flatMap { doc ->
+                doc.nodes.values
+                    .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                    .map { doc to it }
+            }
+            assertEquals(19, calcs.size, "Expected 19 calculators in live DB")
+
+            // 1. Auto-drive ALL 19 calculators to COMPLETED and verify no raw $(...), %%, or blank summaries.
+            val failures = mutableListOf<String>()
+            for ((doc, calc) in calcs) {
+                val session = PathwaySession(doc)
+                val isLabCalc = doc.id == "126698"
+                var guard = 0
+                while (guard++ < 40) {
+                    val trace = session.evaluateExtension(calc)
+                    val st = session.getExtensionState(calc.id)
+                    if (trace.status == ExtensionCompletionStatus.COMPLETED && st.touchedNodes.isNotEmpty()) break
+                    var progressed = false
+                    for (node in trace.visibleNodes) {
+                        when (node) {
+                            is ExtensionInnerNode.Radio -> if (node.id !in st.radioSelections) {
+                                val opt = node.options.first { !it.isDisabled }
+                                session.selectRadioOption(calc, node.id, opt.id)
+                                progressed = true
+                                break
+                            }
+                            is ExtensionInnerNode.Multi -> if (node.id !in st.multiSelections) {
+                                val opt = node.options.first { !it.isDisabled }
+                                session.toggleMultiOption(calc, node.id, opt.id)
+                                progressed = true
+                                break
+                            }
+                            is ExtensionInnerNode.NumberInput -> if (node.id !in st.inputValues) {
+                                val valStr = when {
+                                    isLabCalc && node.variable.startsWith("bilirubin_total") -> "2"
+                                    isLabCalc && node.variable.startsWith("bilirubin_direct") -> "0.5"
+                                    else -> {
+                                        val lo = node.minRangeValue ?: 1.0
+                                        val hi = node.maxRangeValue ?: (lo + 10.0)
+                                        formatPathwayNumber(roundHalfAwayFromZero((lo + hi) / 2.0, 0))
+                                    }
+                                }
+                                session.updateInputValue(calc, node.id, valStr)
+                                progressed = true
+                                break
+                            }
+                            is ExtensionInnerNode.TextInput -> if (node.id !in st.inputValues) {
+                                session.updateInputValue(calc, node.id, "test")
+                                progressed = true
+                                break
+                            }
+                            is ExtensionInnerNode.RatingScale -> {
+                                val rowMap = st.matrixSelections[node.id].orEmpty()
+                                val missing = node.options.firstOrNull { it.id !in rowMap }
+                                if (missing != null) {
+                                    session.selectMatrixResponse(calc, node.id, missing.id, node.responses.first().value)
+                                    progressed = true
+                                    break
+                                }
+                            }
+                            is ExtensionInnerNode.TableSelect -> {
+                                val rowMap = st.matrixSelections[node.id].orEmpty()
+                                val missing = node.options.firstOrNull { it.id !in rowMap }
+                                if (missing != null) {
+                                    // Pick first response ("1") on Prediabetes/Diabetes tables to avoid the raw DB "No tests" dead end.
+                                    session.selectMatrixResponse(calc, node.id, missing.id, node.responses.first().value)
+                                    progressed = true
+                                    break
+                                }
+                            }
+                            else -> {}
+                        }
+                    }
+                    if (!progressed) break
+                }
+
+                val finalState = session.getExtensionState(calc.id)
+                val label = "${doc.id}/${calc.id} (${PathwayHtmlSanitizer.stripToPlainText(calc.title)})"
+                if (finalState.status != ExtensionCompletionStatus.COMPLETED) {
+                    failures.add("$label did not reach COMPLETED (status=${finalState.status}, errors=${finalState.validationErrors})")
+                }
+                if (finalState.computedSummaryHtml.isBlank()) {
+                    failures.add("$label produced blank summary")
+                }
+                if (finalState.computedSummaryHtml.contains("$(")) {
+                    failures.add("$label leaked raw \$() token: ${finalState.computedSummaryHtml}")
+                }
+                if (finalState.computedSummaryHtml.contains("%%")) {
+                    failures.add("$label produced double '%%': ${finalState.computedSummaryHtml}")
+                }
+            }
+            assertTrue(failures.isEmpty(), "Calculator audit failures:\n${failures.joinToString("\n")}")
+
+            // 2. CURB-65 (120057): score 2 -> 9.2% (not 0.092); score 4 -> 40.0% (no %%)
+            val pnaDoc = assertNotNull(docs["120057"])
+            val curbCalc = pnaDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .first { it.title.contains("CURB-65", ignoreCase = true) }
+            val curbSession = PathwaySession(pnaDoc)
+            val curbMulti = curbCalc.nodes.filterIsInstance<ExtensionInnerNode.Multi>().single()
+            curbMulti.options.take(2).forEach { curbSession.toggleMultiOption(curbCalc, curbMulti.id, it.id) }
+            val curb2 = curbSession.getExtensionState(curbCalc.id).computedSummaryHtml
+            assertTrue(curb2.contains("9.2%"), "Expected 9.2% in CURB-65 score 2, got: $curb2")
+            curbMulti.options.drop(2).take(2).forEach { curbSession.toggleMultiOption(curbCalc, curbMulti.id, it.id) }
+            val curb4 = curbSession.getExtensionState(curbCalc.id).computedSummaryHtml
+            assertTrue(curb4.contains("40.0%"), "Expected 40.0% in CURB-65 score 4, got: $curb4")
+            assertFalse(curb4.contains("%%"))
+
+            // 3. PSI (120057): Class I -> 0.1% with raw value == 0.001; Class II -> 0.6% (no %%) with raw value == 0.006
+            val psiCalc = pnaDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .first { it.title.contains("PSI", ignoreCase = true) }
+            val psiSession = PathwaySession(pnaDoc)
+            val psiAge = psiCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().single()
+            psiSession.updateInputValue(psiCalc, psiAge.id, "30")
+            var psiGuard = 0
+            while (psiGuard++ < 15 && psiSession.getExtensionState(psiCalc.id).status != ExtensionCompletionStatus.COMPLETED) {
+                val trace = psiSession.evaluateExtension(psiCalc)
+                val st = psiSession.getExtensionState(psiCalc.id)
+                val nextRadio = trace.visibleNodes.filterIsInstance<ExtensionInnerNode.Radio>().firstOrNull { it.id !in st.radioSelections }
+                val nextMulti = trace.visibleNodes.filterIsInstance<ExtensionInnerNode.Multi>().firstOrNull { it.id !in st.multiSelections }
+                when {
+                    nextRadio != null -> {
+                        val opt = nextRadio.options.firstOrNull { it.selectedValue == "-10" }
+                            ?: nextRadio.options.firstOrNull { it.selectedValue == "0" }
+                            ?: nextRadio.options.first()
+                        psiSession.selectRadioOption(psiCalc, nextRadio.id, opt.id)
+                    }
+                    nextMulti != null -> {
+                        val noneOpt = nextMulti.options.first { it.isNoneOfAbove }
+                        psiSession.toggleMultiOption(psiCalc, nextMulti.id, noneOpt.id)
+                    }
+                    else -> break
+                }
+            }
+            val psi1State = psiSession.getExtensionState(psiCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, psi1State.status)
+            assertTrue(psi1State.computedSummaryHtml.contains("0.1%"), "Expected 0.1% in PSI Class I, got: ${psi1State.computedSummaryHtml}")
+            assertTrue(PathwayExpressionEngine.evaluateBoolean("$(PSI_estimated_mortality) == 0.001", psiSession.getSnapshot().variables))
+
+            val psi2Session = PathwaySession(pnaDoc)
+            psi2Session.updateInputValue(psiCalc, psiAge.id, "70")
+            psiGuard = 0
+            while (psiGuard++ < 15 && psi2Session.getExtensionState(psiCalc.id).status != ExtensionCompletionStatus.COMPLETED) {
+                val trace = psi2Session.evaluateExtension(psiCalc)
+                val st = psi2Session.getExtensionState(psiCalc.id)
+                val nextRadio = trace.visibleNodes.filterIsInstance<ExtensionInnerNode.Radio>().firstOrNull { it.id !in st.radioSelections }
+                val nextMulti = trace.visibleNodes.filterIsInstance<ExtensionInnerNode.Multi>().firstOrNull { it.id !in st.multiSelections }
+                when {
+                    nextRadio != null -> {
+                        val opt = nextRadio.options.firstOrNull { it.selectedValue == "0" } ?: nextRadio.options.first()
+                        psi2Session.selectRadioOption(psiCalc, nextRadio.id, opt.id)
+                    }
+                    nextMulti != null -> {
+                        val noneOpt = nextMulti.options.first { it.isNoneOfAbove }
+                        psi2Session.toggleMultiOption(psiCalc, nextMulti.id, noneOpt.id)
+                    }
+                    else -> break
+                }
+            }
+            val psi2State = psi2Session.getExtensionState(psiCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, psi2State.status)
+            assertTrue(psi2State.computedSummaryHtml.contains("0.6%"), "Expected 0.6% in PSI Class II, got: ${psi2State.computedSummaryHtml}")
+            assertFalse(psi2State.computedSummaryHtml.contains("%%"))
+            assertTrue(PathwayExpressionEngine.evaluateBoolean("$(PSI_estimated_mortality) == 0.006", psi2Session.getSnapshot().variables))
+
+            // 4. VBAC (120065): formatted as whole percentage (e.g. "65%"), raw decimal kept for auto-routing (>= 0)
+            val vbacDoc = assertNotNull(docs["120065"])
+            val vbacCalc = vbacDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .single()
+            val vbacSession = PathwaySession(vbacDoc)
+            val ageIn = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "maternal_age" }
+            val hUnit = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "height_measurement_unit" }
+            val hCm = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "height" }
+            val wUnit = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "weight_measurement_unit" }
+            val wKg = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == "prepregnancy_weight" }
+            val obHist = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "obstetric_history" }
+            val arrest = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "arrest_disorder" }
+            val aht = vbacCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "antihypertensive_drug_therapy" }
+            vbacSession.updateInputValue(vbacCalc, ageIn.id, "30")
+            vbacSession.selectRadioOption(vbacCalc, hUnit.id, hUnit.options.first { it.selectedValue == "1" }.id)
+            vbacSession.updateInputValue(vbacCalc, hCm.id, "165")
+            vbacSession.selectRadioOption(vbacCalc, wUnit.id, wUnit.options.first { it.selectedValue == "1" }.id)
+            vbacSession.updateInputValue(vbacCalc, wKg.id, "65")
+            vbacSession.selectRadioOption(vbacCalc, obHist.id, obHist.options.first().id)
+            vbacSession.selectRadioOption(vbacCalc, arrest.id, arrest.options.first { it.selectedValue == "0" }.id)
+            vbacSession.selectRadioOption(vbacCalc, aht.id, aht.options.first { it.selectedValue == "0" }.id)
+            val vbacState = vbacSession.getExtensionState(vbacCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, vbacState.status)
+            val vbacPct = assertNotNull(vbacSession.getSnapshot().variables["VBAC_score"])
+            assertTrue(vbacPct.asDisplayString().endsWith("%"), "Expected % display for VBAC_score, got: ${vbacPct.asDisplayString()}")
+            assertEquals("74%", vbacPct.asDisplayString())
+            assertTrue(vbacState.computedSummaryHtml.contains("74%"))
+            assertTrue(PathwayExpressionEngine.evaluateBoolean("$(VBAC_score) >= 0", vbacSession.getSnapshot().variables))
+
+            // 5. Lab value entry (126698): r_value uses OneDecimalPlace (no long float) & nested $(...) expanded
+            val labDoc = assertNotNull(docs["126698"])
+            val labCalc = labDoc.nodes.values
+                .mapNotNull { (it as? PathwayNode.ExtensionNode)?.extension as? PathwayExtension.Calculator }
+                .single()
+            val labSession = PathwaySession(labDoc)
+            val sexRadio = labCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "patient_sex" }
+            val unitRadio = labCalc.nodes.filterIsInstance<ExtensionInnerNode.Radio>().first { it.variable == "unit_type" }
+            val labsMulti = labCalc.nodes.filterIsInstance<ExtensionInnerNode.Multi>().first { it.variable == "labs_available_copy" }
+            labSession.selectRadioOption(labCalc, sexRadio.id, sexRadio.options.first { it.selectedValue.equals("Male", ignoreCase = true) }.id)
+            labSession.selectRadioOption(labCalc, unitRadio.id, unitRadio.options.first().id)
+            labSession.toggleMultiOption(labCalc, labsMulti.id, labsMulti.options.first { it.isNoneOfAbove }.id)
+            val setNum = { v: String, raw: String ->
+                val inp = labCalc.nodes.filterIsInstance<ExtensionInnerNode.NumberInput>().first { it.variable == v }
+                labSession.updateInputValue(labCalc, inp.id, raw)
+            }
+            setNum("alk_phos", "180")
+            setNum("ALT", "100")
+            setNum("AST", "40")
+            setNum("bilirubin_total", "2")
+            setNum("bilirubin_direct", "0.5")
+            val labState = labSession.getExtensionState(labCalc.id)
+            assertEquals(ExtensionCompletionStatus.COMPLETED, labState.status)
+            val rVal = assertNotNull(labSession.getSnapshot().variables["r_value"])
+            // ALT_mag = round(100/33, 2) = 3.03; ALP_mag = round(180/120, 2) = 1.5; r_value = 3.03/1.5 = 2.02 -> "2" (or 1 decimal max)
+            assertTrue(
+                Regex("""^\d+(\.\d)?$""").matches(rVal.asDisplayString()),
+                "Expected r_value formatted to at most 1 decimal place, got: '${rVal.asDisplayString()}'"
+            )
+            assertTrue(labState.computedSummaryHtml.contains("25%"), "Expected direct fraction 25% in lab summary")
+            assertFalse(labState.computedSummaryHtml.contains("$("), "Leaked \$() in lab summary: ${labState.computedSummaryHtml}")
+            assertFalse(labState.computedSummaryHtml.contains("%%"))
+        } finally {
+            dbManager.closeAll()
+        }
+    }
+
     private fun checkInnerNodeExpressions(
         path: String,
         kind: String,
