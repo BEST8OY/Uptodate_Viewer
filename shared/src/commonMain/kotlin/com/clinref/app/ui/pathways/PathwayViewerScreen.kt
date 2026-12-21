@@ -68,7 +68,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clinref.app.domain.pathways.EvaluatedExtensionTrace
+import com.clinref.app.domain.pathways.ExtensionCompletionStatus
 import com.clinref.app.domain.pathways.PathwayDocument
+import com.clinref.app.domain.pathways.PathwayExtension
 import com.clinref.app.domain.pathways.PathwayHtmlSanitizer
 import com.clinref.app.domain.pathways.PathwayLinkReference
 import com.clinref.app.domain.pathways.PathwayLinkTarget
@@ -482,6 +484,26 @@ private fun StepPanel(
     val visibleExtensions = remember(document, snapshot.currentNodeId, snapshot.variables) {
         session.getVisibleExtensionLinks(snapshot.currentNodeId).distinctBy { it.id }
     }
+    val allInteractiveDone = remember(visibleExtensions, extensionTraces, snapshot.extensionStates, document) {
+        visibleExtensions.all { extLink ->
+            val ext = document.extensionNode(extLink.to)?.extension ?: return@all true
+            if (ext is PathwayExtension.Content) return@all true
+            val status = extensionTraces[ext.id]?.status ?: session.getExtensionState(ext.id).status
+            status == ExtensionCompletionStatus.COMPLETED || status == ExtensionCompletionStatus.SKIPPED
+        }
+    }
+    val matchedAutoLink = remember(outgoingLinks, snapshot.variables) {
+        outgoingLinks.firstOrNull { PathwaySession.shouldAutoRoute(it, snapshot.variables) }
+    }
+    val linksToShow = remember(currentNode, outgoingLinks, allInteractiveDone, matchedAutoLink) {
+        when {
+            currentNode == null || outgoingLinks.isEmpty() -> emptyList()
+            !currentNode.hideQuestionAnswersBlock -> outgoingLinks
+            !allInteractiveDone -> emptyList()
+            matchedAutoLink != null -> listOf(matchedAutoLink)
+            else -> outgoingLinks
+        }
+    }
 
     LazyColumn(
         state = listState,
@@ -581,32 +603,34 @@ private fun StepPanel(
             )
         }
 
-        if (currentNode != null && outgoingLinks.isNotEmpty() && !currentNode.hideQuestionAnswersBlock) {
-            item(key = "question_header_${currentNode.id}") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (visibleExtensions.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    }
-                    if (currentNode.questionForChildren.isNotBlank()) {
-                        val questionHtml = remember(currentNode.questionForChildren) {
-                            PathwayHtmlSanitizer.collapseFlowchartBreaks(currentNode.questionForChildren)
+        if (currentNode != null && linksToShow.isNotEmpty()) {
+            if (!currentNode.hideQuestionAnswersBlock) {
+                item(key = "question_header_${currentNode.id}") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (visibleExtensions.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
-                        PathwayHtmlContent(
-                            html = questionHtml,
-                            variables = snapshot.variables,
-                            onLinkClick = onLinkClick,
-                            baseTextStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                        )
-                    } else if (outgoingLinks.size > 1) {
-                        Text(
-                            text = "Select next step",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                        )
+                        if (currentNode.questionForChildren.isNotBlank()) {
+                            val questionHtml = remember(currentNode.questionForChildren) {
+                                PathwayHtmlSanitizer.collapseFlowchartBreaks(currentNode.questionForChildren)
+                            }
+                            PathwayHtmlContent(
+                                html = questionHtml,
+                                variables = snapshot.variables,
+                                onLinkClick = onLinkClick,
+                                baseTextStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        } else if (linksToShow.size > 1) {
+                            Text(
+                                text = "Select next step",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
                     }
                 }
             }
 
-            items(outgoingLinks, key = { "link_${it.id}" }) { link ->
+            items(linksToShow, key = { "link_${it.id}" }) { link ->
                 val isSelected = snapshot.selectedLinkByNode[currentNode.id] == link.id
                 val candidateLabel = link.title.ifBlank { link.shortLabel }
                 val rawLabelHtml = if (PathwayHtmlSanitizer.stripToPlainText(candidateLabel).equals("Fill in Option Label", ignoreCase = true)) {
@@ -617,7 +641,7 @@ private fun StepPanel(
                 val labelHtml = remember(rawLabelHtml) {
                     PathwayHtmlSanitizer.collapseFlowchartBreaks(rawLabelHtml)
                 }
-                if (outgoingLinks.size == 1) {
+                if (linksToShow.size == 1) {
                     FilledTonalButton(
                         onClick = { viewModel.selectContentLink(link.id) },
                         modifier = Modifier.fillMaxWidth().pointerHoverIcon(PointerIcon.Hand)

@@ -74,10 +74,17 @@ fun PathwayHtmlContent(
     modifier: Modifier = Modifier,
     baseTextStyle: TextStyle = MaterialTheme.typography.bodyMedium
 ) {
-    val blocks = remember(html) { PathwayHtmlSanitizer.parseBlocks(html) }
+    val interpolatedHtml = remember(html, variables) {
+        if (html.contains("$(")) {
+            PathwayExpressionEngine.interpolateVariables(html, variables, unsetFallback = "—")
+        } else {
+            html
+        }
+    }
+    val blocks = remember(interpolatedHtml) { PathwayHtmlSanitizer.parseBlocks(interpolatedHtml) }
     if (blocks.isEmpty()) return
     val currentOnLinkClick by rememberUpdatedState(onLinkClick)
-    val contentScopeKey = remember(html) { html.hashCode().toString(16) }
+    val contentScopeKey = remember(interpolatedHtml) { interpolatedHtml.hashCode().toString(16) }
 
     Column(
         modifier = modifier,

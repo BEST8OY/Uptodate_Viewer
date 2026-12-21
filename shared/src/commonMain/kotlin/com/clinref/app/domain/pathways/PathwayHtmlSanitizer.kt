@@ -72,7 +72,24 @@ object PathwayHtmlSanitizer {
     private val whitespaceCollapse = Regex("""[ \t\r\n]+""")
     private val structuralBlockTagRegex = Regex("""<\s*(?:ul|ol|li|table|blockquote|details)\b""", RegexOption.IGNORE_CASE)
     private val paragraphJoinRegex = Regex("""</\s*p\s*>\s*<\s*p(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+    private val singleParagraphRegex = Regex("""^\s*<p(?:\s[^>]*)?>(.*)</p>\s*$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val brTagRegex = Regex("""<\s*br\s*/?\s*>""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Unwraps a single outer `<p>...</p>` wrapper when there are no other block tags inside,
+     * preventing nested `<p>` tags when `TextValue` variables are embedded inside outer paragraphs
+     * (e.g. `120884` MME summary's `The MME for $(summary_statement).`).
+     */
+    fun unwrapSingleParagraph(rawHtml: String): String {
+        if (rawHtml.isBlank() || structuralBlockTagRegex.containsMatchIn(rawHtml)) return rawHtml
+        val match = singleParagraphRegex.matchEntire(rawHtml) ?: return rawHtml
+        val inner = match.groupValues[1]
+        return if (inner.contains("<p", ignoreCase = true) || inner.contains("</p", ignoreCase = true)) {
+            rawHtml
+        } else {
+            inner.trim()
+        }
+    }
 
     /**
      * Flattens flowchart box line wraps (`</p><p>` and `<br>`) into single spaces for step headings,

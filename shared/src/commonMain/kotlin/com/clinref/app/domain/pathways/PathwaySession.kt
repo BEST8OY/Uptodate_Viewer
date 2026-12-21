@@ -623,7 +623,9 @@ class PathwaySession(
                         // 61 calculator and 14 orderSet text nodes store their template in `description` with blank `value`.
                         // Prefer `value` first because dual-field nodes (e.g. Geneva 120061) keep current text in `value`.
                         val template = node.value.ifBlank { node.description }.ifBlank { node.text }
-                        val interpolated = PathwayExpressionEngine.interpolateVariables(template, mergedVars, "")
+                        val interpolated = PathwayHtmlSanitizer.unwrapSingleParagraph(
+                            PathwayExpressionEngine.interpolateVariables(template, mergedVars, "")
+                        )
                         if (node.variable.isNotBlank()) {
                             setVar(node.variable, PathwayValue.fromRaw(interpolated))
                         }

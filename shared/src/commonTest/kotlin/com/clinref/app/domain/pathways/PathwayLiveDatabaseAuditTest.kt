@@ -376,6 +376,14 @@ class PathwayLiveDatabaseAuditTest {
                 mmeTwoState.computedSummaryHtml.contains("Total MME: 60"),
                 "Expected Total MME: 60 in summary, got: '${mmeTwoState.computedSummaryHtml}'"
             )
+            // MME summary_statement must unwrap outer <p>...</p> so MME summary never leaks raw <p> tags.
+            val mmeSummaryStmt = assertNotNull(mmeSession.getSnapshot().variables["summary_statement"]).asDisplayString()
+            assertFalse(mmeSummaryStmt.contains("<p", ignoreCase = true), "Expected unwrapped summary_statement, got: '$mmeSummaryStmt'")
+            assertFalse(mmeSummaryStmt.contains("</p>", ignoreCase = true), "Expected unwrapped summary_statement, got: '$mmeSummaryStmt'")
+            // Step 3 has hideQuestionAnswersBlock=true, so once completed its autoRoute Continue link must match cleanly.
+            val mmeContinue = mmeSession.getOutgoingLinks(mmeStepId)
+            assertEquals(1, mmeContinue.size)
+            assertTrue(PathwaySession.shouldAutoRoute(mmeContinue.single(), mmeSession.getSnapshot().variables))
 
             // Verify &thinsp; decoding (120065) and HTML-entity variable name interpolation (120428)
             assertEquals("a\u2009=\u2009b", decodeHtmlEntities("a&thinsp;=&thinsp;b"))
