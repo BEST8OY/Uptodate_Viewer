@@ -406,21 +406,29 @@ class KoogDecisionTransport(
 
     override suspend fun postDecisions(requestJson: String): String {
         val client = getOrCreateClient()
-        try {
-            return client.post(
-                path = requestPath,
-                requestBody = requestJson,
-                requestBodyType = String::class,
-                responseType = String::class,
-                parameters = emptyMap(),
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "Accept" to "application/json"
+        var lastError: DecisionsApiException? = null
+        for (attempt in 0..1) {
+            try {
+                return client.post(
+                    path = requestPath,
+                    requestBody = requestJson,
+                    requestBodyType = String::class,
+                    responseType = String::class,
+                    parameters = emptyMap(),
+                    headers = mapOf(
+                        "Content-Type" to "application/json",
+                        "Accept" to "application/json"
+                    )
                 )
-            )
-        } catch (e: KoogHttpClientException) {
-            throw buildHttpException(e.statusCode, e.errorBody, e.message, e)
+            } catch (e: KoogHttpClientException) {
+                val mapped = buildHttpException(e.statusCode, e.errorBody, e.message, e)
+                val transient = e.statusCode in setOf(429, 502, 503, 504)
+                if (!transient || attempt == 1) throw mapped
+                lastError = mapped
+                kotlinx.coroutines.delay(350L)
+            }
         }
+        throw lastError ?: DecisionsApiException("Decisions API request failed")
     }
 
     override fun close() {
@@ -846,9 +854,17 @@ class DecisionClient(
             }
             Log.w(TAG, "Decisions API call failed (failOpen=$failOpen): $msg")
             if (!failOpen) throw e
+            val partialUsage = DecisionUsage(
+                totalInputTokens = totalInputTokensChunk,
+                inputTokensByModality = mergedModalities.map { (mod, tokens) ->
+                    ModalityTokenCount(modality = mod, tokens = tokens)
+                },
+                totalOutputTokens = totalOutputTokensChunk,
+                totalTokens = if (totalTokensChunk > 0) totalTokensChunk else totalInputTokensChunk
+            )
             return DecisionBatchResult(
-                answers = emptyMap(),
-                usage = DecisionUsage(),
+                answers = mergedAnswers,
+                usage = partialUsage,
                 ok = false,
                 error = msg,
                 errorCode = errCode,

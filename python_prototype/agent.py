@@ -1366,17 +1366,21 @@ def create_clinical_agent(
         elif any(it.get("requiresDrugMonograph") or it.get("needsDrugMonograph") for it in round_items):
             telemetry["pending_drug_monograph"] = True
 
-        if tc.fetched_graphics or any(it.get("satisfiedTableData") or it.get("satisfiedDrugMonograph") for it in round_items):
+        if any(it.get("satisfiedTableData") or it.get("satisfiedDrugMonograph") for it in round_items):
             telemetry["pending_table_data"] = False
         elif any(it.get("needsTableData") for it in round_items):
             telemetry["pending_table_data"] = True
 
         inspected_set = {_norm_topic_id(t) for t in (telemetry.get("inspected_topic_ids") or [])}
         fetched_topic_ids = inspected_set | {_norm_topic_id(s.topic_id) for s in tc.fetched_sections if s.topic_id}
+        prev_topic_count = int(telemetry.get("prev_fetched_topic_count", 0))
+        added_new_source = len(fetched_topic_ids) > prev_topic_count or any(it.get("satisfiedTableData") for it in round_items)
+        round_needs_additional = any(it.get("needsAdditionalSource") for it in round_items)
+        prev_pending_additional = bool(telemetry.get("pending_additional_source"))
         telemetry["pending_additional_source"] = (
-            len(fetched_topic_ids) <= 1
-            and any(it.get("needsAdditionalSource") for it in round_items)
+            True if round_needs_additional else (False if (added_new_source and prev_pending_additional) else prev_pending_additional)
         )
+        telemetry["prev_fetched_topic_count"] = len(fetched_topic_ids)
         pending_related = [
             rid for rid in (telemetry.get("pending_related_topic_ids") or [])
             if _norm_topic_id(rid) not in inspected_set

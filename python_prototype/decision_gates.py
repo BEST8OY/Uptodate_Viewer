@@ -362,6 +362,7 @@ class DecisionConfig(BaseModel):
     search_drug_monograph_threshold: float = 0.70
     overview_drug_monograph_threshold: float = 0.75
     table_data_threshold: float = 0.70
+    additional_source_threshold: float = 0.70
     max_prefetched_topics_per_turn: int = 3
 
     @classmethod
@@ -654,17 +655,20 @@ def rank_overview_items(
     ][:_MAX_OUTLINE_SECTIONS_TO_SCORE]
     trimmed_graphics = [
         g for g in graphics
-        if g.get("id") and g.get("isTable", True)
+        if g.get("id") and (g.get("isTable") is True or (g.get("isTable") is None and g.get("subtype") == "graphic_table"))
     ][:_MAX_TABLE_GRAPHICS_TO_SCORE]
     trimmed_related = [
         r for r in related_topics
         if r.get("id")
     ][:_MAX_RELATED_TOPICS_TO_SCORE]
 
-    if not trimmed_sections and not trimmed_graphics:
+    if not trimmed_sections and not trimmed_graphics and not trimmed_related:
         return OverviewRerankResult(topic_id=topic_id, topic_title=topic_title, ok=True)
 
-    h1_headings = [s for s in sections if int(s.get("level", 1)) == 1][:100]
+    h1_headings = [
+        s for s in sections
+        if int(s.get("level", 1)) == 1 and not is_boilerplate_section(str(s.get("title", "")), 1)
+    ][:100]
     h1_digest = (
         "\n\nMajor Heading Outline:\n" + "\n".join(f"- {s.get('title', '')}" for s in h1_headings)
         if h1_headings
@@ -845,7 +849,7 @@ def rank_overview_items(
         sr_item is not None
         and base_rec_sections
         and sr_item.id not in base_rec_sections
-        and (sr_item.score >= 0.8 or any(s.score >= 1.0 for s in sec_scores))
+        and sr_item.score >= 0.8
     ):
         rec_sections = filter_subsumed_sections(base_rec_sections + [sr_item.id], sections, descendants_map)
     else:
@@ -870,7 +874,7 @@ def rank_overview_items(
 
     add_ans = batch.get_noul("needs_additional_source")
     add_prob = add_ans.noul if add_ans else 0.0
-    needs_additional = bool(add_prob >= 0.70)
+    needs_additional = bool(add_prob >= cfg.additional_source_threshold)
 
     best_section_score = sec_scores[0].score if sec_scores else 0.0
     dominant_related = next(
@@ -1048,7 +1052,7 @@ def inject_search_rerank_into_json(
             for item in rerank.top_topics
         ],
         "requiresDrugMonograph": (
-            False if (is_chained and auto_prefetched and not effective_drug) else (rerank.requires_drug_monograph or bool(effective_drug))
+            bool(effective_drug) if is_chained else rerank.requires_drug_monograph
         ),
         "requiresTableData": rerank.requires_table_data,
         "hint": " ".join(hint_parts),
@@ -1093,11 +1097,14 @@ def inject_overview_rerank_into_json(
     if not isinstance(data, dict) or data.get("error"):
         return raw_json
 
+    all_low_rel = bool(rerank.section_scores and all(s.score < 1.0 for s in rerank.section_scores))
     has_any_rec = bool(
         rerank.recommended_section_ids
         or rerank.recommended_graphic_ids
         or (needs_related_topic and rerank.recommended_related_topic_ids)
         or rerank.needs_drug_monograph
+        or rerank.needs_additional_source
+        or all_low_rel
     )
     if not has_any_rec and not auto_prefetched:
         return raw_json
@@ -1154,6 +1161,7 @@ def inject_overview_rerank_into_json(
     # Prune low-scoring sections whenever rerank scores exist and list is long
     sections_list = data.get("sections")
     if prune_low_scoring_sections and rerank.section_scores and isinstance(sections_list, list) and len(sections_list) > 15:
+        scored_ids = {s.id for s in rerank.section_scores}
         kept_ids = (
             set(rerank.recommended_section_ids)
             | {s.id for s in rerank.section_scores if s.score >= 1.0}
@@ -1161,7 +1169,7 @@ def inject_overview_rerank_into_json(
         if kept_ids:
             data["sections"] = [
                 s for s in sections_list
-                if not isinstance(s, dict) or not s.get("id") or str(s.get("id")) in kept_ids
+                if not isinstance(s, dict) or not s.get("id") or str(s.get("id")) not in scored_ids or str(s.get("id")) in kept_ids
             ]
 
     data["decisionRerank"] = payload

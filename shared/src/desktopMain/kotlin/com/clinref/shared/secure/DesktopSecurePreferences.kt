@@ -31,14 +31,16 @@ class DesktopSecurePreferences(
     private val secretKey: SecretKey by lazy { getOrCreateMasterKey() }
     private val inMemoryStore = mutableMapOf<String, String>()
 
-    private val _configuration = MutableStateFlow(loadConfiguration())
-    override val configuration: StateFlow<AiConfiguration> = _configuration.asStateFlow()
+    private val _configuration: MutableStateFlow<AiConfiguration>
+    override val configuration: StateFlow<AiConfiguration>
 
     init {
         if (!baseDir.exists()) {
             baseDir.mkdirs()
         }
         loadFromDisk()
+        _configuration = MutableStateFlow(loadConfiguration())
+        configuration = _configuration.asStateFlow()
     }
 
     override fun saveApiKey(provider: AiProvider, key: String) {

@@ -36,6 +36,7 @@ data class DecisionConfig(
     val searchDrugMonographThreshold: Double = DEFAULT_SEARCH_DRUG_THRESHOLD,
     val overviewDrugMonographThreshold: Double = DEFAULT_OVERVIEW_DRUG_THRESHOLD,
     val tableDataThreshold: Double = DEFAULT_TABLE_DATA_THRESHOLD,
+    val additionalSourceThreshold: Double = DEFAULT_ADDITIONAL_SOURCE_THRESHOLD,
     val maxPrefetchedTopicsPerTurn: Int = DEFAULT_MAX_PREFETCHED_TOPICS_PER_TURN
 ) {
     companion object {
@@ -587,7 +588,7 @@ object DecisionGates {
             .filter { it.id.isNotBlank() }
             .take(DecisionConfig.MAX_RELATED_TOPICS_TO_SCORE)
 
-        if (sectionsToScore.isEmpty() && tableGraphicsToScore.isEmpty()) {
+        if (sectionsToScore.isEmpty() && tableGraphicsToScore.isEmpty() && relatedToScore.isEmpty()) {
             return OverviewRerankResult(
                 topicId = overview.topicId,
                 topicTitle = overview.title,
@@ -595,7 +596,9 @@ object DecisionGates {
             )
         }
 
-        val h1Headings = overview.sections.filter { it.level == 1 }.take(100)
+        val h1Headings = overview.sections
+            .filter { it.level == 1 && !isBoilerplateSection(it.title, it.level) }
+            .take(100)
         val h1Digest = if (h1Headings.isNotEmpty()) {
             "\n\nMajor Heading Outline:\n" + h1Headings.joinToString("\n") { "- ${it.title}" }
         } else ""
@@ -767,7 +770,7 @@ object DecisionGates {
             summaryRecItem != null &&
             baseRecommendedSectionIds.isNotEmpty() &&
             summaryRecItem.id !in baseRecommendedSectionIds &&
-            (summaryRecItem.score >= 0.8 || rankedSections.any { it.score >= 1.0 })
+            summaryRecItem.score >= 0.8
         ) {
             filterSubsumedSections(baseRecommendedSectionIds + summaryRecItem.id, overview.sections, descendantsMap)
         } else {
@@ -800,7 +803,7 @@ object DecisionGates {
             recommendedRelatedTopics = recommendedRelated,
             needsDrugMonograph = !isDrugTopic && drugProb >= config.overviewDrugMonographThreshold,
             drugMonographProb = drugProb,
-            needsAdditionalSource = additionalSourceProb >= DecisionConfig.DEFAULT_ADDITIONAL_SOURCE_THRESHOLD,
+            needsAdditionalSource = additionalSourceProb >= config.additionalSourceThreshold,
             additionalSourceProb = additionalSourceProb,
             ok = true,
             usage = batch.usage,
@@ -893,10 +896,10 @@ object DecisionGates {
             hintParts.add("Structured table data likely needed.")
         }
 
-        val finalRequiresDrug = if (isChained && autoPrefetched && !needsDrugMonograph) {
-            false
+        val finalRequiresDrug = if (isChained) {
+            needsDrugMonograph
         } else {
-            rerank.requiresDrugMonograph || needsDrugMonograph
+            rerank.requiresDrugMonograph
         }
 
         val rerankObj = buildJsonObject {
@@ -959,10 +962,13 @@ object DecisionGates {
         if (!rerank.ok) return toolJson
         val obj = parseSuccessObject(toolJson, json) ?: return toolJson
 
+        val allLowRelevance = rerank.rankedSections.isNotEmpty() && rerank.rankedSections.all { it.score < 1.0 }
         val hasAnyRecommendation = rerank.recommendedSectionIds.isNotEmpty() ||
             rerank.recommendedGraphicIds.isNotEmpty() ||
             (needsRelatedTopic && rerank.recommendedRelatedTopics.isNotEmpty()) ||
-            rerank.needsDrugMonograph
+            rerank.needsDrugMonograph ||
+            rerank.needsAdditionalSource ||
+            allLowRelevance
         if (!hasAnyRecommendation && !autoPrefetched) {
             return toolJson
         }
@@ -1055,13 +1061,14 @@ object DecisionGates {
         val baseObj = if (pruneLowScoringSections && rerank.rankedSections.isNotEmpty() && obj.containsKey("sections")) {
             val sectionsArr = obj["sections"] as? kotlinx.serialization.json.JsonArray
             if (sectionsArr != null && sectionsArr.size > 15) {
+                val scoredIds = rerank.rankedSections.map { it.id }.toSet()
                 val keptSectionIds = rerank.recommendedSectionIds.toSet() +
                     rerank.rankedSections.filter { it.score >= 1.0 }.map { it.id }.toSet()
                 if (keptSectionIds.isNotEmpty()) {
                     val prunedArr = buildJsonArray {
                         sectionsArr.forEach { secEl ->
                             val sid = (secEl as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
-                            if (sid == null || sid in keptSectionIds) {
+                            if (sid == null || sid !in scoredIds || sid in keptSectionIds) {
                                 add(secEl)
                             }
                         }

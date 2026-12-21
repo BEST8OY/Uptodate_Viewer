@@ -1329,4 +1329,110 @@ class DecisionGatesTest {
         val keptIds = parsed["sections"]!!.jsonArray.mapNotNull { it.jsonObject["id"]!!.jsonPrimitive.contentOrNull }
         assertEquals(listOf("S1", "S2", "S3", "S4", "S5"), keptIds)
     }
+
+    @Test
+    fun `decision to LLM handoff preserves low-relevance hint, unscored sections, and consistent drug flag`() = runTest {
+        // 1. All sections < 1.0 + needsAdditionalSource=true still emits decisionRerank and low-relevance hint
+        val lowOverview = TopicOverviewResponse(
+            topicId = "T_Low",
+            title = "Low Topic",
+            sections = listOf(OutlineSectionItem("S1", "Section 1"), OutlineSectionItem("S2", "Section 2"))
+        )
+        val lowRerank = OverviewRerankResult(
+            topicId = "T_Low",
+            topicTitle = "Low Topic",
+            rankedSections = listOf(
+                RankedItem("S1", "Section 1", score = 0.4),
+                RankedItem("S2", "Section 2", score = 0.6)
+            ),
+            recommendedSectionIds = emptyList(),
+            needsAdditionalSource = true,
+            ok = true
+        )
+        val lowInjected = json.parseToJsonElement(
+            DecisionGates.injectOverviewRerankIntoJson(json.encodeToString(lowOverview), lowRerank, autoPrefetched = false, json = json)
+        ).jsonObject
+        val lowBlock = lowInjected["decisionRerank"]!!.jsonObject
+        assertEquals(true, lowBlock["needsAdditionalSource"]?.jsonPrimitive?.booleanOrNull)
+        assertTrue(lowBlock["hint"]?.jsonPrimitive?.contentOrNull?.contains("low relevance (<1.0)") == true)
+
+        // 2. Unscored sections are NEVER pruned from >15-section outlines
+        val bigOverview = TopicOverviewResponse(
+            topicId = "T_Big",
+            title = "Big Topic",
+            sections = (1..18).map { OutlineSectionItem("S$it", "Section $it") }
+        )
+        val bigRerank = OverviewRerankResult(
+            topicId = "T_Big",
+            topicTitle = "Big Topic",
+            rankedSections = listOf(RankedItem("S1", "Section 1", score = 2.5)) +
+                (2..16).map { RankedItem("S$it", "Section $it", score = 0.3) },
+            recommendedSectionIds = listOf("S1"),
+            ok = true
+        )
+        val bigInjected = json.parseToJsonElement(
+            DecisionGates.injectOverviewRerankIntoJson(json.encodeToString(bigOverview), bigRerank, autoPrefetched = false, json = json)
+        ).jsonObject
+        val keptBigIds = bigInjected["sections"]!!.jsonArray.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }
+        assertEquals(listOf("S1", "S17", "S18"), keptBigIds)
+
+        // 3. Chained search rerank keeps requiresDrugMonograph consistent with post-overview needsDrugMonograph
+        val searchJson = json.encodeToString(
+            buildJsonObject {
+                put(
+                    "results",
+                    kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject { put("id", "T1"); put("title", "Topic 1") })
+                    }
+                )
+            }
+        )
+        val searchRerank = SearchRerankResult(
+            rankedTopics = listOf(RankedItem("T1", "Topic 1", score = 2.8, kind = "topic")),
+            topTopics = listOf(RankedItem("T1", "Topic 1", score = 2.8, kind = "topic")),
+            requiresDrugMonograph = true,
+            ok = true
+        )
+        val chainedSearch = json.parseToJsonElement(
+            DecisionGates.injectSearchRerankIntoJson(
+                toolJson = searchJson,
+                rerank = searchRerank,
+                autoChainedTopicId = "T1",
+                autoPrefetched = false,
+                needsDrugMonograph = false,
+                json = json
+            )
+        ).jsonObject["decisionRerank"]!!.jsonObject
+        assertEquals(false, chainedSearch["requiresDrugMonograph"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(false, chainedSearch["needsDrugMonograph"]?.jsonPrimitive?.booleanOrNull)
+
+        // 4. Irrelevant Summary and Recommendations (score 0.0) is NOT force-appended
+        val srOverview = TopicOverviewResponse(
+            topicId = "T_SR",
+            title = "Topic",
+            topicType = "medical",
+            sections = listOf(
+                OutlineSectionItem("H1", "DIAGNOSIS", level = 1),
+                OutlineSectionItem("H_SR", "SUMMARY AND RECOMMENDATIONS", level = 1)
+            )
+        )
+        val srTransport = DecisionTransport { reqJson ->
+            val qs = json.parseToJsonElement(reqJson).jsonObject["questions"]!!.jsonObject
+            val answers = buildJsonObject {
+                qs.keys.forEach { k ->
+                    when {
+                        k in setOf("is_topic_relevant", "needs_drug_monograph", "needs_additional_source") ->
+                            put(k, buildJsonObject { put("type", "noul"); put("noul", 0.9); put("confidence", 0.9) })
+                        k.endsWith("_H1") ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 2.6); put("confidence", 0.9) })
+                        else ->
+                            put(k, buildJsonObject { put("type", "score"); put("score", 0.0); put("confidence", 0.9) })
+                    }
+                }
+            }
+            json.encodeToString(JsonObject.serializer(), buildJsonObject { put("answers", answers) })
+        }
+        val srRes = DecisionGates.rankOverviewItems(DecisionClient(srTransport), "Diagnosis?", "", srOverview)
+        assertEquals(listOf("H1"), srRes.recommendedSectionIds)
+    }
 }
