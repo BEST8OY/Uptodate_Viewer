@@ -19,13 +19,14 @@ class NavigationStateTest {
 
     private fun createNavigator(
         startRoute: NavKey = TocRoute,
-        topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, AiRoute, PathwaysRoute)
+        topLevelRoutes: List<TopLevelRoute> = listOf(TocRoute, HistoryRoute, FavoritesRoute, PathwaysRoute, AiRoute)
     ): Navigator = createTestNavigator(startRoute, topLevelRoutes)
 
     @Test
     fun `initial state starts at startRoute with isolated peer root stacks`() {
         val navigator = createNavigator(startRoute = TocRoute)
         assertEquals(TocRoute, navigator.state.topLevelRoute)
+        assertEquals(listOf<TopLevelRoute>(TocRoute, HistoryRoute, FavoritesRoute, PathwaysRoute, AiRoute), topLevelRoutes)
         assertEquals(listOf<NavKey>(TocRoute), navigator.state.backStacks[TocRoute]?.toList())
         assertEquals(listOf<NavKey>(HistoryRoute), navigator.state.backStacks[HistoryRoute]?.toList())
     }

@@ -53,8 +53,8 @@ val topLevelRoutes: List<TopLevelRoute> = listOf(
     TocRoute,
     HistoryRoute,
     FavoritesRoute,
-    AiRoute,
-    PathwaysRoute
+    PathwaysRoute,
+    AiRoute
 )
 
 val topLevelRoutesSet: Set<TopLevelRoute> = topLevelRoutes.toSet()

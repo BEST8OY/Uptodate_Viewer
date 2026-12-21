@@ -49,8 +49,8 @@ val TopLevelRoute.title: String
         TocRoute -> "Contents"
         HistoryRoute -> "History"
         FavoritesRoute -> "Favorites"
-        AiRoute -> "AI"
         PathwaysRoute -> "Pathways"
+        AiRoute -> "AI"
     }
 
 val TopLevelRoute.icon: ImageVector
@@ -58,8 +58,8 @@ val TopLevelRoute.icon: ImageVector
         TocRoute -> ClinRefIcons.Filled.Home
         HistoryRoute -> ClinRefIcons.AutoMirrored.Filled.List
         FavoritesRoute -> ClinRefIcons.Filled.Favorite
-        AiRoute -> ClinRefIcons.AutoMirrored.Filled.Chat
         PathwaysRoute -> ClinRefIcons.Filled.AccountTree
+        AiRoute -> ClinRefIcons.AutoMirrored.Filled.Chat
     }
 
 val TopLevelRoute.unselectedIcon: ImageVector
@@ -67,8 +67,8 @@ val TopLevelRoute.unselectedIcon: ImageVector
         TocRoute -> ClinRefIcons.Outlined.Home
         HistoryRoute -> ClinRefIcons.AutoMirrored.Outlined.List
         FavoritesRoute -> ClinRefIcons.Outlined.FavoriteBorder
-        AiRoute -> ClinRefIcons.AutoMirrored.Outlined.Chat
         PathwaysRoute -> ClinRefIcons.Outlined.AccountTree
+        AiRoute -> ClinRefIcons.AutoMirrored.Outlined.Chat
     }
 
 @Composable
