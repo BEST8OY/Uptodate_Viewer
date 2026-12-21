@@ -124,8 +124,8 @@ class PathwaySession(
         val reviewVars = snapshot.variables.toMutableMap()
         val steps = mutableListOf<ReviewPlanStep>()
 
-        snapshot.activePathNodeIds.forEachIndexed { idx, nodeId ->
-            val node = document.contentNode(nodeId) ?: return@forEachIndexed
+        snapshot.activePathNodeIds.forEach { nodeId ->
+            val node = document.contentNode(nodeId) ?: return@forEach
             val isCurrent = nodeId == snapshot.currentNodeId
             val selectedLink = if (!isCurrent) snapshot.selectedLinkByNode[nodeId]?.let { document.contentLink(it) } else null
             val rawAnswerHtml = selectedLink?.let { it.title.ifBlank { it.shortLabel } }
@@ -203,11 +203,11 @@ class PathwaySession(
             // Exclude root scope/overview node and pass-through/unanswered steps with no summary content.
             val isRootWithoutSummary = nodeId == document.rootNodeId && items.isEmpty()
             val hasMeaningfulDecision = rawAnswerHtml != null || items.isNotEmpty()
-            if (isRootWithoutSummary || !hasMeaningfulDecision) return@forEachIndexed
+            if (isRootWithoutSummary || !hasMeaningfulDecision) return@forEach
 
             steps.add(
                 ReviewPlanStep(
-                    stepNumber = idx + 1,
+                    stepNumber = steps.size + 1,
                     nodeId = nodeId,
                     titleHtml = PathwayHtmlSanitizer.collapseFlowchartBreaks(node.title),
                     selectedAnswerHtml = if (summaryConsumedNodeVar) null else rawAnswerHtml?.let { PathwayHtmlSanitizer.collapseFlowchartBreaks(it) },

@@ -380,12 +380,17 @@ private fun appendInlines(
     popupColor: Color,
     highlightColor: Color
 ) {
+    var atLineStart = true
     for (inline in inlines) {
         when (inline) {
             is PathwayHtmlSanitizer.Inline.Text -> {
-                val resolved = PathwayExpressionEngine.interpolateVariables(inline.text, variables, unsetFallback = "—")
-                builder.withStyle(inline.style.toSpanStyle(highlightColor)) {
-                    append(resolved)
+                val rawResolved = PathwayExpressionEngine.interpolateVariables(inline.text, variables, unsetFallback = "—")
+                val resolved = if (atLineStart) rawResolved.trimStart(' ') else rawResolved
+                if (resolved.isNotEmpty()) {
+                    builder.withStyle(inline.style.toSpanStyle(highlightColor)) {
+                        append(resolved)
+                    }
+                    atLineStart = resolved.endsWith('\n')
                 }
             }
             is PathwayHtmlSanitizer.Inline.Mention -> {
@@ -395,6 +400,7 @@ private fun appendInlines(
                 ) {
                     append(value)
                 }
+                atLineStart = value.endsWith('\n')
             }
             is PathwayHtmlSanitizer.Inline.Link -> {
                 val color = if (inline.reference.isPopup) popupColor else linkColor
@@ -415,8 +421,12 @@ private fun appendInlines(
                 ) {
                     appendInlines(this, inline.inlines, variables, onLinkClick, linkColor, popupColor, highlightColor)
                 }
+                atLineStart = false
             }
-            PathwayHtmlSanitizer.Inline.LineBreak -> builder.append('\n')
+            PathwayHtmlSanitizer.Inline.LineBreak -> {
+                builder.append('\n')
+                atLineStart = true
+            }
         }
     }
 }

@@ -1,5 +1,10 @@
 package com.clinref.app.ui.pathways
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -7,32 +12,51 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavKey
@@ -41,12 +65,15 @@ import com.clinref.app.ui.adaptive.CenteredReadableContainer
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.adaptive.TopAndHorizontalSafeInsets
 import com.clinref.app.ui.adaptive.rememberContentBottomPadding
+import com.clinref.app.ui.common.AdaptiveTopAppBar
 import com.clinref.app.ui.common.ClinRefEmptyState
 import com.clinref.app.ui.common.ClinRefErrorState
 import com.clinref.app.ui.common.bindReselectScrollToTop
+import com.clinref.app.ui.common.nonBouncyExitSpring
 import com.clinref.app.ui.icons.ClinRefIcons
 import com.clinref.app.ui.navigation.PathwaysRoute
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import org.koin.compose.viewmodel.koinViewModel
 
@@ -59,11 +86,28 @@ fun PathwayBrowserScreen(
     viewModel: PathwayBrowserViewModel = koinViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val focusManager = LocalFocusManager.current
+    val searchFieldState = rememberTextFieldState(initialText = uiState.searchQuery)
+    LaunchedEffect(searchFieldState) {
+        snapshotFlow { searchFieldState.text.toString() }
+            .distinctUntilChanged()
+            .collect { viewModel.onSearchQueryChanged(it) }
+    }
+    LaunchedEffect(uiState.searchQuery) {
+        if (uiState.searchQuery != searchFieldState.text.toString()) {
+            searchFieldState.setTextAndPlaceCursorAtEnd(uiState.searchQuery)
+        }
+    }
+
     val accordionListState = rememberLazyListState()
     val searchListState = rememberLazyListState()
     val activeListState = if (uiState.searchQuery.isNotBlank()) searchListState else accordionListState
     activeListState.bindReselectScrollToTop(reselectEvents, PathwaysRoute)
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
+    val topAppBarScrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val uniquePathwayCount = remember(uiState.specialties) {
+        uiState.specialties.flatMap { it.pathways }.map { it.pathwayId }.toSet().size
+    }
     val bottomPadding = rememberContentBottomPadding(extra = 24.dp)
     val listPadding = PaddingValues(
         start = adaptiveInfo.horizontalMargin,
@@ -75,10 +119,45 @@ fun PathwayBrowserScreen(
     Scaffold(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(TopAndHorizontalSafeInsets),
+            .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection)
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                    if (searchFieldState.text.isNotEmpty()) {
+                        searchFieldState.clearText()
+                        true
+                    } else {
+                        focusManager.clearFocus()
+                        false
+                    }
+                } else false
+            },
         contentWindowInsets = BottomSafeInsetsExcludingIme,
         topBar = {
-            TopAppBar(title = { Text("Pathways") })
+            AdaptiveTopAppBar(
+                title = {
+                    Text(
+                        text = "Pathways",
+                        style = LocalTextStyle.current.copy(fontWeight = FontWeight.Bold),
+                        maxLines = if (adaptiveInfo.isCompactHeight) 1 else 2
+                    )
+                },
+                subtitle = if (uiState.specialties.isNotEmpty()) {
+                    {
+                        Text(
+                            text = "$uniquePathwayCount pathway${if (uniquePathwayCount == 1) "" else "s"} · ${uiState.specialties.size} specialt${if (uiState.specialties.size == 1) "y" else "ies"}",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else null,
+                windowInsets = TopAndHorizontalSafeInsets,
+                scrollBehavior = topAppBarScrollBehavior,
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            )
         }
     ) { innerPadding ->
         Box(
@@ -115,20 +194,50 @@ fun PathwayBrowserScreen(
                 }
                 else -> {
                     CenteredReadableContainer {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            OutlinedTextField(
-                                value = uiState.searchQuery,
-                                onValueChange = viewModel::onSearchQueryChanged,
-                                singleLine = true,
-                                placeholder = { Text("Filter pathways or specialties…") },
-                                leadingIcon = { Icon(ClinRefIcons.Filled.Search, contentDescription = null) },
-                                trailingIcon = if (uiState.searchQuery.isNotEmpty()) {
-                                    {
-                                        IconButton(onClick = { viewModel.onSearchQueryChanged("") }) {
-                                            Icon(ClinRefIcons.Filled.Clear, contentDescription = "Clear")
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .imePadding()
+                        ) {
+                            val motionScheme = MaterialTheme.motionScheme
+                            TextField(
+                                state = searchFieldState,
+                                lineLimits = TextFieldLineLimits.SingleLine,
+                                textStyle = MaterialTheme.typography.bodyMedium,
+                                placeholder = {
+                                    Text(
+                                        text = "Filter pathways or specialties…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = ClinRefIcons.Filled.Search,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                trailingIcon = {
+                                    AnimatedVisibility(
+                                        visible = searchFieldState.text.isNotEmpty(),
+                                        enter = fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.defaultSpatialSpec()),
+                                        exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(nonBouncyExitSpring())
+                                    ) {
+                                        IconButton(onClick = { searchFieldState.clearText() }) {
+                                            Icon(
+                                                imageVector = ClinRefIcons.Filled.Clear,
+                                                contentDescription = "Clear search",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
                                         }
                                     }
-                                } else null,
+                                },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                onKeyboardAction = { focusManager.clearFocus() },
+                                shape = SearchBarDefaults.inputFieldShape,
+                                colors = TextFieldDefaults.tonalColors(),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = adaptiveInfo.horizontalMargin, vertical = 8.dp)

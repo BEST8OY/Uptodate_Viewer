@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -36,7 +37,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.clinref.app.domain.pathways.ChoiceOption
@@ -311,6 +314,7 @@ private fun RenderInnerNode(
         }
 
         is ExtensionInnerNode.NumberInput -> {
+            val focusManager = LocalFocusManager.current
             val externalVal = runState.inputValues[node.id].orEmpty()
             var localText by remember(node.id) { mutableStateOf(externalVal) }
             LaunchedEffect(externalVal) {
@@ -345,18 +349,22 @@ private fun RenderInnerNode(
                     },
                     singleLine = true,
                     isError = errorText != null,
+                    shape = RoundedCornerShape(12.dp),
                     placeholder = node.placeholder.takeIf { it.isNotBlank() }?.let { { Text(it) } },
                     suffix = node.displayUnit.takeIf { it.isNotEmpty() }?.let { { Text(it) } },
                     supportingText = supportingText?.let { { Text(it) } },
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = if (node.isNumericalType) KeyboardType.Decimal else KeyboardType.Text
+                        keyboardType = if (node.isNumericalType) KeyboardType.Decimal else KeyboardType.Text,
+                        imeAction = ImeAction.Done
                     ),
+                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         }
 
         is ExtensionInnerNode.TextInput -> {
+            val focusManager = LocalFocusManager.current
             val externalVal = runState.inputValues[node.id].orEmpty()
             var localText by remember(node.id) { mutableStateOf(externalVal) }
             LaunchedEffect(externalVal) {
@@ -373,7 +381,10 @@ private fun RenderInnerNode(
                         localText = next
                         onInputChange(next)
                     },
+                    shape = RoundedCornerShape(12.dp),
                     placeholder = node.placeholder.takeIf { it.isNotBlank() }?.let { { Text(it) } },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                     modifier = Modifier.fillMaxWidth()
                 )
             }

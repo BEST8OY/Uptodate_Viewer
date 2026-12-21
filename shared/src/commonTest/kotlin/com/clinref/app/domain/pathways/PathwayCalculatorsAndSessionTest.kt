@@ -408,8 +408,9 @@ class PathwayCalculatorsAndSessionTest {
 
         val plan = session.buildReviewPlan()
         assertEquals(2, plan.size)
-        // Step 1 (root) skipped; step numbering preserves pathway step index (2, 3)
-        assertEquals(2, plan[0].stepNumber)
+        // Step 1 (root) skipped; review plan numbers sequentially starting at 1
+        assertEquals(1, plan[0].stepNumber)
+        assertEquals(2, plan[1].stepNumber)
         assertEquals("<p>Is PE confirmed?</p>", plan[0].titleHtml)
         // node.variable interpolated into isSummaryLink and redundant Selected: omitted
         kotlin.test.assertNull(plan[0].selectedAnswerHtml)
