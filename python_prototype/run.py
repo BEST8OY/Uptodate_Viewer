@@ -272,10 +272,20 @@ def _format_tool_log_lines(content: str, elapsed_s: float) -> list[str]:
         results = data["results"]
         top_str = ", ".join(f"[{r.get('id')}] {r.get('title')}" for r in results[:3])
         query = data.get("query", "")
+        match_type = data.get("match_type") or data.get("matchType") or ""
         lines.append(
             f"  [Tool | {elapsed_s:.2f}s] searchTopics({query!r}) -> {len(results)} hits"
+            + (f" [{match_type}]" if match_type else "")
             + (f" (top: {top_str})" if top_str else "")
         )
+        m_secs = data.get("matched_sections") or data.get("matchedSections") or []
+        m_tbls = data.get("matched_tables") or data.get("matchedTables") or []
+        if m_secs:
+            sec_str = ", ".join(f"{s.get('topicId')}#{s.get('sectionId')}" for s in m_secs[:6])
+            lines.append(f"    [Matched Sections ({len(m_secs)})] {sec_str}")
+        if m_tbls:
+            tbl_str = ", ".join(f"{t.get('graphicId')} ({t.get('title')})" for t in m_tbls[:6])
+            lines.append(f"    [Matched Tables ({len(m_tbls)})] {tbl_str}")
         if rerank:
             hint = str(rerank.get("hint") or "")
             if len(hint) > 160:
@@ -409,6 +419,39 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
                     if hasattr(msg, "content") and msg.content:
                         answer = msg.content
 
+            elif node_name == "node_local_prefetch":
+                lp = (node_output.get("decision_telemetry") or {}).get("local_prefetch") or {}
+                if lp.get("ok"):
+                    print(
+                        f"  [Local Prefetch | {lp.get('total_ms', 0.0) / 1000.0:.2f}s] "
+                        f"embed={lp.get('embed_ms', 0.0):.0f}ms lex={lp.get('lex_ms', 0.0):.0f}ms "
+                        f"rank={lp.get('rank_ms', 0.0):.0f}ms fetch={lp.get('prefetch_ms', 0.0):.0f}ms | "
+                        f"maxTopicSim={lp.get('max_topic_sim', 0.0):.3f} lowConf={lp.get('low_confidence')} "
+                        f"drug={lp.get('needs_drug_monograph')} table={lp.get('needs_table_data')} "
+                        f"preg={lp.get('is_pregnancy_or_lactation')} ped={lp.get('is_pediatric')} "
+                        f"match={lp.get('match_type')}"
+                    )
+                    cands = lp.get("candidate_topics") or []
+                    if cands:
+                        c_str = ", ".join(f"[{c.get('id')}] {c.get('title')}" for c in cands[:4])
+                        print(f"    [Candidates] {c_str}")
+                    p_secs = lp.get("prefetched_sections") or []
+                    if p_secs:
+                        s_str = ", ".join(
+                            f"{s.get('topicId')}#{s.get('sectionId')} ({s.get('score'):.3f}, {s.get('chars')}c)"
+                            for s in p_secs
+                        )
+                        print(f"    [Prefetched Sections ({len(p_secs)})] {s_str}")
+                    p_tbls = lp.get("prefetched_tables") or []
+                    if p_tbls:
+                        t_str = ", ".join(
+                            f"{t.get('graphicId')}{'[M1]' if t.get('fromM1') else ''} ({t.get('title')}, {t.get('chars')}c)"
+                            for t in p_tbls
+                        )
+                        print(f"    [Prefetched Tables ({len(p_tbls)})] {t_str}")
+                elif lp.get("error"):
+                    print(f"  [Local Prefetch SKIPPED] {lp['error']}")
+
             elif node_name == "node_evidence_gathering":
                 phase1_round += 1
                 for msg in messages:
@@ -472,6 +515,46 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
     return answer, validation_result, elapsed
 
 
+def _resolve_hybrid_retriever(
+    db_path: str,
+    decision_mode: str,
+    disable_embeddings: bool,
+    embed_runtime: str,
+):
+    """Auto-load local EmbeddingGemma 2 index in OFF mode when clinref_embeddings.db exists."""
+    mode = (decision_mode or "off").strip().lower()
+    if disable_embeddings or mode != "off":
+        return None
+    emb_path = Path(db_path) / "clinref_embeddings.db"
+    if not emb_path.exists():
+        return None
+    try:
+        from hybrid_retrieval import LocalHybridRetriever
+
+        retriever = LocalHybridRetriever(emb_path, runtime=embed_runtime)
+        if not retriever.is_ready:
+            print(
+                f"Warning: local embeddings unavailable ({retriever.disabled_reason}); "
+                "falling back to lexical retrieval.",
+                file=sys.stderr,
+            )
+            return None
+        st = retriever.status
+        print(
+            f"[Embeddings] loaded {emb_path.name} in {retriever.load_ms / 1000.0:.2f}s "
+            f"(runtime={embed_runtime}, tier={st.effective_tier}, topics={st.topic_count}, "
+            f"sections={st.section_count}, tables={st.table_count}, calcs={st.calc_count}, "
+            f"ui_only_kind4={st.ui_media_count})"
+        )
+        return retriever
+    except Exception as exc:
+        print(
+            f"Warning: failed to initialize local embeddings ({exc}); falling back to lexical retrieval.",
+            file=sys.stderr,
+        )
+        return None
+
+
 def _create_runtime_session(
     provider: str,
     model: Optional[str],
@@ -480,8 +563,10 @@ def _create_runtime_session(
     decision_mode: str,
     decision_prefetch: bool,
     decision_client=None,
+    disable_embeddings: bool = False,
+    embed_runtime: str = "litert",
 ):
-    """Initialize DB tools, LLM, Decision API client, and compiled agent graph."""
+    """Initialize DB tools, LLM, Decision API client, optional local embeddings, and agent graph."""
     db = ClinRefDatabase(db_dir=Path(db_path))
     tools = init_tools(db)
     api_key = resolve_api_key(provider)
@@ -495,6 +580,9 @@ def _create_runtime_session(
     dec_client, dec_cfg = _resolve_decision_runtime(
         decision_mode, decision_prefetch, token_tracker, decision_client=decision_client
     )
+    hybrid_retriever = _resolve_hybrid_retriever(
+        db_path, decision_mode, disable_embeddings=disable_embeddings, embed_runtime=embed_runtime
+    )
     agent = create_clinical_agent(
         llm=llm,
         tools=tools,
@@ -504,8 +592,9 @@ def _create_runtime_session(
         llm_tool_free=llm,
         decision_client=dec_client,
         decision_config=dec_cfg,
+        hybrid_retriever=hybrid_retriever,
     )
-    return db, agent, token_tracker, dec_cfg
+    return db, agent, token_tracker, dec_cfg, hybrid_retriever
 
 
 def run_interactive(
@@ -515,6 +604,8 @@ def run_interactive(
     decision_mode: str = "off",
     decision_prefetch: bool = False,
     decision_client=None,
+    disable_embeddings: bool = False,
+    embed_runtime: str = "litert",
 ):
     """Run interactive chat loop."""
     patient_profile = collect_patient_profile()
@@ -523,7 +614,7 @@ def run_interactive(
         patient_context=extract_patient_context(patient_profile),
         rerank_active=rerank_active,
     )
-    db, agent, token_tracker, dec_cfg = _create_runtime_session(
+    db, agent, token_tracker, dec_cfg, hybrid_retriever = _create_runtime_session(
         provider,
         model,
         db_path,
@@ -531,6 +622,8 @@ def run_interactive(
         decision_mode,
         decision_prefetch,
         decision_client=decision_client,
+        disable_embeddings=disable_embeddings,
+        embed_runtime=embed_runtime,
     )
 
     print(f"ClinRef Prototype — Provider: {provider}, Model: {model or 'default'}")
@@ -587,6 +680,8 @@ def run_interactive(
         conversation_history.append(HumanMessage(content=user_input))
         conversation_history.append(AIMessage(content=answer))
 
+    if hybrid_retriever is not None:
+        hybrid_retriever.close()
     db.close()
 
 
@@ -599,6 +694,8 @@ def run_single_query(
     decision_mode: str = "off",
     decision_prefetch: bool = False,
     decision_client=None,
+    disable_embeddings: bool = False,
+    embed_runtime: str = "litert",
 ):
     """Run a single query and print the result with streaming flow."""
     if patient_profile is None and sys.stdin.isatty():
@@ -608,7 +705,7 @@ def run_single_query(
         patient_context=extract_patient_context(patient_profile),
         rerank_active=rerank_active,
     )
-    db, agent, token_tracker, dec_cfg = _create_runtime_session(
+    db, agent, token_tracker, dec_cfg, hybrid_retriever = _create_runtime_session(
         provider,
         model,
         db_path,
@@ -616,6 +713,8 @@ def run_single_query(
         decision_mode,
         decision_prefetch,
         decision_client=decision_client,
+        disable_embeddings=disable_embeddings,
+        embed_runtime=embed_runtime,
     )
 
     from agent import create_initial_state
@@ -624,13 +723,17 @@ def run_single_query(
     print(f"Query: {query}")
     print(
         f"Config: provider={provider} | model={model or 'default'} | "
-        f"decision={decision_mode if dec_cfg is not None else 'off'} | prefetch={bool(dec_cfg and dec_cfg.auto_prefetch)}\n"
+        f"decision={decision_mode if dec_cfg is not None else 'off'} | "
+        f"prefetch={bool(dec_cfg and dec_cfg.auto_prefetch)} | "
+        f"embeddings={f'on({embed_runtime})' if hybrid_retriever is not None else 'off'}\n"
     )
     answer, _, elapsed = _stream_agent_turn(agent, initial_state, token_tracker)
 
     print(f"\n{answer}")
 
     token_tracker.print_summary(elapsed_seconds=elapsed)
+    if hybrid_retriever is not None:
+        hybrid_retriever.close()
     db.close()
 
 
@@ -714,6 +817,17 @@ def main():
         action="store_true",
         help="When --decision-mode rerank is active, auto-prefetch top ranked sections/tables",
     )
+    parser.add_argument(
+        "--disable-embeddings",
+        action="store_true",
+        help="Disable local EmbeddingGemma 2 pre-Stage-1 hybrid prefetch even if clinref_embeddings.db exists",
+    )
+    parser.add_argument(
+        "--embed-runtime",
+        choices=["litert", "onnx"],
+        default="litert",
+        help="Local query embedding runtime for clinref_embeddings.db (default: litert)",
+    )
     args = parser.parse_args()
 
     if args.test:
@@ -726,6 +840,8 @@ def main():
             args.db_path,
             decision_mode=args.decision_mode,
             decision_prefetch=args.decision_prefetch,
+            disable_embeddings=args.disable_embeddings,
+            embed_runtime=args.embed_runtime,
         )
     else:
         run_interactive(
@@ -734,6 +850,8 @@ def main():
             args.db_path,
             decision_mode=args.decision_mode,
             decision_prefetch=args.decision_prefetch,
+            disable_embeddings=args.disable_embeddings,
+            embed_runtime=args.embed_runtime,
         )
 
 

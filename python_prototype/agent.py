@@ -154,6 +154,7 @@ def create_clinical_agent(
     llm_tool_free: Any = None,
     decision_client: Any = None,
     decision_config: Optional[DecisionConfig] = None,
+    hybrid_retriever: Any = None,
 ):
     """Create the procedural two-stage clinical retrieval agent graph.
 
@@ -169,6 +170,7 @@ def create_clinical_agent(
         llm_tool_free: LangChain chat model with zero tools bound (Stage 2: Clinical Synthesis)
         decision_client: Optional DecisionClient for `gemini-decision-2` retrieval reranking
         decision_config: Optional DecisionConfig controlling active Stage 1 reranking options
+        hybrid_retriever: Optional LocalHybridRetriever for EmbeddingGemma 2 pre-Stage-1 prefetch (OFF mode)
     """
     dec_cfg = decision_config or DecisionConfig()
     if tools is None:
@@ -192,6 +194,9 @@ def create_clinical_agent(
     tool_map = _build_tool_map(tools)
     effective_premature_retries = max_premature_retries
     rerank_active = decision_client is not None and dec_cfg.enable_retrieval_rerank
+    local_prefetch_active = hybrid_retriever is not None and not rerank_active and bool(
+        getattr(hybrid_retriever, "is_ready", False)
+    )
     effective_max_tool_rounds = (
         MAX_RERANK_RETRIEVAL_ROUNDS if (rerank_active and max_tool_retries == 10) else max_tool_retries
     )
@@ -206,7 +211,65 @@ def create_clinical_agent(
         """Conditional entry point: route on the question at entry."""
         if small_talk(str(state.get("user_question", ""))):
             return "small_talk_reply"
+        if local_prefetch_active:
+            return "node_local_prefetch"
         return "node_evidence_gathering"
+
+    def node_local_prefetch(state: AgentState) -> dict:
+        """Optional EmbeddingGemma 2 pre-Stage-1 hybrid search & auto-prefetch (OFF mode)."""
+        user_question = str(state.get("user_question", "")).strip()
+        if not local_prefetch_active or not user_question:
+            return {}
+        try:
+            res = hybrid_retriever.prefetch(user_question)
+        except Exception as exc:
+            return {
+                "decision_telemetry": {
+                    **(state.get("decision_telemetry") or {}),
+                    "local_prefetch": {"ok": False, "error": str(exc)},
+                }
+            }
+        if res is None:
+            return {}
+
+        tc = TurnContext(**state["turn_context"])
+        # Record search metadata (titles & M1 tables) without forcing a tool round.
+        try:
+            search_dict = json.loads(res.search_result_json)
+        except Exception:
+            search_dict = {}
+        for item in (search_dict.get("results") or []):
+            tid = str(item.get("id") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if tid and title and not title.isdigit():
+                tc.topic_titles[tid] = title
+        for tbl in (search_dict.get("matchedTables") or []):
+            gid = str(tbl.get("graphicId") or tbl.get("graphic_id") or "").strip()
+            gtitle = str(tbl.get("title") or "").strip()
+            pid = str(tbl.get("parentTopicId") or tbl.get("parent_topic_id") or "").strip()
+            if gid:
+                clean_gid = _clean_graphic_id(gid)
+                if gtitle:
+                    tc.graphic_titles.setdefault(gid, gtitle)
+                    tc.graphic_titles.setdefault(clean_gid, gtitle)
+                if pid:
+                    tc.graphic_to_topic[gid] = pid
+                    tc.graphic_to_topic[clean_gid] = pid
+
+        # Seed every prefetched section/table tool result directly into TurnContext.
+        for tool_name, args, raw, res_json, ok in res.deferred_calls:
+            _record_tool_outcome(tool_name, dict(args), raw, res_json, bool(ok), tc)
+
+        telemetry = dict(state.get("decision_telemetry") or {})
+        telemetry["local_prefetch"] = {
+            "ok": True,
+            "manifest": res.manifest,
+            **res.telemetry,
+        }
+        return {
+            "turn_context": tc.model_dump(),
+            "decision_telemetry": telemetry,
+        }
 
     # ── Stage 1: Evidence Gathering Loop ───────────────────────────────
 
@@ -218,6 +281,15 @@ def create_clinical_agent(
             if sys_content.startswith(RETRIEVAL_SYSTEM_PROMPT):
                 updated_sys = RETRIEVAL_RERANK_SYSTEM_PROMPT + sys_content[len(RETRIEVAL_SYSTEM_PROMPT):]
                 messages[0] = SystemMessage(content=updated_sys)
+        lp = (state.get("decision_telemetry") or {}).get("local_prefetch") or {}
+        manifest = str(lp.get("manifest") or "").strip()
+        if manifest:
+            for idx in range(len(messages) - 1, -1, -1):
+                if isinstance(messages[idx], HumanMessage):
+                    orig = str(messages[idx].content or "")
+                    if "<local_prefetch_manifest>" not in orig:
+                        messages[idx] = HumanMessage(content=f"{orig}\n\n{manifest}")
+                    break
         config = {"callbacks": callbacks} if callbacks else {}
         response = llm_with_tools.invoke(messages, config=config)
         return {"messages": [response]}
@@ -1543,6 +1615,7 @@ def create_clinical_agent(
     workflow = StateGraph(AgentState)
 
     workflow.add_node("small_talk_reply", node_small_talk_reply)
+    workflow.add_node("node_local_prefetch", node_local_prefetch)
     workflow.add_node("node_evidence_gathering", node_evidence_gathering)
     workflow.add_node("execute_tools", execute_tools)
     workflow.add_node("intercept_premature", intercept_premature)
@@ -1552,9 +1625,11 @@ def create_clinical_agent(
     # Stage 0 entry point
     workflow.set_conditional_entry_point(route_after_question, {
         "small_talk_reply": "small_talk_reply",
+        "node_local_prefetch": "node_local_prefetch",
         "node_evidence_gathering": "node_evidence_gathering",
     })
     workflow.add_edge("small_talk_reply", END)
+    workflow.add_edge("node_local_prefetch", "node_evidence_gathering")
 
     # Stage 1 evidence gathering loop
     workflow.add_conditional_edges("node_evidence_gathering", route_after_evidence_gathering, {
