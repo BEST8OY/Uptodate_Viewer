@@ -59,6 +59,7 @@ from embeddings import (
     format_fts_doc_chunks,
     format_query,
     init_index_schema,
+    parse_static_buckets,
     quantize_int8,
     read_meta,
     truncate_mrl,
@@ -479,6 +480,7 @@ def build_doc_index(
     parent_context_map: Optional[Mapping[str, Sequence[tuple[str, str]]]] = None,
     prev_doc_cache: Optional[Mapping[tuple[int, str, str, int], tuple[str, int, float, bytes]]] = None,
     processed_kinds: Optional[set[int]] = None,
+    bucket_window: int = 4096,
     resume: bool,
     progress_every: int,
 ) -> dict[str, int]:
@@ -528,11 +530,13 @@ def build_doc_index(
 
     def _flush_embeds(force: bool = False) -> None:
         nonlocal embedded_chunks
-        if not pending_embed_items or (not force and len(pending_embed_items) < batch_size):
+        min_window = 1 if force else max(batch_size, bucket_window)
+        if not pending_embed_items or len(pending_embed_items) < min_window:
             return
-        take = len(pending_embed_items) if force else (len(pending_embed_items) // batch_size) * batch_size
-        batch_items = pending_embed_items[:take]
-        del pending_embed_items[:take]
+        # Global length-sort across the window before embedding so short sections
+        # never get padded to 2,048 tokens by one long outlier (huge win on T4/L4/TPU).
+        batch_items = sorted(pending_embed_items, key=lambda item: len(item[1]))
+        pending_embed_items.clear()
         texts = [item[1] for item in batch_items]
         vectors = embedder.embed_texts(texts, batch_size=batch_size)
         inserts = []
@@ -670,6 +674,7 @@ def build_topic_index(
     max_seq_len: int,
     doc_prefix_mode: str,
     prev_topic_cache: Optional[Mapping[str, tuple[str, int, float, bytes]]] = None,
+    bucket_window: int = 2048,
     resume: bool,
     progress_every: int,
 ) -> dict[str, int]:
@@ -714,11 +719,11 @@ def build_topic_index(
 
     def _flush_embeds(force: bool = False) -> None:
         nonlocal embedded_topics
-        if not pending_embed or (not force and len(pending_embed) < batch_size):
+        min_window = 1 if force else max(batch_size, bucket_window)
+        if not pending_embed or len(pending_embed) < min_window:
             return
-        take = len(pending_embed) if force else (len(pending_embed) // batch_size) * batch_size
-        batch_items = pending_embed[:take]
-        del pending_embed[:take]
+        batch_items = sorted(pending_embed, key=lambda x: len(x[4]))
+        pending_embed.clear()
         vectors = embedder.embed_texts([x[4] for x in batch_items], batch_size=batch_size)
         vectors = truncate_mrl(vectors, topic_dim)
         inserts = []
@@ -913,7 +918,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="litert",
         help="Inference backend (use 'torch' on Colab/CUDA GPU)",
     )
-    parser.add_argument("--device", type=str, default="cuda", help="PyTorch device (cuda/cpu/mps)")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cuda",
+        help="PyTorch device: cuda, cpu, mps, or tpu (Colab v5e-1 via torch_xla)",
+    )
+    parser.add_argument(
+        "--static-buckets",
+        type=str,
+        default="",
+        help="Optional comma-separated static pad buckets (e.g. '256,512,1024,2048'). Auto-enabled on --device tpu.",
+    )
+    parser.add_argument(
+        "--bucket-window",
+        type=int,
+        default=4096,
+        help="Accumulate this many items before length-sorting into batches (reduces padding waste dramatically)",
+    )
     parser.add_argument(
         "--dtype",
         type=str,
@@ -1078,6 +1100,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush=True,
         )
 
+        static_buckets = parse_static_buckets(args.static_buckets, max_seq_len=args.max_seq_len)
+
         # Lazy-instantiate embedder so an incremental run with 0 changes avoids even loading the GPU model.
         class _LazyEmbedder:
             def __init__(self) -> None:
@@ -1092,6 +1116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         dtype=args.dtype,
                         threads=args.threads,
                         max_seq_len=args.max_seq_len,
+                        static_buckets=static_buckets,
                         model_path=args.model_path,
                         hf_model_id=args.hf_model_id,
                         onnx_dir=args.onnx_dir,
@@ -1120,6 +1145,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 parent_context_map=parent_context_map,
                 prev_doc_cache=prev_doc_cache,
                 processed_kinds=set(doc_kinds),
+                bucket_window=args.bucket_window,
                 resume=args.resume,
                 progress_every=args.progress_every,
             )
@@ -1134,6 +1160,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_seq_len=args.max_seq_len,
                 doc_prefix_mode=args.doc_prefix_mode,
                 prev_topic_cache=prev_topic_cache,
+                bucket_window=min(args.bucket_window, 2048),
                 resume=args.resume,
                 progress_every=args.progress_every,
             )

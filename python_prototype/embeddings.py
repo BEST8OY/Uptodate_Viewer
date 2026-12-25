@@ -517,26 +517,55 @@ def dequantize_int8(raw: bytes, scale: float, dim: int) -> np.ndarray:
 def resolve_torch_dtype(torch_mod: Any, *, device: str, requested: Optional[str] = None) -> str:
     """Select a safe dtype for EmbeddingGemma 2 (never ``float16``)."""
     req = (requested or "auto").lower().strip()
+    dev = device.lower().strip()
     if req in ("fp16", "float16", "half"):
         raise ValueError(
             "float16 is forbidden for EmbeddingGemma 2 (causes NaN / degraded embeddings). "
-            "Use 'float32' on T4 or 'bfloat16' on L4/A100."
+            "Use 'float32' on T4 or 'bfloat16' on L4/A100/TPU v5e-1."
         )
     if req != "auto":
         if req not in ("float32", "bfloat16"):
             raise ValueError(f"Unsupported torch dtype {requested!r}; expected auto/float32/bfloat16")
         return req
-    if device.startswith("cuda") and torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported():
+    if dev in ("tpu", "xla"):
+        return "bfloat16"
+    if dev.startswith("cuda") and torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported():
         return "bfloat16"
     return "float32"
 
 
+def parse_static_buckets(raw: Optional[str], *, max_seq_len: int) -> tuple[int, ...]:
+    """Parse comma-separated static padding bucket lengths clamped to ``max_seq_len``."""
+    if not raw:
+        return ()
+    buckets = sorted({
+        min(max_seq_len, int(part.strip()))
+        for part in raw.split(",")
+        if part.strip() and int(part.strip()) > 0
+    })
+    if buckets and buckets[-1] < max_seq_len:
+        buckets.append(max_seq_len)
+    return tuple(buckets)
+
+
+def pick_static_bucket(seq_len: int, buckets: Sequence[int], *, max_seq_len: int) -> int:
+    """Return the smallest fixed bucket length >= ``seq_len`` (else ``max_seq_len``)."""
+    for bucket in buckets:
+        if seq_len <= bucket:
+            return int(bucket)
+    return int(max_seq_len)
+
+
 class TorchEmbedder:
-    """PyTorch / sentence-transformers backend for Colab/workstation GPU builds.
+    """PyTorch / sentence-transformers backend for CUDA, CPU, MPS, or TPU v5e-1.
 
     Loads ``google/embeddinggemma-2`` text-only (``vision_config=None``,
     ``audio_config=None``) and explicitly disables ``prompt_name`` so our manual
     task/document prefixes are never double-prefixed.
+
+    When ``device="tpu"`` (or ``"xla"``), uses ``torch_xla`` with ``bfloat16``
+    and fixed static shape buckets (both sequence length and batch size) to
+    prevent XLA graph recompilation stalls.
     """
 
     name = "torch"
@@ -549,6 +578,7 @@ class TorchEmbedder:
         device: str = "cuda",
         dtype: Optional[str] = "auto",
         max_seq_len: int = 2048,
+        static_buckets: Sequence[int] = (),
     ) -> None:
         try:
             import torch
@@ -559,19 +589,102 @@ class TorchEmbedder:
                 "Install with: pip install 'transformers>=5.19.0' 'sentence-transformers>=6.1.0' accelerate"
             ) from exc
 
-        dtype_name = resolve_torch_dtype(torch, device=device, requested=dtype)
+        dev_lower = device.lower().strip()
+        self._is_xla = dev_lower in ("tpu", "xla")
+        self._torch = torch
+        self._xm = None
+        if self._is_xla:
+            try:
+                import torch_xla
+                import torch_xla.core.xla_model as xm
+            except ImportError as exc:  # pragma: no cover - optional Colab TPU dependency
+                raise RuntimeError(
+                    "torch_xla is required for --device tpu. Use a Colab TPU v5e-1 runtime "
+                    "and avoid upgrading torch when installing transformers/sentence-transformers."
+                ) from exc
+            self._xm = xm
+            runtime_device = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
+            default_buckets = parse_static_buckets("256,512,1024,2048", max_seq_len=max_seq_len)
+            self.static_buckets = tuple(static_buckets) if static_buckets else default_buckets
+        else:
+            runtime_device = device
+            self.static_buckets = tuple(static_buckets)
+
+        dtype_name = resolve_torch_dtype(torch, device=dev_lower, requested=dtype)
         torch_dtype = torch.bfloat16 if dtype_name == "bfloat16" else torch.float32
         self.model_id = model_id
-        self.device = device
+        self.device = str(runtime_device)
+        self.device_label = dev_lower
         self.dtype_name = dtype_name
         self.max_seq_len = max_seq_len
+        self._runtime_device = runtime_device
         self._model = SentenceTransformer(
             model_id,
-            device=device,
+            device=str(runtime_device) if not self._is_xla else "cpu",
             model_kwargs={"dtype": torch_dtype},
             config_kwargs={"vision_config": None, "audio_config": None},
         )
         self._model.max_seq_length = max_seq_len
+        if self._is_xla:
+            self._model.to(runtime_device)
+            self._model.eval()
+            if self._xm is not None:
+                self._xm.mark_step()
+
+    def _embed_with_static_buckets(self, cleaned: Sequence[str], *, batch_size: int) -> np.ndarray:
+        torch = self._torch
+        tokenizer = self._model.tokenizer
+        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+        # Tokenize once on CPU without padding, then group by exact static bucket length.
+        encoded = tokenizer(
+            list(cleaned),
+            truncation=True,
+            max_length=self.max_seq_len,
+            padding=False,
+            add_special_tokens=True,
+            return_attention_mask=False,
+        )
+        ids_list = encoded["input_ids"]
+        buckets: dict[int, list[int]] = {}
+        for idx, ids in enumerate(ids_list):
+            b = pick_static_bucket(len(ids), self.static_buckets, max_seq_len=self.max_seq_len)
+            buckets.setdefault(b, []).append(idx)
+
+        result = np.zeros((len(cleaned), NATIVE_DIM), dtype=np.float32)
+        with torch.no_grad():
+            for bucket_len in sorted(buckets):
+                indices = buckets[bucket_len]
+                # Auto-cap batch size on very long static buckets to avoid 16 GB HBM/VRAM OOM.
+                eff_bs = batch_size
+                if bucket_len >= 2048:
+                    eff_bs = min(eff_bs, 16)
+                elif bucket_len >= 1024:
+                    eff_bs = min(eff_bs, 32)
+                for start in range(0, len(indices), eff_bs):
+                    slice_indices = indices[start : start + eff_bs]
+                    real_count = len(slice_indices)
+                    # Pad tail batch up to static eff_bs on XLA so batch dim stays constant too.
+                    padded_bs = eff_bs if self._is_xla else real_count
+                    input_ids = torch.full((padded_bs, bucket_len), pad_id, dtype=torch.long)
+                    attention_mask = torch.zeros((padded_bs, bucket_len), dtype=torch.long)
+                    for row_i, orig_idx in enumerate(slice_indices):
+                        toks = ids_list[orig_idx][:bucket_len]
+                        if toks:
+                            t_len = len(toks)
+                            input_ids[row_i, :t_len] = torch.tensor(toks, dtype=torch.long)
+                            attention_mask[row_i, :t_len] = 1
+                    features = {
+                        "input_ids": input_ids.to(self._runtime_device),
+                        "attention_mask": attention_mask.to(self._runtime_device),
+                    }
+                    out = self._model(features)["sentence_embedding"]
+                    if self._is_xla and self._xm is not None:
+                        self._xm.mark_step()
+                    vec_np = out[:real_count].detach().to(dtype=torch.float32, device="cpu").numpy()
+                    vec_np = normalize_matrix(vec_np)
+                    for row_i, orig_idx in enumerate(slice_indices):
+                        result[orig_idx] = vec_np[row_i]
+        return result
 
     def embed_texts(
         self,
@@ -582,6 +695,8 @@ class TorchEmbedder:
         if not texts:
             return np.zeros((0, NATIVE_DIM), dtype=np.float32)
         cleaned = [_trim_text(t) for t in texts]
+        if self.static_buckets:
+            return self._embed_with_static_buckets(cleaned, batch_size=batch_size)
         # Length-sort within the call to minimize padding waste on GPU.
         order = sorted(range(len(cleaned)), key=lambda idx: len(cleaned[idx]))
         sorted_texts = [cleaned[i] for i in order]
@@ -789,6 +904,7 @@ def create_embedder(
     dtype: Optional[str] = "auto",
     threads: int = 8,
     max_seq_len: int = 512,
+    static_buckets: Sequence[int] = (),
     model_path: Optional[Path | str] = None,
     hf_model_id: str = HF_TORCH_MODEL_ID,
     onnx_dir: Optional[Path | str] = None,
@@ -801,6 +917,7 @@ def create_embedder(
             device=device,
             dtype=dtype,
             max_seq_len=max_seq_len,
+            static_buckets=static_buckets,
         )
     if runtime == "litert":
         return LiteRtEmbedder(

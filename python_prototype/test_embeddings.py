@@ -263,6 +263,16 @@ class TestMatryoshkaQuantizationAndDtype:
             embeddings.resolve_torch_dtype(_FakeTorch(True), device="cuda", requested="float16")
         assert embeddings.resolve_torch_dtype(_FakeTorch(False), device="cuda", requested="auto") == "float32"
         assert embeddings.resolve_torch_dtype(_FakeTorch(True), device="cuda", requested="auto") == "bfloat16"
+        assert embeddings.resolve_torch_dtype(_FakeTorch(False), device="tpu", requested="auto") == "bfloat16"
+
+    def test_static_bucket_parsing_and_selection(self):
+        buckets = embeddings.parse_static_buckets("256, 512, 1024", max_seq_len=2048)
+        assert buckets == (256, 512, 1024, 2048)
+        assert embeddings.pick_static_bucket(120, buckets, max_seq_len=2048) == 256
+        assert embeddings.pick_static_bucket(256, buckets, max_seq_len=2048) == 256
+        assert embeddings.pick_static_bucket(257, buckets, max_seq_len=2048) == 512
+        assert embeddings.pick_static_bucket(3000, buckets, max_seq_len=2048) == 2048
+        assert embeddings.parse_static_buckets("", max_seq_len=2048) == ()
 
 
 class TestSchemaBuilderIncrementalAndVerifier:
