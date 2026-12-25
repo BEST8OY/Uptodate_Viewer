@@ -605,6 +605,9 @@ class LocalHybridRetriever:
                 headings=["" for _ in topic_rows],
                 dim=t_dim,
             )
+            self._topic_title_by_id: dict[str, str] = {
+                str(r[0]): str(r[1]) for r in topic_rows
+            }
             self._tables = _LoadedMatrix(
                 matrix=tbl_mat,
                 ids=[str(r[0]) for r in table_rows],
@@ -752,7 +755,7 @@ class LocalHybridRetriever:
                 score=score,
                 topic_id=eid,
                 section_id=sid or None,
-                title=str(rows[idx][2]),
+                title=str(rows[idx][2]) or self._topic_title_by_id.get(eid, ""),
                 heading=str(rows[idx][3]),
                 kind=KIND_SECTION,
             )

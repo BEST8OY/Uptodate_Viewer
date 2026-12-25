@@ -20,7 +20,7 @@ import kotlinx.serialization.json.jsonPrimitive
  *   + `intent_prototypes` 768-d) is loaded lazily into compact flat packed `ByteArray`
  *   int8 matrices (~15 MB total RAM for the full 22.5k-topic / 10.5k-doc corpus).
  * - **Tier 2** (`kind = 1` sections, ~457k chunks at 256-d) stays on disk and is
- *   queried scoped by `entity_id` via `idx_doc_embeddings_entity_kind` (< 2 ms).
+ *   queried scoped by `entity_id` via `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)` (< 2 ms).
  * - **UI-only media** (`kind = 4` `graphic_algorithm`, ~2.6k chunks at 256-d, ~0.66 MB)
  *   is lazily loaded only when [searchUiMedia] is invoked — never exposed to AI tools.
  *
@@ -151,7 +151,7 @@ class EmbeddingDao(
 
     /**
      * Rank **Tier 2** `kind = 1` sections scoped strictly to [topicIds] via
-     * `idx_doc_embeddings_entity_kind`, max-pooled across `chunk_idx`.
+     * `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)`, max-pooled across `chunk_idx`.
      */
     fun searchSectionsForTopics(
         topicIds: Collection<String>,
@@ -165,6 +165,7 @@ class EmbeddingDao(
         val secDim = status.dimByKind[KIND_SECTION.toString()] ?: 256
         if (queryVec.size < secDim) return emptyList()
         val q = if (queryVec.size == secDim) queryVec else VectorMath.truncateMrl(queryVec, secDim)
+        val topicTitlesById = ensureTier1Loaded()?.topics?.titlesById
 
         val uniqueTopics = topicIds.filter { it.isNotBlank() }.distinct()
         if (uniqueTopics.isEmpty()) return emptyList()
@@ -188,7 +189,7 @@ class EmbeddingDao(
                 if (sectionId.isNotEmpty()) {
                     val chunkIdx = stmt.getLong(2).toInt()
                     val subtype = stmt.getText(3)
-                    val title = stmt.getText(4)
+                    val title = stmt.getText(4).ifBlank { topicTitlesById?.get(topicId).orEmpty() }
                     val heading = stmt.getText(5)
                     val dim = stmt.getLong(6).toInt()
                     val scale = stmt.getDouble(7).toFloat()
@@ -549,6 +550,10 @@ class EmbeddingDao(
         val count: Int,
         val dim: Int
     ) {
+        val titlesById: Map<String, String> = HashMap<String, String>(count).apply {
+            for (i in 0 until count) put(ids[i], titles[i])
+        }
+
         companion object {
             val EMPTY = PackedTopicMatrix(emptyArray(), emptyArray(), emptyArray(), FloatArray(0), ByteArray(0), 0, 0)
         }

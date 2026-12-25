@@ -288,7 +288,8 @@ class TestSchemaBuilderIncrementalAndVerifier:
         }
         assert {"embedding_meta", "doc_embeddings", "topic_embeddings", "intent_prototypes"} <= tables
         doc_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_embeddings)")}
-        assert {"doc_id", "chunk_idx", "content_hash", "dim", "scale", "vector"} <= doc_cols
+        assert {"kind", "entity_id", "section_id", "chunk_idx", "content_hash", "dim", "scale", "vector"} <= doc_cols
+        assert "doc_id" not in doc_cols
         topic_cols = {r[1] for r in conn.execute("PRAGMA table_info(topic_embeddings)")}
         assert {"topic_id", "topic_subtype", "content_hash", "dim", "scale", "vector"} <= topic_cols
 
@@ -411,12 +412,14 @@ class TestSchemaBuilderIncrementalAndVerifier:
             assert meta2["docs_pruned_this_run"] == "1"
             # Topic 10 changed (H2/H3 updated, H9 deleted -> topic 20 pruned).
             assert meta2["topics_pruned_this_run"] == "1"
-            # Confirm shifted doc_id 101 is stored properly.
+            # Confirm shifted fts_docs.id 101 reused cleanly under natural key (kind, entity_id, section_id, chunk_idx).
             row_101 = conn2.execute(
-                "SELECT entity_id, section_id, dim FROM doc_embeddings WHERE doc_id = 101"
+                "SELECT topic_title, dim FROM doc_embeddings WHERE kind = 1 AND entity_id = '10' AND section_id = 'H1'"
             ).fetchone()
-            assert row_101 == ("10", "H1", 256)
-            row_104 = conn2.execute("SELECT dim FROM doc_embeddings WHERE doc_id = 104").fetchone()
+            assert row_101 == ("", 256)
+            row_104 = conn2.execute(
+                "SELECT dim FROM doc_embeddings WHERE kind = 2 AND entity_id = '50'"
+            ).fetchone()
             assert row_104 == (768,)
         finally:
             conn2.close()
@@ -675,17 +678,17 @@ class TestHybridRetrieval:
             ("100", "medical_review", "Fiber therapy", "h1", 256, s256, q256),
         )
         conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (1, 0, 1, "100", "H1", "medical_review", "Fiber therapy", "Dosing", "h2", 256, s256, q256),
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "100", "H1", 0, "medical_review", "", "Dosing", "h2", 256, s256, q256),
         )
         conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (2, 0, 2, "52349", "", "graphic_table", "Fiber in foods", "", "h3", 768, s768, q768),
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (2, "52349", "", 0, "graphic_table", "Fiber in foods", "", "h3", 768, s768, q768),
         )
         # kind = 4 UI-only algorithm — MUST NOT leak into AI retrieval.
         conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (3, 0, 4, "999999", "", "graphic_algorithm", "SECRET UI ALGORITHM", "", "h4", 256, s256, q256),
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (4, "999999", "", 0, "graphic_algorithm", "SECRET UI ALGORITHM", "", "h4", 256, s256, q256),
         )
         conn.execute(
             "INSERT INTO intent_prototypes VALUES (?, ?, ?, ?, ?, ?)",
@@ -860,12 +863,12 @@ class TestHybridRetrieval:
             ("100", "medical_review", "Unrelated topic", "h1", 256, s256, q256),
         )
         conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (1, 0, 1, "100", "H1", "medical_review", "Unrelated", "Body", "h2", 256, s256, q256),
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "100", "H1", 0, "medical_review", "", "Body", "h2", 256, s256, q256),
         )
         conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (2, 0, 2, "52349", "", "graphic_table", "Table", "", "h3", 768, s768, q768),
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (2, "52349", "", 0, "graphic_table", "Table", "", "h3", 768, s768, q768),
         )
         conn.commit()
         conn.close()

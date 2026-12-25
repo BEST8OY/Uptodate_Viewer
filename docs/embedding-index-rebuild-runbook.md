@@ -4,25 +4,29 @@ Whenever `clinref_fts5.db` is updated, rebuild the optional offline vector index
 
 1. **Upload inputs** as a private Kaggle dataset:
    - Updated `clinref_fts5.db.gz`
-   - Previous `clinref_embeddings.db` *(optional — enables incremental `--prev-index` reuse via `content_hash`)*
+   - **Re-zipped `python_prototype/`** (`clinref_m2.zip`) — required so Kaggle uses the cleaned natural-key schema v1 (no `doc_id`, single `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)`, blank `topic_title` on `kind = 1`, `2` `intent_prototypes`).
+   - Previous `clinref_embeddings.db` *(optional — enables incremental `--prev-index` reuse via `content_hash`, matched on natural key `(kind, entity_id, section_id, chunk_idx)` even when `fts_docs.id` shifts across UpToDate updates)*
    - Local `python_prototype/embedding_phase0/golden_vectors.json` *(optional — enables automated parity check)*
 2. **Run `python_prototype/build_embeddings_kaggle.ipynb`:**
    - Accelerator: **`GPU T4 x2`**, Internet: **On**, `MODE = "t4x2"`.
    - Builds mixed-dim MRL schema v1 (`max_seq_len = 2048`, `doc_prefix_mode = 'v1_plain'`):
-     - `22,454` topics (`256-d`)
+     - `22,454` topics (`256-d`, carries `title` + `content_hash`)
      - `~10,166` parent-enriched tables (`768-d`) + `365` calculators (`768-d`)
-     - `~446,430` non-stub sections (`256-d`, `14,168` empty stubs excluded)
+     - `~456,887` non-stub sections (`256-d`, `topic_title = ''`, `heading` preserved for breadcrumb subsumption)
      - `~2,581` UI-only `graphic_algorithm` rows (`256-d`, never exposed to AI tools)
-     - `6` `intent_prototypes` (`768-d`)
+     - `2` active `intent_prototypes` (`drug_monograph`, `table_criteria`, `768-d`)
+     - Single clustered `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)` (no `doc_id`, no secondary indexes); `content_hash` retained for incremental UpToDate updates.
      - Pathways (`utdpathways.db`) explicitly excluded.
    - **Never use `float16`** (EmbeddingGemma 2 uses `float32` on T4 / `bfloat16` on L4/A100).
    - Full build takes ~5.5 hours on `T4 x2` (incremental rebuilds skip unchanged `content_hash` rows).
+   - **Post-download (optional, ~2s):** Kaggle emits the 2 `intent_prototypes` in PyTorch `float32`; re-embed those 2 rows locally with `litert-lm` so runtime cosine thresholds (`drugMonograph=0.67`, `tableCriteria=0.68`) match exactly, and set `embedding_meta.intent_prototypes_runtime = 'litert-lm'`.
 3. **Verify before deploying:**
    ```bash
    cd python_prototype
-   uv run python verify_embeddings.py --index ../clinref_embeddings.db
+   uv run python verify_embeddings.py verify --index ../clinref_embeddings.db
    ```
    Confirm `index_check.ok == true`, `errors == []`, `golden_parity.min_cosine >= 0.97`, and matching SHA-256 against the Kaggle manifest.
+   *(Note: if passing `--prev-index` from an older pre-cleanup DB that still has `doc_id`, `load_previous_index` reads only `(kind, entity_id, section_id, chunk_idx, content_hash, dim, scale, vector)` so it remains forward-compatible automatically!)*
 4. **Install locally / on device:**
    - Place the verified file at **`clinref_embeddings.db`** in the app's database directory (alongside `clinref_fts5.db` and `unidex.en.sqlite`).
    - Place the LiteRT-LM bundle at `models/embeddinggemma-2-text-270m.litertlm` (Desktop) or `<filesDir>/models/embeddinggemma-2-text-270m.litertlm` (Android).

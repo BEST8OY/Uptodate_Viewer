@@ -83,6 +83,7 @@ PARENT_SUBTYPE_PRIORITY: dict[str, int] = {
 }
 
 # Precomputed zero-LLM classification prototypes (task: classification | query: ...).
+# Trimmed to the 2 prototypes actively consumed by runtime triage (`drug_monograph`, `table_criteria`).
 DEFAULT_INTENT_PROTOTYPES: tuple[tuple[str, str, str], ...] = (
     (
         "drug_monograph",
@@ -93,26 +94,6 @@ DEFAULT_INTENT_PROTOTYPES: tuple[tuple[str, str, str], ...] = (
         "table_criteria",
         "Reference table / criteria",
         "reference table, comparison chart, dosing table, diagnostic criteria, staging, or clinical severity score point values",
-    ),
-    (
-        "pediatric",
-        "Pediatric population",
-        "infants, neonates, children, adolescents, pediatric dosing, or childhood medical management",
-    ),
-    (
-        "pregnancy_lactation",
-        "Pregnancy / lactation",
-        "pregnant patients, prenatal care, obstetrics, postpartum, lactation, breastfeeding, or teratogenic safety",
-    ),
-    (
-        "diagnostic_workup",
-        "Diagnosis / workup",
-        "clinical presentation, differential diagnosis, laboratory testing, imaging, diagnostic criteria, or initial evaluation",
-    ),
-    (
-        "management",
-        "Treatment / management",
-        "first-line therapy, initial treatment, pharmacologic and nonpharmacologic management, or follow-up guidelines",
     ),
 )
 
@@ -1044,26 +1025,19 @@ CREATE TABLE IF NOT EXISTS embedding_meta (
 );
 
 CREATE TABLE IF NOT EXISTS doc_embeddings (
-    doc_id INTEGER NOT NULL,
-    chunk_idx INTEGER NOT NULL DEFAULT 0,
     kind INTEGER NOT NULL,
     entity_id TEXT NOT NULL,
-    section_id TEXT,
+    section_id TEXT NOT NULL DEFAULT '',
+    chunk_idx INTEGER NOT NULL DEFAULT 0,
     topic_subtype TEXT NOT NULL,
-    topic_title TEXT NOT NULL,
+    topic_title TEXT NOT NULL DEFAULT '',
     heading TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     dim INTEGER NOT NULL,
     scale REAL NOT NULL,
     vector BLOB NOT NULL,
-    PRIMARY KEY (doc_id, chunk_idx)
+    PRIMARY KEY (kind, entity_id, section_id, chunk_idx)
 );
-
-CREATE INDEX IF NOT EXISTS idx_doc_embeddings_entity_kind
-    ON doc_embeddings(kind, entity_id);
-
-CREATE INDEX IF NOT EXISTS idx_doc_embeddings_natural
-    ON doc_embeddings(kind, entity_id, section_id, chunk_idx);
 
 CREATE TABLE IF NOT EXISTS topic_embeddings (
     topic_id TEXT PRIMARY KEY,

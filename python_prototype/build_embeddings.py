@@ -484,23 +484,37 @@ def build_doc_index(
     resume: bool,
     progress_every: int,
 ) -> dict[str, int]:
-    existing_doc_keys: set[tuple[int, int]] = set()
+    existing_doc_keys: set[tuple[int, str, str, int]] = set()
+    existing_chunk0: set[tuple[int, str, str]] = set()
     if resume:
-        existing_doc_keys = {
-            (int(r[0]), int(r[1]))
-            for r in conn.execute("SELECT doc_id, chunk_idx FROM doc_embeddings")
-        }
+        for k, eid, sid, cidx in conn.execute(
+            "SELECT kind, entity_id, section_id, chunk_idx FROM doc_embeddings"
+        ):
+            nat = doc_natural_key(k, eid, sid, cidx)
+            existing_doc_keys.add(nat)
+            if int(cidx) == 0:
+                existing_chunk0.add((int(k), str(eid), str(sid or "")))
 
-    # Skip scanning docs whose chunk 0 already exists when resuming.
-    existing_doc_ids = {doc_id for doc_id, chunk_idx in existing_doc_keys if chunk_idx == 0}
-    pending_ids = [doc_id for doc_id in doc_ids if doc_id not in existing_doc_ids]
+    # Skip scanning docs whose chunk 0 already exists when resuming (via natural key).
+    pending_ids: list[int] = list(doc_ids)
+    if existing_chunk0:
+        pending_ids = []
+        for start in range(0, len(doc_ids), 400):
+            batch = doc_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            for row_id, k, eid, sid in fts_conn.execute(
+                f"SELECT id, kind, entity_id, section_id FROM fts_docs WHERE id IN ({placeholders})",
+                batch,
+            ):
+                if (int(k), str(eid), str(sid or "")) not in existing_chunk0:
+                    pending_ids.append(int(row_id))
     total = len(pending_ids)
     if total == 0:
         print(f"[docs] nothing to process ({len(doc_ids)} already present)", flush=True)
         return {"embedded_chunks": 0, "reused_chunks": 0, "pruned_chunks": 0}
 
     print(
-        f"[docs] processing {total} docs ({len(existing_doc_ids)} already indexed, "
+        f"[docs] processing {total} docs ({len(existing_chunk0)} already indexed, "
         f"prev_cache={len(prev_doc_cache or {})})",
         flush=True,
     )
@@ -520,9 +534,9 @@ def build_doc_index(
             return
         conn.executemany(
             "INSERT OR REPLACE INTO doc_embeddings("
-            "doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, "
+            "kind, entity_id, section_id, chunk_idx, topic_subtype, "
             "topic_title, heading, content_hash, dim, scale, vector) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             pending_copy_rows,
         )
         conn.commit()
@@ -546,9 +560,9 @@ def build_doc_index(
             inserts.append((*meta_cols, int(target_dim), float(scale), raw))
         conn.executemany(
             "INSERT OR REPLACE INTO doc_embeddings("
-            "doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, "
+            "kind, entity_id, section_id, chunk_idx, topic_subtype, "
             "topic_title, heading, content_hash, dim, scale, vector) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             inserts,
         )
         conn.commit()
@@ -558,12 +572,13 @@ def build_doc_index(
         chunk_ids = pending_ids[start : start + 200]
         rows = _fetch_doc_rows(fts_conn, chunk_ids)
         for row in rows:
-            doc_id = int(row["id"])
             kind = int(row["kind"])
             entity_id = str(row["entity_id"])
-            section_id = row["section_id"]
+            section_id = str(row["section_id"] or "")
             topic_subtype = str(row["topic_subtype"])
-            topic_title = str(row["topic_title"])
+            # Embed full row (including real topic_title), then omit duplicate topic_title
+            # in SQLite for kind=1 (titles are already in RAM from topic_embeddings.title).
+            stored_topic_title = "" if kind == 1 else str(row["topic_title"])
             heading = str(row["heading"])
             target_dim = int(dims_by_kind[kind])
             parents = (parent_context_map or {}).get(entity_id) if kind == 2 else None
@@ -575,10 +590,10 @@ def build_doc_index(
                 max_chunks=DEFAULT_MAX_CHUNKS,
             )
             for chunk_idx, formatted_text in enumerate(texts):
-                if (doc_id, chunk_idx) in existing_doc_keys:
+                nat_key = doc_natural_key(kind, entity_id, section_id, chunk_idx)
+                if nat_key in existing_doc_keys:
                     continue
                 content_hash = compute_content_hash(formatted_text)
-                nat_key = doc_natural_key(kind, entity_id, section_id, chunk_idx)
                 cached = prev_doc_cache.get(nat_key) if prev_doc_cache is not None else None
                 if cached is not None:
                     seen_prev_keys.add(nat_key)
@@ -586,13 +601,12 @@ def build_doc_index(
                     if c_hash == content_hash and c_dim == target_dim:
                         pending_copy_rows.append(
                             (
-                                doc_id,
-                                chunk_idx,
                                 kind,
                                 entity_id,
                                 section_id,
+                                chunk_idx,
                                 topic_subtype,
-                                topic_title,
+                                stored_topic_title,
                                 heading,
                                 content_hash,
                                 c_dim,
@@ -605,13 +619,12 @@ def build_doc_index(
                 pending_embed_items.append(
                     (
                         (
-                            doc_id,
-                            chunk_idx,
                             kind,
                             entity_id,
                             section_id,
+                            chunk_idx,
                             topic_subtype,
-                            topic_title,
+                            stored_topic_title,
                             heading,
                             content_hash,
                         ),

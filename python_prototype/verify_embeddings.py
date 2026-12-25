@@ -211,20 +211,19 @@ def verify_index(
                     )
                     if meta.get("skip_empty_stubs") == "true" and stub_overlap > 0:
                         bad_stubs = 0
-                        sample_stub_ids = [
-                            int(r[0])
+                        sample_stubs = [
+                            (str(r[0]), str(r[1] or ""))
                             for r in fts_conn.execute(
-                                "SELECT id FROM fts_docs WHERE kind = 1 AND TRIM(body) = TRIM(heading) LIMIT 200"
+                                "SELECT entity_id, section_id FROM fts_docs WHERE kind = 1 AND TRIM(body) = TRIM(heading) LIMIT 200"
                             )
                         ]
-                        if sample_stub_ids:
-                            placeholders = ",".join("?" for _ in sample_stub_ids)
-                            bad_stubs = int(
-                                conn.execute(
-                                    f"SELECT COUNT(*) FROM doc_embeddings WHERE doc_id IN ({placeholders})",
-                                    sample_stub_ids,
-                                ).fetchone()[0]
-                            )
+                        for eid, sid in sample_stubs:
+                            hit = conn.execute(
+                                "SELECT 1 FROM doc_embeddings WHERE kind = 1 AND entity_id = ? AND section_id = ? LIMIT 1",
+                                (eid, sid),
+                            ).fetchone()
+                            if hit is not None:
+                                bad_stubs += 1
                         if bad_stubs:
                             errors.append(f"{bad_stubs} sampled empty heading stubs unexpectedly indexed")
                 finally:
@@ -353,15 +352,15 @@ def merge_shards(
                                 f"(reference={ref_meta[key]!r}, shard={shard_meta[key]!r})"
                             )
                 doc_rows = shard_conn.execute(
-                    "SELECT doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, "
+                    "SELECT kind, entity_id, section_id, chunk_idx, topic_subtype, "
                     "topic_title, heading, content_hash, dim, scale, vector FROM doc_embeddings"
                 ).fetchall()
                 if doc_rows:
                     out_conn.executemany(
                         "INSERT OR REPLACE INTO doc_embeddings("
-                        "doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, "
+                        "kind, entity_id, section_id, chunk_idx, topic_subtype, "
                         "topic_title, heading, content_hash, dim, scale, vector) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         doc_rows,
                     )
                 topic_rows = shard_conn.execute(
@@ -389,14 +388,17 @@ def merge_shards(
                 shard_conn.close()
 
         total_docs = int(out_conn.execute("SELECT COUNT(*) FROM doc_embeddings").fetchone()[0])
+        total_sec = int(out_conn.execute("SELECT COUNT(*) FROM doc_embeddings WHERE kind = 1").fetchone()[0])
         total_topics = int(out_conn.execute("SELECT COUNT(*) FROM topic_embeddings").fetchone()[0])
         total_intents = int(out_conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+        eff_tier = "full" if total_sec > 0 else "core"
         write_meta(
             out_conn,
             {
                 "built_at": datetime.now(timezone.utc).isoformat(),
                 "docs_embedded": total_docs,
                 "topics_embedded": total_topics,
+                "tier": eff_tier,
                 "shard": "",
                 "merged_shards": len(shard_paths),
             },

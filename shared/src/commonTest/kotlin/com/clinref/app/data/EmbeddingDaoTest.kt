@@ -40,19 +40,18 @@ class EmbeddingDaoTest {
         conn.useExecute(
             """
             CREATE TABLE doc_embeddings (
-                doc_id INTEGER NOT NULL,
-                chunk_idx INTEGER NOT NULL DEFAULT 0,
                 kind INTEGER NOT NULL,
                 entity_id TEXT NOT NULL,
-                section_id TEXT,
+                section_id TEXT NOT NULL DEFAULT '',
+                chunk_idx INTEGER NOT NULL DEFAULT 0,
                 topic_subtype TEXT NOT NULL,
-                topic_title TEXT NOT NULL,
+                topic_title TEXT NOT NULL DEFAULT '',
                 heading TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 scale REAL NOT NULL,
                 vector BLOB NOT NULL,
-                PRIMARY KEY (doc_id, chunk_idx)
+                PRIMARY KEY (kind, entity_id, section_id, chunk_idx)
             )
             """.trimIndent()
         )
@@ -99,9 +98,9 @@ class EmbeddingDaoTest {
         // Calculator vector (kind=3, dim=8)
         insertDoc(conn, 20, 0, 3, "16316", null, "calc_professional", "CURB-65", "", floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f))
 
-        // Tier 2 section vectors (kind=1, dim=4)
-        insertDoc(conn, 30, 0, 1, "16659", "H6761904", "medical_basics", "Taking medicines during pregnancy", "What can I take to treat constipation?", floatArrayOf(0.9f, 0.4358899f, 0f, 0f))
-        insertDoc(conn, 31, 0, 1, "16659", "H999", "medical_basics", "Taking medicines during pregnancy", "Unrelated section", floatArrayOf(0f, 0f, 1f, 0f))
+        // Tier 2 section vectors (kind=1, dim=4, blank topic_title resolved from topic_embeddings)
+        insertDoc(conn, 30, 0, 1, "16659", "H6761904", "medical_basics", "", "What can I take to treat constipation?", floatArrayOf(0.9f, 0.4358899f, 0f, 0f))
+        insertDoc(conn, 31, 0, 1, "16659", "H999", "medical_basics", "", "Unrelated section", floatArrayOf(0f, 0f, 1f, 0f))
 
         // UI-only graphic_algorithm (kind=4, dim=4)
         insertDoc(conn, 40, 0, 4, "50114", null, "graphic_algorithm", "Bacterial meningitis algorithm", "", floatArrayOf(0f, 0f, 0f, 1f))
@@ -156,19 +155,18 @@ class EmbeddingDaoTest {
         vec: FloatArray
     ) {
         val (blob, scale) = quantize(vec)
-        conn.useExecute("INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", bind = {
-            it.bindLong(1, docId)
-            it.bindLong(2, chunkIdx)
-            it.bindLong(3, kind)
-            it.bindText(4, entityId)
-            if (sectionId == null) it.bindNull(5) else it.bindText(5, sectionId)
-            it.bindText(6, subtype)
-            it.bindText(7, title)
-            it.bindText(8, heading)
-            it.bindText(9, "h_${docId}_$chunkIdx")
-            it.bindLong(10, vec.size.toLong())
-            it.bindDouble(11, scale.toDouble())
-            it.bindBlob(12, blob)
+        conn.useExecute("INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", bind = {
+            it.bindLong(1, kind)
+            it.bindText(2, entityId)
+            it.bindText(3, sectionId.orEmpty())
+            it.bindLong(4, chunkIdx)
+            it.bindText(5, subtype)
+            it.bindText(6, title)
+            it.bindText(7, heading)
+            it.bindText(8, "h_${docId}_$chunkIdx")
+            it.bindLong(9, vec.size.toLong())
+            it.bindDouble(10, scale.toDouble())
+            it.bindBlob(11, blob)
         })
     }
 

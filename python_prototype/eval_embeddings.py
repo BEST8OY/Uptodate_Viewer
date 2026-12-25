@@ -1806,8 +1806,8 @@ def _load_index(index_path: Path) -> dict[str, Any]:
         "SELECT topic_id, topic_subtype, title, dim, scale, vector FROM topic_embeddings ORDER BY topic_id"
     ).fetchall()
     doc_rows = conn.execute(
-        "SELECT doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, topic_title, "
-        "heading, dim, scale, vector FROM doc_embeddings ORDER BY doc_id, chunk_idx"
+        "SELECT kind, entity_id, section_id, chunk_idx, topic_subtype, topic_title, "
+        "heading, dim, scale, vector FROM doc_embeddings ORDER BY kind, entity_id, section_id, chunk_idx"
     ).fetchall()
 
     if not topic_rows:
@@ -1831,15 +1831,16 @@ def _load_index(index_path: Path) -> dict[str, Any]:
     doc_raw_vecs: dict[int, np.ndarray] = {}
     for idx, row in enumerate(doc_rows):
         dim = int(row["dim"])
+        eid = str(row["entity_id"])
+        raw_title = str(row["topic_title"])
         doc_meta.append(
             {
-                "doc_id": int(row["doc_id"]),
                 "chunk_idx": int(row["chunk_idx"]),
                 "kind": int(row["kind"]),
-                "entity_id": str(row["entity_id"]),
-                "section_id": row["section_id"],
+                "entity_id": eid,
+                "section_id": row["section_id"] or None,
                 "topic_subtype": str(row["topic_subtype"]),
-                "topic_title": str(row["topic_title"]),
+                "topic_title": raw_title or topic_titles.get(eid, ""),
                 "heading": str(row["heading"]),
                 "dim": dim,
             }
@@ -1857,7 +1858,6 @@ def _load_index(index_path: Path) -> dict[str, Any]:
     else:
         doc_vectors = np.zeros((0, index_dim), dtype=np.float32)
 
-    doc_id_to_idx = {m["doc_id"]: idx for idx, m in enumerate(doc_meta) if m["chunk_idx"] == 0}
     section_lookup: dict[tuple[str, str], int] = {}
     table_lookup: dict[str, int] = {}
     sections_by_topic: dict[str, list[int]] = {}
@@ -1885,7 +1885,6 @@ def _load_index(index_path: Path) -> dict[str, Any]:
         "topic_vectors": topic_vectors,
         "doc_meta": doc_meta,
         "doc_vectors": doc_vectors,
-        "doc_id_to_idx": doc_id_to_idx,
         "section_lookup": section_lookup,
         "table_lookup": table_lookup,
         "sections_by_topic": sections_by_topic,
@@ -2663,9 +2662,9 @@ def _load_full_index_mixed(index_path: Path) -> dict[str, Any]:
 
     def _load_kind(kind: int) -> tuple[list[dict[str, Any]], np.ndarray, int]:
         rows = conn.execute(
-            "SELECT doc_id, chunk_idx, entity_id, section_id, topic_subtype, topic_title, "
+            "SELECT chunk_idx, entity_id, section_id, topic_subtype, topic_title, "
             "heading, dim, scale, vector FROM doc_embeddings "
-            "WHERE kind = ? ORDER BY entity_id, chunk_idx",
+            "WHERE kind = ? ORDER BY entity_id, section_id, chunk_idx",
             (kind,),
         ).fetchall()
         if not rows:
@@ -2674,15 +2673,15 @@ def _load_full_index_mixed(index_path: Path) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         vecs: list[np.ndarray] = []
         for r in rows:
+            eid = str(r["entity_id"])
             items.append(
                 {
-                    "doc_id": int(r["doc_id"]),
                     "chunk_idx": int(r["chunk_idx"]),
                     "kind": kind,
-                    "entity_id": str(r["entity_id"]),
-                    "section_id": r["section_id"],
+                    "entity_id": eid,
+                    "section_id": r["section_id"] or None,
                     "topic_subtype": str(r["topic_subtype"]),
-                    "topic_title": str(r["topic_title"]),
+                    "topic_title": str(r["topic_title"]) or topic_titles.get(eid, ""),
                     "heading": str(r["heading"]),
                 }
             )
@@ -2792,7 +2791,7 @@ def _query_tier2_sections(
                     {
                         "entity_id": str(r["entity_id"]),
                         "section_id": str(r["section_id"] or ""),
-                        "topic_title": str(r["topic_title"]),
+                        "topic_title": str(r["topic_title"]) or topic_titles.get(str(r["entity_id"]), ""),
                         "heading": str(r["heading"]),
                     }
                     for r in rows
