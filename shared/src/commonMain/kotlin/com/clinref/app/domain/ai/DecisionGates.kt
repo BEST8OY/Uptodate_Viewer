@@ -1099,6 +1099,8 @@ object DecisionGates {
         toolJson: String,
         overview: TopicOverviewResponse,
         matchedSections: List<MatchedSectionHint> = emptyList(),
+        recommendedSectionIds: List<String> = emptyList(),
+        recommendedGraphicIds: List<String> = emptyList(),
         json: Json = AiJsonUtils.json
     ): String {
         if (overview.topicType.equals("calc", ignoreCase = true) || overview.sections.isEmpty()) {
@@ -1152,6 +1154,12 @@ object DecisionGates {
                 } else {
                     put(k, v)
                 }
+            }
+            if (recommendedSectionIds.isNotEmpty()) {
+                put("recommendedSectionIds", buildJsonArray { recommendedSectionIds.forEach { add(JsonPrimitive(it)) } })
+            }
+            if (recommendedGraphicIds.isNotEmpty()) {
+                put("recommendedGraphicIds", buildJsonArray { recommendedGraphicIds.forEach { add(JsonPrimitive(it)) } })
             }
         }
         return json.encodeToString(JsonObject.serializer(), updated)

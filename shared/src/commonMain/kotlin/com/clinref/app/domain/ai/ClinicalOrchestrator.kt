@@ -18,10 +18,16 @@ import com.clinref.app.data.MatchedTableHint
 import com.clinref.app.data.MedicalDatabaseTools
 import com.clinref.app.data.RERANK_SEARCH_POOL_SIZE
 import com.clinref.app.data.RERANK_SEARCH_RESULTS
+import com.clinref.app.data.SearchDao
 import com.clinref.app.data.SearchResultTopicItem
 import com.clinref.app.data.SearchTopicsResponse
 import com.clinref.app.data.TopicSectionsResponse
 import com.clinref.app.data.local.entity.MessageEntity
+import com.clinref.app.domain.embeddings.HybridSearchRanker
+import com.clinref.app.domain.embeddings.LexicalTopicCandidate
+import com.clinref.app.domain.embeddings.LocalHybridOutcome
+import com.clinref.app.domain.embeddings.LocalRetrievalTriage
+import com.clinref.app.domain.embeddings.SemanticRetrievalService
 import com.clinref.shared.platform.PlatformLogger as Log
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -48,7 +54,8 @@ import kotlinx.serialization.json.put
  */
 class ClinicalOrchestrator(
     private val medicalDatabaseTools: MedicalDatabaseTools,
-    private val secureLogger: SecureLogger? = null
+    private val secureLogger: SecureLogger? = null,
+    private val semanticRetrievalService: SemanticRetrievalService? = null
 ) {
     companion object {
         private const val TAG = "ClinicalOrchestrator"
@@ -259,24 +266,45 @@ class ClinicalOrchestrator(
         val maxRetrievalRounds = if (rerankActive) MAX_RERANK_RETRIEVAL_ROUNDS else MAX_RETRIEVAL_ROUNDS
         val prefetchBudget = rerankConfig?.let { TurnPrefetchBudget(it) }
         val toolDescriptors = medicalDatabaseTools.asToolList().map { it.descriptor }
+        val turnToolCache = TurnToolCache()
+        var pendingDrugMonograph = false
+        var pendingTableData = false
+        var pendingAdditionalSource = false
+        val pendingRelatedTopicIds = mutableSetOf<String>()
+        val inspectedTopicIdsThisTurn = mutableSetOf<String>()
+
+        // Pre-run local hybrid search + auto-prefetch BEFORE Stage 1 Call #1 (OFF mode only).
+        // Cuts typical single-intent turns from 3 -> 2 LLM calls while keeping Stage 1 as gap-filler.
+        val initialUserContent = if (!rerankActive && semanticRetrievalService?.isTier1Ready == true) {
+            val preRun = preRunLocalHybridPrefetch(
+                question = trimmedQuestion,
+                accumulator = accumulator,
+                cache = turnToolCache
+            )
+            if (preRun != null) {
+                inspectedTopicIdsThisTurn.addAll(preRun.inspectedTopicIds)
+                if (preRun.needsDrugMonograph) pendingDrugMonograph = true
+                if (preRun.needsTableData) pendingTableData = true
+                "$trimmedQuestion\n\n${preRun.manifest}"
+            } else {
+                trimmedQuestion
+            }
+        } else {
+            trimmedQuestion
+        }
+
         var currentRetrievalPrompt = buildInitialRetrievalPrompt(
-            question = trimmedQuestion,
+            question = initialUserContent,
             patientProfile = patientProfile,
             chatHistory = chatHistory,
             providerParams = providerParams,
             isAnthropic = isAnthropic,
             rerankActive = rerankActive
         )
-        val turnToolCache = TurnToolCache()
 
         var round = 0
         var emptyEvidenceRetries = 0
         val maxEmptyEvidenceRetries = 1
-        var pendingDrugMonograph = false
-        var pendingTableData = false
-        var pendingAdditionalSource = false
-        val pendingRelatedTopicIds = mutableSetOf<String>()
-        val inspectedTopicIdsThisTurn = mutableSetOf<String>()
 
         while (round < maxRetrievalRounds) {
             round++
@@ -649,7 +677,403 @@ class ClinicalOrchestrator(
         val matchedSectionsByTopic = java.util.concurrent.ConcurrentHashMap<String, MutableList<MatchedSectionHint>>()
         val matchedTablesByTopic = java.util.concurrent.ConcurrentHashMap<String, MutableList<MatchedTableHint>>()
         val searchQueryByTopic = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val queryEmbeddingByText = java.util.concurrent.ConcurrentHashMap<String, FloatArray>()
+        @kotlin.concurrent.Volatile
+        var lastTriage: LocalRetrievalTriage? = null
     }
+
+    private suspend fun getOrEmbedTurnQuery(
+        embedText: String,
+        cache: TurnToolCache
+    ): FloatArray? {
+        val service = semanticRetrievalService ?: return null
+        if (!service.isTier1Ready) return null
+        val key = embedText.trim().lowercase()
+        if (key.isEmpty()) return null
+        cache.queryEmbeddingByText[key]?.let { return it }
+        val vec = service.embedSearchVector768(embedText.trim()) ?: return null
+        cache.queryEmbeddingByText[key] = vec
+        return vec
+    }
+
+    private fun buildLocalPrefetchManifest(
+        candidateTopics: List<SearchResultTopicItem>,
+        prefetchedSections: List<PrefetchedSectionEntry>,
+        prefetchedTables: List<PrefetchedTableEntry>,
+        triage: LocalRetrievalTriage,
+        excerptChars: Int
+    ): String = buildString {
+        appendLine("<local_prefetch_manifest>")
+        appendLine("maxTopicSim=${"%.3f".format(triage.maxTopicSim)} lowConfidence=${triage.isLowConfidence} needsDrugMonograph=${triage.needsDrugMonograph} needsTableData=${triage.needsTableData && prefetchedTables.isEmpty()}")
+        if (candidateTopics.isNotEmpty()) {
+            appendLine("candidates:")
+            candidateTopics.take(8).forEach { appendLine("- ${it.id}: ${it.title}") }
+        }
+        if (prefetchedSections.isNotEmpty()) {
+            appendLine("prefetched_sections (already loaded for Stage 2 — do NOT re-fetch):")
+            prefetchedSections.forEach { sec ->
+                appendLine("- topicId=${sec.topicId} (${sec.topicTitle}) sectionId=${sec.sectionId} heading=${sec.heading}")
+                if (sec.excerpt.isNotBlank()) {
+                    appendLine("  excerpt: ${sec.excerpt.take(excerptChars).replace('\n', ' ')}")
+                }
+            }
+        }
+        if (prefetchedTables.isNotEmpty()) {
+            appendLine("prefetched_tables (already loaded for Stage 2 — do NOT re-fetch):")
+            prefetchedTables.forEach { tbl ->
+                appendLine("- graphicId=${tbl.graphicId} title=${tbl.title}")
+                if (tbl.excerpt.isNotBlank()) {
+                    appendLine("  excerpt: ${tbl.excerpt.take(excerptChars).replace('\n', ' ')}")
+                }
+            }
+        }
+        append("</local_prefetch_manifest>")
+    }
+
+    private data class PrefetchedSectionEntry(
+        val topicId: String,
+        val topicTitle: String,
+        val sectionId: String,
+        val heading: String,
+        val excerpt: String
+    )
+
+    private data class PrefetchedTableEntry(
+        val graphicId: String,
+        val title: String,
+        val excerpt: String
+    )
+
+    private data class PreRunLocalPrefetchResult(
+        val manifest: String,
+        val inspectedTopicIds: Set<String>,
+        val needsDrugMonograph: Boolean,
+        val needsTableData: Boolean
+    )
+
+    /**
+     * Extract per-section excerpts cleanly from [TopicSectionsResponse.markdown] so
+     * sections 2–4 are never clipped off by a single global `.take(450)`.
+     */
+    private fun extractSectionExcerpts(
+        markdown: String,
+        sectionIds: List<String>,
+        sectionTitles: Map<String, String>
+    ): Map<String, String> {
+        if (sectionIds.isEmpty() || markdown.isBlank()) return emptyMap()
+        if (sectionIds.size == 1) {
+            return mapOf(sectionIds.first() to markdown.trim())
+        }
+        val blocks = markdown.split(Regex("""(?m)^(?=###\s+)"""))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val out = LinkedHashMap<String, String>(sectionIds.size)
+        for (sid in sectionIds) {
+            val title = sectionTitles[sid]?.trim().orEmpty()
+            val matched = if (title.isNotEmpty()) {
+                blocks.firstOrNull { it.contains(title, ignoreCase = true) }
+            } else null
+            if (matched != null) {
+                out[sid] = matched
+            }
+        }
+        if (out.size < sectionIds.size) {
+            val used = out.values.toSet()
+            val remainingBlocks = blocks.filter { it !in used }
+            var cursor = 0
+            for (sid in sectionIds) {
+                if (sid !in out) {
+                    val fallback = remainingBlocks.getOrNull(cursor++) ?: markdown.trim()
+                    out[sid] = fallback
+                }
+            }
+        }
+        return out
+    }
+
+    private suspend fun preRunLocalHybridPrefetch(
+        question: String,
+        accumulator: TurnContextAccumulator,
+        cache: TurnToolCache
+    ): PreRunLocalPrefetchResult? {
+        val service = semanticRetrievalService ?: return null
+        if (!service.isTier1Ready || question.isBlank()) return null
+        val resp = try {
+            medicalDatabaseTools.searchTopics(question)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!resp.error.isNullOrBlank()) return null
+
+        val local = executeLocalHybridOffModeSearch(
+            query = question,
+            resp = resp,
+            accumulator = accumulator,
+            cache = cache
+        ) ?: return null
+
+        // Record every prefetched call directly into TurnContextAccumulator so Stage 2 sees it immediately.
+        local.deferredCalls.forEachIndexed { idx, (toolName, argsJson, resJson) ->
+            val callId = "local_prefetch_${idx}_${toolName}"
+            accumulator.onToolCallStarting(callId, argsJson)
+            accumulator.onToolCallCompleted(
+                toolCallId = callId,
+                toolName = toolName,
+                result = resJson,
+                success = true,
+                toolArgs = argsJson
+            )
+        }
+        // Cache the pre-run search result so Stage 1 doesn't re-run the exact same query.
+        val searchKey = normalizeSearchCacheKey(question)
+        if (searchKey.isNotBlank()) {
+            cache.searchCache[searchKey] = ToolExecutionOutcome(
+                resultJson = local.resultJson,
+                canonicalTool = "searchTopics",
+                didPrefetch = local.didPrefetch,
+                needsDrugMonograph = local.outcome.triage.needsDrugMonograph,
+                satisfiedDrugMonograph = local.satisfiedDrugMonograph,
+                needsTableData = local.outcome.triage.needsTableData && !local.hasFetchedTable,
+                satisfiedTableData = local.hasFetchedTable,
+                inspectedTopicIds = local.inspectedTopicIds,
+                hasError = false,
+                isEmptyResult = local.isEmptyResult,
+                isEvidenceProducer = local.didPrefetch
+            )
+        }
+        return PreRunLocalPrefetchResult(
+            manifest = local.manifest,
+            inspectedTopicIds = local.inspectedTopicIds,
+            needsDrugMonograph = local.outcome.triage.needsDrugMonograph && !local.satisfiedDrugMonograph,
+            needsTableData = local.outcome.triage.needsTableData && !local.hasFetchedTable
+        )
+    }
+
+    private suspend fun executeLocalHybridOffModeSearch(
+        query: String,
+        resp: SearchTopicsResponse,
+        accumulator: TurnContextAccumulator,
+        cache: TurnToolCache
+    ): LocalHybridOffResult? {
+        val service = semanticRetrievalService ?: return null
+        if (!service.isTier1Ready) return null
+
+        // Always embed the exact query string for this call (pre-run passes full question;
+        // parallel Stage 1 calls pass distinct entity queries — zero race, zero English regexes).
+        val queryVec = getOrEmbedTurnQuery(query, cache) ?: return null
+
+        val lexicalCandidates = resp.results.map { LexicalTopicCandidate(it.id, it.title) }
+        val matchType = SearchDao.SearchMatchType.entries.firstOrNull {
+            it.name.equals(resp.matchType, ignoreCase = true)
+        } ?: if (resp.results.isEmpty()) SearchDao.SearchMatchType.EMPTY else SearchDao.SearchMatchType.MULTI_TOKEN
+
+        val outcome = service.rerankTopicsAndSections(
+            lexical = lexicalCandidates,
+            matchType = matchType,
+            queryVec768 = queryVec
+        )
+        cache.lastTriage = outcome.triage
+
+        // Build fused results (fall back cleanly when lexical returned EMPTY and confidence passes advisory gate).
+        val titleById = resp.results.associateBy({ it.id }, { it.title })
+        val fusedItems = if (resp.results.isNotEmpty() || !outcome.triage.isLowConfidence) {
+            outcome.rankedTopicIds.take(DEFAULT_SEARCH_RESULTS).mapNotNull { tid ->
+                val title = titleById[tid]
+                    ?: outcome.topicHitsById[tid]?.title
+                    ?: medicalDatabaseTools.getTopicTitle(tid)
+                    ?: return@mapNotNull null
+                SearchResultTopicItem(id = tid, title = title)
+            }
+        } else {
+            emptyList()
+        }
+
+        // Merge semantic Tier-2 section hits into response hints (keeping M1 hits too).
+        val mergedSections = ArrayList<MatchedSectionHint>()
+        val seenSecs = HashSet<Pair<String, String>>()
+        for (sec in outcome.topSections) {
+            val sid = sec.sectionId ?: continue
+            if (seenSecs.add(sec.topicId to sid)) {
+                mergedSections.add(
+                    MatchedSectionHint(
+                        topicId = sec.topicId,
+                        topicTitle = sec.title,
+                        sectionId = sid,
+                        heading = sec.heading,
+                        snippet = ""
+                    )
+                )
+            }
+        }
+        for (sec in resp.matchedSections) {
+            if (seenSecs.add(sec.topicId to sec.sectionId)) {
+                mergedSections.add(sec)
+            }
+        }
+
+        // Merge M1 linked/AND tables FIRST, then semantic 768-d tables.
+        val m1TableIds = resp.matchedTables.map { it.graphicId }
+        val selectedTableIds = HybridSearchRanker.selectPrefetchTables(
+            m1MatchedTableIds = m1TableIds,
+            semanticTables = outcome.topTables,
+            needsTableData = outcome.triage.needsTableData,
+            config = service.config
+        )
+        val m1TableById = resp.matchedTables.associateBy { it.graphicId }
+        val semTableById = outcome.topTables.associateBy { it.id }
+        val mergedTables = ArrayList<MatchedTableHint>()
+        val seenTables = HashSet<String>()
+        for (gid in selectedTableIds) {
+            if (seenTables.add(gid)) {
+                val hint = m1TableById[gid] ?: semTableById[gid]?.let {
+                    MatchedTableHint(graphicId = gid, title = it.title, parentTopicId = null, parentTopicTitle = null, snippet = "")
+                }
+                if (hint != null) mergedTables.add(hint)
+            }
+        }
+        for (tbl in resp.matchedTables) {
+            if (seenTables.add(tbl.graphicId)) mergedTables.add(tbl)
+        }
+
+        recordFtsHintsForTopics(cache, mergedSections, mergedTables)
+
+        // Local auto-prefetch (zero DecisionClient call) when confidence clears advisory gate.
+        // Seeds sectionCache, graphicCache, inspectedTopicIds, and satisfiedDrugMonograph so Stage 1 never re-fetches!
+        val deferredCalls = mutableListOf<Triple<String, String, String>>()
+        val prefetchedSectionEntries = mutableListOf<PrefetchedSectionEntry>()
+        val prefetchedTableEntries = mutableListOf<PrefetchedTableEntry>()
+        val inspectedIds = mutableSetOf<String>()
+        var satisfiedDrug = false
+        var didPrefetchAny = false
+
+        if (!outcome.triage.isLowConfidence) {
+            val secGroups = outcome.topSections
+                .filter { !it.sectionId.isNullOrBlank() }
+                .groupBy { it.topicId }
+            for ((tid, hits) in secGroups) {
+                val normTid = normalizeTopicIdKey(tid)
+                val sids = hits.mapNotNull { it.sectionId }.distinct()
+                if (sids.isEmpty()) continue
+                val secCacheKey = sectionCacheKey(normTid, sids)
+                if (cache.sectionCache.containsKey(secCacheKey)) {
+                    inspectedIds.add(normTid)
+                    continue
+                }
+                val secResp = medicalDatabaseTools.getTopicSectionsText(tid, sids)
+                if (secResp.error.isNullOrBlank() && secResp.markdown.isNotBlank()) {
+                    val argsJson = json.encodeToString(
+                        buildJsonObject {
+                            put("topicId", JsonPrimitive(tid))
+                            put("sectionIds", buildJsonArray { sids.forEach { add(JsonPrimitive(it)) } })
+                        }
+                    )
+                    val encoded = json.encodeToString(secResp)
+                    deferredCalls.add(Triple("getTopicSectionsText", argsJson, encoded))
+                    cache.sectionCache[secCacheKey] = ToolExecutionOutcome(
+                        resultJson = encoded,
+                        canonicalTool = "getTopicSectionsText",
+                        didPrefetch = true,
+                        inspectedTopicIds = setOf(normTid),
+                        isEvidenceProducer = true
+                    )
+                    inspectedIds.add(normTid)
+                    if (hits.any { it.subtype.startsWith("drug_") }) {
+                        satisfiedDrug = true
+                    }
+                    val excerpts = extractSectionExcerpts(secResp.markdown, sids, secResp.sectionTitles)
+                    hits.distinctBy { it.sectionId }.forEach { h ->
+                        val sid = h.sectionId ?: return@forEach
+                        prefetchedSectionEntries.add(
+                            PrefetchedSectionEntry(
+                                topicId = tid,
+                                topicTitle = secResp.topicTitle.ifBlank { h.title },
+                                sectionId = sid,
+                                heading = secResp.sectionTitles[sid] ?: h.heading,
+                                excerpt = excerpts[sid].orEmpty()
+                            )
+                        )
+                    }
+                    didPrefetchAny = true
+                }
+            }
+            for (gid in selectedTableIds) {
+                if (cache.graphicCache.containsKey(gid)) continue
+                val gfxResp = medicalDatabaseTools.getGraphicContent(gid)
+                if (gfxResp.error.isNullOrBlank() && gfxResp.markdown.isNotBlank()) {
+                    val argsJson = json.encodeToString(
+                        buildJsonObject {
+                            put("graphicId", JsonPrimitive(gid))
+                        }
+                    )
+                    val encoded = json.encodeToString(gfxResp)
+                    deferredCalls.add(Triple("getGraphicContent", argsJson, encoded))
+                    cache.graphicCache[gid] = ToolExecutionOutcome(
+                        resultJson = encoded,
+                        canonicalTool = "getGraphicContent",
+                        didPrefetch = true,
+                        satisfiedTableData = true,
+                        isEvidenceProducer = true
+                    )
+                    prefetchedTableEntries.add(
+                        PrefetchedTableEntry(
+                            graphicId = gid,
+                            title = gfxResp.title,
+                            excerpt = gfxResp.markdown.trim()
+                        )
+                    )
+                    didPrefetchAny = true
+                }
+            }
+        }
+
+        val finalItems = fusedItems.ifEmpty { resp.results.take(DEFAULT_SEARCH_RESULTS) }
+        val updatedResp = resp.copy(
+            results = finalItems,
+            matchedSections = mergedSections.take(8),
+            matchedTables = mergedTables.take(6)
+        )
+        val manifest = buildLocalPrefetchManifest(
+            candidateTopics = finalItems,
+            prefetchedSections = prefetchedSectionEntries,
+            prefetchedTables = prefetchedTableEntries,
+            triage = outcome.triage,
+            excerptChars = service.config.previewExcerptCharsPerItem
+        )
+        val baseObj = json.parseToJsonElement(json.encodeToString(updatedResp)) as JsonObject
+        val enrichedObj = buildJsonObject {
+            baseObj.forEach { (k, v) -> put(k, v) }
+            put("autoPrefetched", JsonPrimitive(didPrefetchAny))
+            put("needsDrugMonograph", JsonPrimitive(outcome.triage.needsDrugMonograph && !satisfiedDrug))
+            put("needsTableData", JsonPrimitive(outcome.triage.needsTableData && prefetchedTableEntries.isEmpty()))
+            put("lowConfidence", JsonPrimitive(outcome.triage.isLowConfidence))
+            if (prefetchedSectionEntries.isNotEmpty() || prefetchedTableEntries.isNotEmpty()) {
+                put("prefetchedPreview", JsonPrimitive(manifest))
+            }
+        }
+        return LocalHybridOffResult(
+            resultJson = json.encodeToString(JsonObject.serializer(), enrichedObj),
+            manifest = manifest,
+            outcome = outcome,
+            deferredCalls = deferredCalls,
+            inspectedTopicIds = inspectedIds,
+            satisfiedDrugMonograph = satisfiedDrug,
+            didPrefetch = didPrefetchAny,
+            hasFetchedTable = prefetchedTableEntries.isNotEmpty(),
+            isEmptyResult = updatedResp.results.isEmpty()
+        )
+    }
+
+    private data class LocalHybridOffResult(
+        val resultJson: String,
+        val manifest: String,
+        val outcome: LocalHybridOutcome,
+        val deferredCalls: List<Triple<String, String, String>>,
+        val inspectedTopicIds: Set<String>,
+        val satisfiedDrugMonograph: Boolean,
+        val didPrefetch: Boolean,
+        val hasFetchedTable: Boolean,
+        val isEmptyResult: Boolean
+    )
 
     private fun normalizeTopicIdKey(rawTopicId: String): String =
         DecisionGates.normalizeTopicId(rawTopicId)
@@ -1009,15 +1433,37 @@ class ClinicalOrchestrator(
                             }
                         } else {
                             if (resp.error.isNullOrBlank()) {
-                                recordFtsHintsForTopics(cache, resp.matchedSections, resp.matchedTables)
-                            }
-                            json.encodeToString(
-                                if (resp.results.size > DEFAULT_SEARCH_RESULTS) {
-                                    resp.copy(results = resp.results.take(DEFAULT_SEARCH_RESULTS))
+                                val localHybrid = executeLocalHybridOffModeSearch(query, resp, accumulator, cache)
+                                if (localHybrid != null) {
+                                    deferredPrefetchCalls = localHybrid.deferredCalls
+                                    didPrefetch = localHybrid.didPrefetch
+                                    isEvidenceProducer = localHybrid.didPrefetch
+                                    isEmptyResult = localHybrid.isEmptyResult
+                                    inspectedTopicIds = localHybrid.inspectedTopicIds
+                                    satisfiedDrugMonograph = localHybrid.satisfiedDrugMonograph
+                                    needsDrugMonograph = localHybrid.outcome.triage.needsDrugMonograph && !localHybrid.satisfiedDrugMonograph
+                                    satisfiedTableData = localHybrid.hasFetchedTable
+                                    needsTableData = localHybrid.outcome.triage.needsTableData && !localHybrid.hasFetchedTable
+                                    localHybrid.resultJson
                                 } else {
-                                    resp
+                                    recordFtsHintsForTopics(cache, resp.matchedSections, resp.matchedTables)
+                                    json.encodeToString(
+                                        if (resp.results.size > DEFAULT_SEARCH_RESULTS) {
+                                            resp.copy(results = resp.results.take(DEFAULT_SEARCH_RESULTS))
+                                        } else {
+                                            resp
+                                        }
+                                    )
                                 }
-                            )
+                            } else {
+                                json.encodeToString(
+                                    if (resp.results.size > DEFAULT_SEARCH_RESULTS) {
+                                        resp.copy(results = resp.results.take(DEFAULT_SEARCH_RESULTS))
+                                    } else {
+                                        resp
+                                    }
+                                )
+                            }
                         }
                         if (resp.error.isNullOrBlank()) {
                             cache.searchCache[searchCacheKey] = ToolExecutionOutcome(
@@ -1105,10 +1551,20 @@ class ClinicalOrchestrator(
                             }
                             val offJson = if (resp.error.isNullOrBlank() && !isCalc) {
                                 val topicMatchedSections = resolveTopicMatchedSections(canonicalTopicId, accumulator, cache)
+                                val semanticRecSecIds = if (semanticRetrievalService?.isTier2Ready == true) {
+                                    val qVec = getOrEmbedTurnQuery(accumulator.question, cache)
+                                    if (qVec != null) {
+                                        semanticRetrievalService.rankSectionsInTopic(canonicalTopicId, qVec, limit = 6)
+                                            .mapNotNull { it.sectionId }
+                                    } else emptyList()
+                                } else {
+                                    emptyList()
+                                }
                                 DecisionGates.enrichOverviewForOffMode(
                                     toolJson = rawJson,
                                     overview = resp,
                                     matchedSections = topicMatchedSections,
+                                    recommendedSectionIds = semanticRecSecIds,
                                     json = json
                                 )
                             } else {

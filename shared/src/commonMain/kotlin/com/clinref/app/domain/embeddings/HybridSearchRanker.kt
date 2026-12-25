@@ -1,0 +1,231 @@
+package com.clinref.app.domain.embeddings
+
+import com.clinref.app.data.SearchDao
+
+/**
+ * Calibrated fusion weights and thresholds locked by the Milestone 3 full-corpus
+ * Decision Memo (`docs/embeddinggemma-m3-decision-memo.md`).
+ */
+data class HybridFusionConfig(
+    val wSem: Float = 1.0f,
+    val wLex: Float = 0.15f,
+    val pinExact: Boolean = true,
+    val pinCount: Int = 2,
+    val topicCandidatePool: Int = 80,
+    val lexicalPool: Int = 50,
+    val tier2ShortlistSize: Int = 30,
+    val tier2BlendWeight: Float = 0.25f,
+    val prefetchSectionK: Int = 4,
+    val prefetchTableK: Int = 2,
+    val prefetchTableMaxK: Int = 4,
+    val lowConfidenceThreshold: Float = 0.76f,
+    val previewExcerptCharsPerItem: Int = 250,
+    // Locked advisory intent thresholds (reusing cached EmbeddingTask.SEARCH 768-d vector).
+    val pregnancyThreshold: Float = 0.75f,
+    val pediatricThreshold: Float = 0.78f,
+    val drugMonographThreshold: Float = 0.75f,
+    val diagnosticWorkupThreshold: Float = 0.74f,
+    val managementThreshold: Float = 0.73f,
+    val tableCriteriaThreshold: Float = 0.75f
+)
+
+/** Candidate topic entry passed to [HybridSearchRanker.fuseTopics]. */
+data class LexicalTopicCandidate(
+    val id: String,
+    val title: String
+)
+
+/** Fused topic ranking plus confidence and diagnostics. */
+data class HybridTopicRanking(
+    val rankedIds: List<String>,
+    val scoresById: Map<String, Float>,
+    val maxSemanticSim: Float,
+    val topMargin: Float,
+    val isLowConfidence: Boolean
+)
+
+/**
+ * Language-agnostic vector & structural triage signals computed with zero hardcoded
+ * prose word lists. Stage 1 LLM always runs as the gap-filler/verifier, using these
+ * advisory signals to check for missing monographs, tables, or low-confidence recall.
+ */
+data class LocalRetrievalTriage(
+    val isLowConfidence: Boolean,
+    val needsDrugMonograph: Boolean,
+    val needsTableData: Boolean,
+    val isPediatric: Boolean,
+    val isPregnancyOrLactation: Boolean,
+    val maxTopicSim: Float,
+    val topMargin: Float,
+    val prefetchedSectionCount: Int
+)
+
+/**
+ * Pure Kotlin, deterministic hybrid search ranker combining lexical rankings with
+ * EmbeddingGemma 2 mixed-dim vector hits (`256-d` topics/sections, `768-d` tables/calcs).
+ */
+object HybridSearchRanker {
+    private val EXACT_MATCH_TYPES = setOf(
+        SearchDao.SearchMatchType.EXACT,
+        SearchDao.SearchMatchType.NORMALIZED
+    )
+
+    /**
+     * Calibrated linear+rank fusion locked in Milestone 3:
+     * `score = wSem * max(topicCos, calcCos) + wLex * (11 / (10 + lexRank))`.
+     */
+    fun fuseTopics(
+        lexical: List<LexicalTopicCandidate>,
+        semanticTopics: List<VectorHit>,
+        matchType: SearchDao.SearchMatchType,
+        semanticCalcs: List<VectorHit> = emptyList(),
+        config: HybridFusionConfig = HybridFusionConfig()
+    ): HybridTopicRanking {
+        val lexSlice = lexical.take(config.lexicalPool)
+        val semSlice = semanticTopics.take(config.topicCandidatePool)
+        val calcSlice = semanticCalcs.take(10)
+
+        val lexRank = HashMap<String, Int>(lexSlice.size)
+        lexSlice.forEachIndexed { idx, item ->
+            if (item.id.isNotBlank() && item.id !in lexRank) {
+                lexRank[item.id] = idx + 1
+            }
+        }
+
+        val semScoreById = HashMap<String, Float>(semSlice.size + calcSlice.size)
+        semSlice.forEach { hit ->
+            val prev = semScoreById[hit.topicId]
+            if (prev == null || hit.score > prev) semScoreById[hit.topicId] = hit.score
+        }
+        // Blend native 768-d calculator cosine when stronger than 256-d topic summary cosine.
+        calcSlice.forEach { hit ->
+            val prev = semScoreById[hit.id]
+            if (prev == null || hit.score > prev) semScoreById[hit.id] = hit.score
+        }
+
+        val sortedSem = semSlice.sortedByDescending { it.score }
+        val maxSem = sortedSem.firstOrNull()?.score ?: 0f
+        val secondSem = sortedSem.getOrNull(1)?.score ?: 0f
+        val margin = (maxSem - secondSem).coerceAtLeast(0f)
+
+        val pool = LinkedHashSet<String>(lexRank.size + semScoreById.size)
+        lexRank.keys.forEach(pool::add)
+        semScoreById.keys.forEach(pool::add)
+
+        val totalById = HashMap<String, Float>(pool.size)
+        for (id in pool) {
+            val sSem = semScoreById[id] ?: 0f
+            val rLex = lexRank[id]
+            val sLex = if (rLex != null) (11f / (10f + rLex)) else 0f
+            totalById[id] = config.wSem * sSem + config.wLex * sLex
+        }
+
+        var ranked = pool.sortedWith(
+            compareByDescending<String> { totalById[it] ?: 0f }.thenBy { it }
+        )
+
+        if (config.pinExact && matchType in EXACT_MATCH_TYPES && lexSlice.isNotEmpty()) {
+            val pinned = lexSlice.map { it.id }.filter { it.isNotBlank() }.distinct().take(config.pinCount)
+            val pinnedSet = pinned.toSet()
+            ranked = pinned + ranked.filter { it !in pinnedSet }
+        }
+
+        return HybridTopicRanking(
+            rankedIds = ranked,
+            scoresById = totalById,
+            maxSemanticSim = maxSem,
+            topMargin = margin,
+            isLowConfidence = maxSem < config.lowConfidenceThreshold
+        )
+    }
+
+    /**
+     * Rerank the top `tier2ShortlistSize` (default `30`, 100% M3 recall) topics using
+     * their best Tier 2 `kind = 1` section vector score, while preserving exact-match pins.
+     */
+    fun applyTier2SectionBoost(
+        tier1: HybridTopicRanking,
+        lexical: List<LexicalTopicCandidate>,
+        sectionHits: List<VectorHit>,
+        matchType: SearchDao.SearchMatchType,
+        config: HybridFusionConfig = HybridFusionConfig()
+    ): List<String> {
+        if (sectionHits.isEmpty() || tier1.rankedIds.isEmpty()) return tier1.rankedIds
+        val shortlist = tier1.rankedIds.take(config.tier2ShortlistSize)
+        val shortlistSet = shortlist.toSet()
+        val bestSecByTopic = HashMap<String, Float>()
+        sectionHits.forEach { hit ->
+            if (hit.topicId in shortlistSet) {
+                val prev = bestSecByTopic[hit.topicId]
+                if (prev == null || hit.score > prev) bestSecByTopic[hit.topicId] = hit.score
+            }
+        }
+        if (bestSecByTopic.isEmpty()) return tier1.rankedIds
+
+        val lexRank = HashMap<String, Int>()
+        lexical.take(config.lexicalPool).forEachIndexed { idx, item ->
+            if (item.id !in lexRank) lexRank[item.id] = idx + 1
+        }
+        val baseScore = tier1.scoresById
+        val reranked = shortlist.sortedWith(
+            compareByDescending<String> { id ->
+                val t1 = baseScore[id] ?: 0f
+                val sec = bestSecByTopic[id] ?: return@compareByDescending t1
+                val sLex = lexRank[id]?.let { 11f / (10f + it) } ?: 0f
+                val approxTopicSem = (t1 - config.wLex * sLex) / config.wSem.coerceAtLeast(1e-4f)
+                val blendedSem = (1f - config.tier2BlendWeight) * approxTopicSem + config.tier2BlendWeight * sec
+                config.wSem * blendedSem + config.wLex * sLex
+            }.thenBy { it }
+        )
+        val finalShortlist = if (config.pinExact && matchType in EXACT_MATCH_TYPES && lexical.isNotEmpty()) {
+            val pinned = lexical.map { it.id }.filter { it.isNotBlank() }.distinct().take(config.pinCount)
+            val pinnedSet = pinned.toSet()
+            pinned + reranked.filter { it !in pinnedSet }
+        } else {
+            reranked
+        }
+        val seen = finalShortlist.toSet()
+        return finalShortlist + tier1.rankedIds.filter { it !in seen }
+    }
+
+    /**
+     * Merge lexical/linked `(table N)` graphic IDs ahead of semantic `768-d` table hits.
+     *
+     * Locked M3 finding: M1 linked tables (e.g., `52349` for constipation in pregnancy) MUST
+     * precede pure semantic candidates in the prefetch slot.
+     */
+    fun selectPrefetchTables(
+        m1MatchedTableIds: List<String>,
+        semanticTables: List<VectorHit>,
+        needsTableData: Boolean,
+        config: HybridFusionConfig = HybridFusionConfig()
+    ): List<String> {
+        val cap = if (needsTableData) config.prefetchTableMaxK else config.prefetchTableK
+        if (cap <= 0) return emptyList()
+        val out = LinkedHashSet<String>(cap)
+        m1MatchedTableIds.forEach { gid ->
+            if (gid.isNotBlank() && out.size < cap) out.add(gid)
+        }
+        semanticTables.forEach { hit ->
+            if (hit.id.isNotBlank() && out.size < cap) out.add(hit.id)
+        }
+        return out.toList()
+    }
+
+    /** Compute language-agnostic advisory triage signals from vector scores and prototype intents. */
+    fun triage(
+        topicRanking: HybridTopicRanking,
+        intents: IntentScores,
+        prefetchedSectionCount: Int,
+        config: HybridFusionConfig = HybridFusionConfig()
+    ): LocalRetrievalTriage = LocalRetrievalTriage(
+        isLowConfidence = topicRanking.isLowConfidence,
+        needsDrugMonograph = intents.scoreOf("drug_monograph") >= config.drugMonographThreshold,
+        needsTableData = intents.scoreOf("table_criteria") >= config.tableCriteriaThreshold,
+        isPediatric = intents.scoreOf("pediatric") >= config.pediatricThreshold,
+        isPregnancyOrLactation = intents.scoreOf("pregnancy_lactation") >= config.pregnancyThreshold,
+        maxTopicSim = topicRanking.maxSemanticSim,
+        topMargin = topicRanking.topMargin,
+        prefetchedSectionCount = prefetchedSectionCount
+    )
+}

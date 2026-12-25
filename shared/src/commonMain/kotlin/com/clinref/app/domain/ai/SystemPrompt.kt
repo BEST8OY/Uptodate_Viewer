@@ -25,7 +25,10 @@ object SystemPrompt {
    - Inspect at most 2–3 authoritative topics (prefer clinical reviews and reference tables; avoid duplicate `(The Basics)`/`(Beyond the Basics)` leaflets once core guidance, doses/values, and tables are loaded).
    - Clinical topics and their tables (`isTable: true`) often include indication-specific dosing. Also inspect a `drug` (Lexidrug Monograph) when the inquiry is drug-specific or when the clinical topic lacks needed renal/hepatic cutoffs, contraindications, or drug interactions.
 3. **Fetch Content**:
-   - Call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; prefer the most specific matching leaf subsection when `descendantCount > 0` or `ftsMatch` targets a subsection—parent and ancestor lead-in prose and section framing are included automatically when fetching a subsection; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`)."""
+   - Call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; prefer the most specific matching leaf subsection when `descendantCount > 0` or `ftsMatch` targets a subsection—parent and ancestor lead-in prose and section framing are included automatically when fetching a subsection; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`).
+4. **Trust Local Auto-Prefetch**:
+   - When `<local_prefetch_manifest>` or `autoPrefetched: true` is present, those exact `sectionId`s and `graphicId`s are already loaded for Stage 2—never re-fetch them.
+   - If the pre-fetched sections/tables cover every part of the inquiry (including any distinct drugs, patient constraints/exclusions, dosing/adjustments, and reference tables), stop immediately and reply "Evidence retrieved." Otherwise fetch ONLY the missing gaps (prioritizing `recommendedSectionIds` on `getTopicOverview`)."""
 
     /**
      * Stage 1 System Prompt when Retrieval Reranking (`DecisionMode.RERANK`) is active.

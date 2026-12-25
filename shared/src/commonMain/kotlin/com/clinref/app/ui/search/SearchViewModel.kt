@@ -6,6 +6,9 @@ import androidx.lifecycle.viewModelScope
 import com.clinref.app.data.SearchDao
 import com.clinref.app.domain.Audience
 import com.clinref.app.domain.SearchResult
+import com.clinref.app.domain.embeddings.HybridSearchRanker
+import com.clinref.app.domain.embeddings.LexicalTopicCandidate
+import com.clinref.app.domain.embeddings.SemanticRetrievalService
 import com.clinref.app.repository.SearchRepository
 import com.clinref.app.repository.SearchRepositoryOutcome
 import kotlinx.coroutines.CancellationException
@@ -24,7 +27,8 @@ import kotlinx.coroutines.withContext
 class SearchViewModel(
     private val searchRepository: SearchRepository,
     private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val semanticRetrievalService: SemanticRetrievalService? = null
 ) : ViewModel() {
 
     enum class SearchMode(val label: String) {
@@ -138,14 +142,63 @@ class SearchViewModel(
         }
     }
 
-    private fun executeSearchWithFallback(
+    private suspend fun executeSearchWithFallback(
         query: String,
         audience: Audience,
         mode: SearchMode = SearchMode.TOPICS
     ): Pair<List<SearchResult>, String?> {
         if (mode == SearchMode.FULL_TEXT) {
             val ftsResults = searchRepository.searchFullText(query, audience)
-            return ftsResults to null
+            val service = semanticRetrievalService
+            if (service == null || !service.isTier1Ready) {
+                return ftsResults to null
+            }
+            val qVec = service.embedSearchVector768(query) ?: return ftsResults to null
+            val merged = ArrayList<SearchResult>(ftsResults.size + 12)
+            val seenGraphics = HashSet<String>()
+            val seenTopics = HashSet<String>()
+            ftsResults.forEach { res ->
+                merged.add(res)
+                when (res) {
+                    is SearchResult.Graphic -> seenGraphics.add(res.graphicId)
+                    is SearchResult.Topic -> seenTopics.add(res.topicId)
+                }
+            }
+            // UI-only kind=4 semantic algorithms (strictly never exposed to AI tools).
+            if (service.isUiMediaReady) {
+                service.searchUiMedia(qVec, limit = 8).forEach { hit ->
+                    if (seenGraphics.add(hit.id)) {
+                        merged.add(
+                            SearchResult.Graphic(
+                                title = hit.title,
+                                graphicId = hit.id,
+                                subtype = hit.subtype,
+                                parentTopicTitle = null,
+                                snippet = null
+                            )
+                        )
+                    }
+                }
+            }
+            // Empty-result semantic topic fallback (with advisory threshold).
+            if (ftsResults.isEmpty()) {
+                val hybrid = service.rerankTopicsAndSections(
+                    lexical = emptyList(),
+                    matchType = SearchDao.SearchMatchType.EMPTY,
+                    queryVec768 = qVec
+                )
+                if (!hybrid.triage.isLowConfidence) {
+                    hybrid.rankedTopicIds.take(15).forEach { tid ->
+                        if (seenTopics.add(tid)) {
+                            hybrid.topicHitsById[tid]?.let { hit ->
+                                merged.add(SearchResult.Topic(title = hit.title, topicId = tid))
+                            }
+                        }
+                    }
+                    return merged to "Showing semantic matches"
+                }
+            }
+            return merged to null
         }
         val detailed = searchRepository.searchTopicsWithMeta(query, audience)
         val isUnstubbedMockOutcome = detailed.results.isEmpty() && detailed.effectiveQuery.isBlank()
@@ -158,6 +211,38 @@ class SearchViewModel(
             )
         } else {
             detailed
+        }
+
+        // Optional semantic rerank/fallback when embedding pack is ready (300ms typeahead remains lexical).
+        val service = semanticRetrievalService
+        if (service != null && service.isTier1Ready && audience == Audience.ALL) {
+            val qVec = service.embedSearchVector768(query)
+            if (qVec != null) {
+                val lexCandidates = outcome.results.filterIsInstance<SearchResult.Topic>()
+                    .map { LexicalTopicCandidate(it.topicId, it.title) }
+                val hybrid = service.rerankTopicsAndSections(
+                    lexical = lexCandidates,
+                    matchType = outcome.matchType,
+                    queryVec768 = qVec
+                )
+                if (outcome.results.isNotEmpty() || !hybrid.triage.isLowConfidence) {
+                    val byId = outcome.results.filterIsInstance<SearchResult.Topic>().associateBy { it.topicId }
+                    val fused = hybrid.rankedTopicIds.take(30).mapNotNull { tid ->
+                        byId[tid] ?: hybrid.topicHitsById[tid]?.let { hit ->
+                            SearchResult.Topic(title = hit.title, topicId = tid)
+                        }
+                    }
+                    if (fused.isNotEmpty()) {
+                        val notice = when {
+                            outcome.results.isEmpty() -> "Showing semantic matches"
+                            outcome.matchType == SearchDao.SearchMatchType.ANCHOR_FALLBACK ->
+                                "Showing results for '${outcome.effectiveQuery}'"
+                            else -> null
+                        }
+                        return fused to notice
+                    }
+                }
+            }
         }
 
         if (outcome.results.isNotEmpty()) {

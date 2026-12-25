@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.clinref.app.domain.ReadingPosition
+import com.clinref.app.domain.embeddings.SemanticRetrievalService
 import com.clinref.app.repository.ContentRepository
 import com.clinref.app.repository.FavoriteRepository
 import com.clinref.app.repository.HistoryRepository
@@ -38,7 +39,8 @@ class ContentViewModel(
     private val readingPositionRepository: ReadingPositionRepository,
     private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val pathwayRepository: PathwayRepository? = null
+    private val pathwayRepository: PathwayRepository? = null,
+    private val semanticRetrievalService: SemanticRetrievalService? = null
 ) : ViewModel() {
 
     companion object {
@@ -104,6 +106,29 @@ class ContentViewModel(
 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading
+
+    /** True when offline Tier-2 semantic section-jump is available for the active runtime. */
+    val isSemanticSectionJumpAvailable: Boolean
+        get() = semanticRetrievalService?.isTier2Ready == true
+
+    /**
+     * Offline semantic section-jump inside the currently open article (zero LLM calls).
+     * Emits the best matching `sectionId` to [sectionJumps] and returns its heading.
+     */
+    suspend fun findAndJumpToMatchingSection(phrase: String): String? {
+        val topicId = _currentTopicId.value ?: return null
+        val service = semanticRetrievalService ?: return null
+        if (!service.isTier2Ready || phrase.isBlank()) return null
+        return withContext(ioDispatcher) {
+            val qVec = service.embedSearchVector768(phrase) ?: return@withContext null
+            val best = service.rankSectionsInTopic(topicId, qVec, limit = 1).firstOrNull()
+                ?: return@withContext null
+            val sectionId = best.sectionId ?: return@withContext null
+            _activeSectionId.value = sectionId
+            _sectionJumps.tryEmit(sectionId)
+            best.heading.ifBlank { sectionId }
+        }
+    }
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
