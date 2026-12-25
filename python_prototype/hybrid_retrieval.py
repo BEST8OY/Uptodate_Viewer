@@ -58,13 +58,13 @@ class HybridFusionConfig:
     m1_table_min_semantic_score: float = 0.70
     preview_excerpt_chars_per_item: int = 250
     # Locked advisory intent thresholds (calibrated for cached `search` 768-d vector
-    # against PyTorch float32 intent_prototypes under LiteRT-LM 0.21.0; see M3 decision memo §3).
-    pregnancy_threshold: float = 0.67
-    pediatric_threshold: float = 0.68
-    drug_monograph_threshold: float = 0.65
-    diagnostic_workup_threshold: float = 0.64
-    management_threshold: float = 0.64
-    table_criteria_threshold: float = 0.66
+    # against LiteRT-LM-embedded intent_prototypes under LiteRT-LM 0.21.0; see M3 decision memo §3).
+    pregnancy_threshold: float = 0.69
+    pediatric_threshold: float = 0.70
+    drug_monograph_threshold: float = 0.67
+    diagnostic_workup_threshold: float = 0.68
+    management_threshold: float = 0.66
+    table_criteria_threshold: float = 0.68
 
 
 @dataclass(frozen=True)

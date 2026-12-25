@@ -23,13 +23,13 @@ data class HybridFusionConfig(
     val m1TableMinSemanticScore: Float = 0.70f,
     val previewExcerptCharsPerItem: Int = 250,
     // Locked advisory intent thresholds (calibrated for cached EmbeddingTask.SEARCH 768-d vector
-    // against PyTorch float32 intent_prototypes under LiteRT-LM 0.21.0; see M3 decision memo §3).
-    val pregnancyThreshold: Float = 0.67f,
-    val pediatricThreshold: Float = 0.68f,
-    val drugMonographThreshold: Float = 0.65f,
-    val diagnosticWorkupThreshold: Float = 0.64f,
-    val managementThreshold: Float = 0.64f,
-    val tableCriteriaThreshold: Float = 0.66f
+    // against LiteRT-LM-embedded intent_prototypes under LiteRT-LM 0.21.0; see M3 decision memo §3).
+    val pregnancyThreshold: Float = 0.69f,
+    val pediatricThreshold: Float = 0.70f,
+    val drugMonographThreshold: Float = 0.67f,
+    val diagnosticWorkupThreshold: Float = 0.68f,
+    val managementThreshold: Float = 0.66f,
+    val tableCriteriaThreshold: Float = 0.68f
 )
 
 /** Candidate topic entry passed to [HybridSearchRanker.fuseTopics]. */
