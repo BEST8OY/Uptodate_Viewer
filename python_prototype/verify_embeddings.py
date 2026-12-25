@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -36,8 +38,19 @@ from embeddings import (
     create_embedder,
     dequantize_int8,
     format_query,
+    init_index_schema,
     read_meta,
     truncate_mrl,
+    write_meta,
+)
+
+_MERGE_COMPAT_KEYS = (
+    "schema_version",
+    "model_id",
+    "max_seq_len",
+    "doc_prefix_mode",
+    "parent_context_tables",
+    "storage",
 )
 
 GOLDEN_QUERIES: tuple[tuple[str, str], ...] = (
@@ -294,6 +307,112 @@ def export_golden_vectors(
     return output_path
 
 
+def merge_shards(
+    output_path: Path,
+    shard_paths: Sequence[Path],
+    *,
+    base_db: Optional[Path] = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Merge multiple compatible shard DBs (from Kaggle 2x T4 / TPU v5e-8) into one DB."""
+    if not shard_paths:
+        raise ValueError("Provide at least one shard DB to merge")
+    for p in shard_paths:
+        if not p.exists():
+            raise FileNotFoundError(f"Shard DB not found: {p}")
+    if base_db is not None and not base_db.exists():
+        raise FileNotFoundError(f"Base DB not found: {base_db}")
+    if output_path.exists():
+        if not overwrite:
+            raise FileExistsError(f"Output DB already exists: {output_path}. Pass --overwrite to replace.")
+        output_path.unlink()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if base_db is not None:
+        shutil.copy2(base_db, output_path)
+        out_conn = sqlite3.connect(str(output_path))
+        init_index_schema(out_conn)
+    else:
+        out_conn = sqlite3.connect(str(output_path))
+        init_index_schema(out_conn)
+
+    try:
+        ref_meta = read_meta(out_conn)
+        for shard_path in shard_paths:
+            shard_conn = sqlite3.connect(f"file:{shard_path}?mode=ro", uri=True)
+            try:
+                shard_meta = read_meta(shard_conn)
+                if not ref_meta:
+                    ref_meta = dict(shard_meta)
+                    write_meta(out_conn, ref_meta)
+                else:
+                    for key in _MERGE_COMPAT_KEYS:
+                        if key in ref_meta and key in shard_meta and str(ref_meta[key]) != str(shard_meta[key]):
+                            raise ValueError(
+                                f"Cannot merge {shard_path}: {key} mismatch "
+                                f"(reference={ref_meta[key]!r}, shard={shard_meta[key]!r})"
+                            )
+                doc_rows = shard_conn.execute(
+                    "SELECT doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, "
+                    "topic_title, heading, content_hash, dim, scale, vector FROM doc_embeddings"
+                ).fetchall()
+                if doc_rows:
+                    out_conn.executemany(
+                        "INSERT OR REPLACE INTO doc_embeddings("
+                        "doc_id, chunk_idx, kind, entity_id, section_id, topic_subtype, "
+                        "topic_title, heading, content_hash, dim, scale, vector) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        doc_rows,
+                    )
+                topic_rows = shard_conn.execute(
+                    "SELECT topic_id, topic_subtype, title, content_hash, dim, scale, vector "
+                    "FROM topic_embeddings"
+                ).fetchall()
+                if topic_rows:
+                    out_conn.executemany(
+                        "INSERT OR REPLACE INTO topic_embeddings("
+                        "topic_id, topic_subtype, title, content_hash, dim, scale, vector) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        topic_rows,
+                    )
+                intent_rows = shard_conn.execute(
+                    "SELECT intent_id, label, prompt_text, dim, scale, vector FROM intent_prototypes"
+                ).fetchall()
+                if intent_rows:
+                    out_conn.executemany(
+                        "INSERT OR REPLACE INTO intent_prototypes("
+                        "intent_id, label, prompt_text, dim, scale, vector) VALUES (?, ?, ?, ?, ?, ?)",
+                        intent_rows,
+                    )
+                out_conn.commit()
+            finally:
+                shard_conn.close()
+
+        total_docs = int(out_conn.execute("SELECT COUNT(*) FROM doc_embeddings").fetchone()[0])
+        total_topics = int(out_conn.execute("SELECT COUNT(*) FROM topic_embeddings").fetchone()[0])
+        total_intents = int(out_conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+        write_meta(
+            out_conn,
+            {
+                "built_at": datetime.now(timezone.utc).isoformat(),
+                "docs_embedded": total_docs,
+                "topics_embedded": total_topics,
+                "shard": "",
+                "merged_shards": len(shard_paths),
+            },
+        )
+        out_conn.commit()
+        return {
+            "output": str(output_path),
+            "shards_merged": len(shard_paths),
+            "docs": total_docs,
+            "topics": total_topics,
+            "intent_prototypes": total_intents,
+        }
+    finally:
+        out_conn.close()
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Verify clinref_embeddings.db or export golden vectors.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -325,11 +444,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_ver.add_argument("--onnx-dir", type=Path, default=DEFAULT_ONNX_DIR)
     p_ver.add_argument("--max-seq-len", type=int, default=2048)
     p_ver.add_argument("--threads", type=int, default=8)
+
+    p_mrg = sub.add_parser("merge-shards", help="Merge shard DBs into a single clinref_embeddings.db.")
+    p_mrg.add_argument("--output", type=Path, required=True)
+    p_mrg.add_argument("--base-db", type=Path, default=None, help="Optional core DB to seed output from")
+    p_mrg.add_argument("--shards", type=Path, nargs="+", required=True)
+    p_mrg.add_argument("--overwrite", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.command == "merge-shards":
+        summary = merge_shards(
+            args.output,
+            args.shards,
+            base_db=args.base_db,
+            overwrite=args.overwrite,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
     if args.command == "export-golden":
         embedder = create_embedder(
             args.runtime,

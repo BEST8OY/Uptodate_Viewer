@@ -850,6 +850,19 @@ def write_manifest(output_path: Path, manifest_path: Path, conn: sqlite3.Connect
     return manifest_path
 
 
+def parse_shard_spec(raw: Optional[str]) -> Optional[tuple[int, int]]:
+    """Parse ``i/N`` shard specification (0-indexed ``0 <= i < N``)."""
+    if not raw:
+        return None
+    parts = raw.strip().split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --shard {raw!r}; expected 'index/total' (e.g. '0/2' or '3/8')")
+    idx, total = int(parts[0].strip()), int(parts[1].strip())
+    if total < 1 or idx < 0 or idx >= total:
+        raise ValueError(f"Invalid --shard {raw!r}; require 0 <= index < total and total >= 1")
+    return (idx, total)
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build clinref_embeddings.db with EmbeddingGemma 2 mixed-dim int8 vectors."
@@ -986,6 +999,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--doc-ids-file", type=Path, default=None)
     parser.add_argument("--sample-topics", type=int, default=0)
     parser.add_argument("--topic-ids-file", type=Path, default=None)
+    parser.add_argument(
+        "--shard",
+        type=str,
+        default=None,
+        help="Optional deterministic shard 'i/N' (0 <= i < N) for Kaggle 2x T4 / TPU v5e-8 parallel runs",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
@@ -1000,6 +1019,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     dims_by_kind = _resolve_dims_by_kind(args)
     topic_dim = _resolve_topic_dim(args)
+    shard_spec = parse_shard_spec(args.shard)
     parent_context_tables = not args.no_parent_context_tables
     skip_empty_stubs = not args.include_empty_stubs
 
@@ -1033,6 +1053,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "parent_context_tables": "true" if parent_context_tables else "false",
         "skip_empty_stubs": "true" if skip_empty_stubs else "false",
         "media_subtypes": ",".join(media_subtypes) if media_subtypes else "",
+        "shard": f"{shard_spec[0]}/{shard_spec[1]}" if shard_spec else "",
         "source_fts_path": str(args.fts_db),
     }
     _check_resume_meta(conn, base_meta)
@@ -1087,6 +1108,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if include_topics
             else []
         )
+        if shard_spec is not None:
+            shard_idx, shard_total = shard_spec
+            doc_ids = doc_ids[shard_idx::shard_total]
+            topic_ids = topic_ids[shard_idx::shard_total]
         parent_context_map = (
             _load_parent_context_map(fts_conn)
             if parent_context_tables and 2 in doc_kinds

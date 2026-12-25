@@ -454,6 +454,73 @@ class TestSchemaBuilderIncrementalAndVerifier:
         assert "--dtype auto" in all_source
         assert "torch.float16" not in all_source
 
+    def test_shard_partition_merge_shards_and_kaggle_notebook(self, tmp_path, monkeypatch):
+        assert build_embeddings.parse_shard_spec("0/2") == (0, 2)
+        assert build_embeddings.parse_shard_spec("7/8") == (7, 8)
+        assert build_embeddings.parse_shard_spec(None) is None
+        for bad in ("2/2", "-1/2", "0/0", "0"):
+            with pytest.raises(ValueError):
+                build_embeddings.parse_shard_spec(bad)
+
+        fts_path = tmp_path / "fts.db"
+        _make_fts_db(
+            fts_path,
+            docs=[
+                (1, 1, "10", "H1", "medical_review", "AF", "S1", "Body one"),
+                (2, 1, "10", "H2", "medical_review", "AF", "S2", "Body two"),
+                (3, 1, "20", "H3", "medical_review", "HF", "S3", "Body three"),
+                (4, 2, "50", None, "graphic_table", "AF tbl", "T1", "a | b"),
+            ],
+        ).close()
+
+        monkeypatch.setattr(build_embeddings, "create_embedder", lambda *a, **kw: _FakeEmbedder())
+        core_db = tmp_path / "core.db"
+        assert build_embeddings.main([
+            "--fts-db", str(fts_path), "--output", str(core_db),
+            "--tier", "core", "--overwrite", "--emit-intent-prototypes",
+            "--runtime", "litert", "--max-seq-len", "2048",
+        ]) == 0
+
+        shard0 = tmp_path / "s0.db"
+        shard1 = tmp_path / "s1.db"
+        assert build_embeddings.main([
+            "--fts-db", str(fts_path), "--output", str(shard0),
+            "--tier", "sections", "--shard", "0/2", "--overwrite",
+            "--runtime", "litert", "--max-seq-len", "2048",
+        ]) == 0
+        assert build_embeddings.main([
+            "--fts-db", str(fts_path), "--output", str(shard1),
+            "--tier", "sections", "--shard", "1/2", "--overwrite",
+            "--runtime", "litert", "--max-seq-len", "2048",
+        ]) == 0
+
+        merged = tmp_path / "full.db"
+        summary = verify_embeddings.merge_shards(merged, [shard0, shard1], base_db=core_db, overwrite=True)
+        assert summary["docs"] == 4
+        assert summary["topics"] == 2
+        assert summary["intent_prototypes"] == len(embeddings.DEFAULT_INTENT_PROTOTYPES)
+        rep = verify_embeddings.verify_index(merged, fts_db=fts_path)
+        assert rep["ok"] is True, rep["errors"]
+
+        # Mismatched shard max_seq_len must fail loudly.
+        bad_shard = tmp_path / "bad.db"
+        assert build_embeddings.main([
+            "--fts-db", str(fts_path), "--output", str(bad_shard),
+            "--tier", "sections", "--shard", "0/2", "--overwrite",
+            "--runtime", "litert", "--max-seq-len", "512",
+        ]) == 0
+        with pytest.raises(ValueError, match="max_seq_len mismatch"):
+            verify_embeddings.merge_shards(tmp_path / "bad_out.db", [bad_shard], base_db=core_db, overwrite=True)
+
+        k_nb_path = Path(__file__).resolve().parent / "build_embeddings_kaggle.ipynb"
+        k_nb = json.loads(k_nb_path.read_text(encoding="utf-8"))
+        assert k_nb["nbformat"] == 4
+        k_src = "\n".join("".join(c["source"]) for c in k_nb["cells"])
+        assert "tpu_v5e8" in k_src
+        assert "t4x2" in k_src
+        assert "merge-shards" in k_src
+        assert "torch.float16" not in k_src
+
 
 class TestEvalHarness:
     def test_query_set_ids_are_unique_and_categories_valid(self):
