@@ -3357,4 +3357,70 @@ class ClinicalOrchestratorTest {
         assertEquals(1, executor.executedPrompts.size)
         coVerify(exactly = 1) { medicalDatabaseTools.getTopicSectionsText(topicId, prefetchedIds) }
     }
+
+    @Test
+    fun `normalizeSearchCacheKey deduplicates stopwords and ordering without colliding distinct entities`() {
+        assertEquals(
+            ClinicalOrchestrator.normalizeSearchCacheKey("constipation pregnancy"),
+            ClinicalOrchestrator.normalizeSearchCacheKey("constipation in pregnancy")
+        )
+        assertEquals(
+            ClinicalOrchestrator.normalizeSearchCacheKey("constipation pregnancy"),
+            ClinicalOrchestrator.normalizeSearchCacheKey("  Pregnancy for the Constipation? ")
+        )
+        assertTrue(
+            ClinicalOrchestrator.normalizeSearchCacheKey("apixaban dosing") !=
+                ClinicalOrchestrator.normalizeSearchCacheKey("rivaroxaban dosing")
+        )
+        assertEquals("of the", ClinicalOrchestrator.normalizeSearchCacheKey(" of the "))
+    }
+
+    @Test
+    fun `Stage 1 reuses search cache across stopword duplicate queries`() = runTest {
+        val meta = ResponseMetaInfo(KoogClock.System.now(), inputTokensCount = 40, outputTokensCount = 15)
+        val searchResp = SearchTopicsResponse(
+            query = "constipation pregnancy",
+            results = listOf(SearchResultTopicItem(id = "16659", title = "Constipation in pregnancy", type = "medical"))
+        )
+        coEvery { medicalDatabaseTools.searchTopics("constipation pregnancy") } returns searchResp
+        coEvery { medicalDatabaseTools.searchTopics("constipation pregnancy", any()) } returns searchResp
+
+        var round = 0
+        executor.executeHandler = { _, _, _ ->
+            round++
+            when (round) {
+                1 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c1", tool = "searchTopics", args = """{"query":"constipation pregnancy"}""")),
+                    metaInfo = meta
+                )
+                2 -> Message.Assistant(
+                    parts = listOf(MessagePart.Tool.Call(id = "c2", tool = "searchTopics", args = """{"query":"constipation in pregnancy"}""")),
+                    metaInfo = meta
+                )
+                else -> Message.Assistant(
+                    parts = listOf(MessagePart.Text("Evidence retrieved.")),
+                    metaInfo = meta
+                )
+            }
+        }
+        executor.streamingHandler = { _, _, _ ->
+            flow {
+                emit(StreamFrame.TextDelta(SystemPrompt.CANONICAL_ABSTENTION))
+                emit(StreamFrame.End(finishReason = "stop", metaInfo = meta))
+            }
+        }
+
+        orchestrator.runTurn(
+            question = "Constipation in pregnancy?",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = executor,
+            model = model,
+            providerParams = null,
+            streamingManager = streamingManager
+        )
+
+        coVerify(exactly = 1) { medicalDatabaseTools.searchTopics(any()) }
+        coVerify(exactly = 0) { medicalDatabaseTools.searchTopics("constipation in pregnancy") }
+    }
 }

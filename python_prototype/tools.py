@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Union
 from langchain_core.tools import tool
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from database import ClinRefDatabase
+from database import BOILERPLATE_GRAPHIC_IDS, ClinRefDatabase
 from html_parser import (
     extract_outline_sections,
     extract_section_html,
@@ -468,7 +468,7 @@ def get_topic_overview(
 
 # Lexidrug appendix tables attached to nearly every drug topic — reference boilerplate,
 # never dosing content (mirrors Kotlin ContentDao.BOILERPLATE_GRAPHIC_IDS).
-BOILERPLATE_GRAPHIC_IDS = frozenset({"57469", "116421"})
+
 
 
 def _iter_graphic_infos(asset: dict):

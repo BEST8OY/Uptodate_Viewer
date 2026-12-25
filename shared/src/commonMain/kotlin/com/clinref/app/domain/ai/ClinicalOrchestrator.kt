@@ -60,6 +60,22 @@ class ClinicalOrchestrator(
         private const val EXPANDED_RERANK_POOL_LIMIT = 35
         private val TOPIC_ID_NUM_REGEX = Regex("""\b\d+\b""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val SEARCH_CACHE_NON_ALNUM_REGEX = Regex("""[^a-z0-9]+""")
+        private val SEARCH_CACHE_STOPWORDS = setOf(
+            "a", "an", "and", "are", "as", "at", "by", "for", "from",
+            "in", "into", "is", "of", "on", "or", "the", "to", "with"
+        )
+
+        internal fun normalizeSearchCacheKey(rawQuery: String): String {
+            val lower = rawQuery.trim().lowercase()
+            if (lower.isEmpty()) return ""
+            val filtered = lower
+                .split(SEARCH_CACHE_NON_ALNUM_REGEX)
+                .filter { it.isNotBlank() && it !in SEARCH_CACHE_STOPWORDS }
+                .distinct()
+                .sorted()
+            return if (filtered.isNotEmpty()) filtered.joinToString(" ") else lower
+        }
     }
 
     private fun fetchSearchPool(query: String, limit: Int) =
@@ -806,7 +822,8 @@ class ClinicalOrchestrator(
             when (canonicalName) {
                 "searchTopics" -> {
                     val query = extractQueryArg(effectiveArgs)
-                    val cached = cache.searchCache[query]
+                    val searchCacheKey = normalizeSearchCacheKey(query)
+                    val cached = cache.searchCache[searchCacheKey]
                     if (cached != null) {
                         hasError = cached.hasError
                         isEmptyResult = cached.isEmptyResult
@@ -1003,7 +1020,7 @@ class ClinicalOrchestrator(
                             )
                         }
                         if (resp.error.isNullOrBlank()) {
-                            cache.searchCache[query] = ToolExecutionOutcome(
+                            cache.searchCache[searchCacheKey] = ToolExecutionOutcome(
                                 resultJson = finalJson,
                                 canonicalTool = "searchTopics",
                                 didPrefetch = didPrefetch,

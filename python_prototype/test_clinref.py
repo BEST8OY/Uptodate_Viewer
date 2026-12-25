@@ -1853,3 +1853,117 @@ class TestWhatsNewInjection:
         assert "Small bites closure." in wn_md
         assert "Intro text" not in wn_md
 
+
+class TestLinkedTablesAndOrFallback:
+    def test_search_topics_detailed_keeps_qualified_or_tables_and_linked_tables(self, tmp_path):
+        import sqlite3
+        from database import ClinRefDatabase
+
+        db_dir = tmp_path
+        # Minimal unidex
+        unidex = sqlite3.connect(db_dir / "unidex.en.sqlite")
+        unidex.execute("CREATE TABLE replac (rtype TEXT, inword TEXT, replacmnt TEXT)")
+        unidex.execute(
+            "CREATE TABLE query (nqid INTEGER PRIMARY KEY, disp TEXT, hide TEXT, engl TEXT, d1 TEXT, d2 TEXT, d3 TEXT, weight INTEGER)"
+        )
+        unidex.execute("CREATE TABLE query_topic (nqid INTEGER, pref TEXT, topic_hits BLOB)")
+        unidex.execute("CREATE TABLE topic (topic_id TEXT PRIMARY KEY, title TEXT)")
+        unidex.execute("INSERT INTO topic VALUES ('16659', 'Taking medicines during pregnancy')")
+        unidex.execute("INSERT INTO topic VALUES ('5873', 'Guidelines for a high-fiber diet for children')")
+        unidex.commit()
+        unidex.close()
+
+        # Minimal utdasset with topic 16659
+        asset = sqlite3.connect(db_dir / "utdasset.sqlite")
+        asset.execute("CREATE TABLE topic_asset (id TEXT PRIMARY KEY)")
+        asset.execute("INSERT INTO topic_asset VALUES ('16659')")
+        asset.execute("INSERT INTO topic_asset VALUES ('5873')")
+        asset.commit()
+        asset.close()
+
+        # Empty required DBs
+        for name in ("utdtoc.db", "fsearch.db"):
+            c = sqlite3.connect(db_dir / name)
+            c.close()
+
+        # Minimal FTS5 DB mirroring build_fts5.py schema
+        fts = sqlite3.connect(db_dir / "clinref_fts5.db")
+        fts.executescript(
+            """
+            CREATE TABLE fts_docs (
+                id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, entity_id TEXT NOT NULL,
+                section_id TEXT, topic_subtype TEXT NOT NULL, topic_title TEXT NOT NULL,
+                heading TEXT NOT NULL, body TEXT NOT NULL
+            );
+            CREATE TABLE graphic_topics (
+                graphic_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+                table_label TEXT, topic_subtype TEXT,
+                PRIMARY KEY (graphic_id, topic_id)
+            );
+            CREATE VIRTUAL TABLE clinref_fts USING fts5(
+                topic_title, heading, body,
+                content='fts_docs', content_rowid='id',
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+            """
+        )
+        docs = [
+            (
+                1001, 1, "16659", "H6761904", "medical_basics",
+                "Taking medicines during pregnancy", "What can I take to treat constipation?",
+                "First, try adding more fiber to your diet to treat constipation during pregnancy. "
+                "Additional counseling text explaining fluids activity bowel habits and timing across thirty extra words "
+                "so the explicit reference sits far past the snippet window ( table 1 ).",
+            ),
+            (
+                1002, 2, "52349", None, "graphic_table",
+                "Amount of fiber in different foods", "Fiber in foods PI",
+                "Food | Serving | Grams of fiber Apple | 1 medium | 4.4 g "
+                "padding words so constipation falls outside snippet window "
+                "helps relieve constipation symptoms",
+            ),
+            (
+                1003, 2, "59746", None, "graphic_table",
+                "Medications for the treatment of constipation", "Constipation medications",
+                "Psyllium | 3.5 g fiber | Bulk-forming laxative for constipation treatment",
+            ),
+            (
+                1004, 2, "99999", None, "graphic_table",
+                "Dietary fiber sources for lipids", "Lipid diet",
+                "Oats provide soluble fiber for cholesterol lowering",
+            ),
+            (
+                1005, 2, "57469", None, "graphic_table",
+                "UpToDate Lexidrug abbreviations", "Abbreviations",
+                "Common abbreviations table",
+            ),
+        ]
+        fts.executemany("INSERT INTO fts_docs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", docs)
+        fts.execute("INSERT INTO clinref_fts(clinref_fts) VALUES('rebuild')")
+        fts.executemany(
+            "INSERT INTO graphic_topics VALUES (?, ?, ?, ?)",
+            [
+                ("52349", "16659", "table 1", "medical_basics"),
+                ("57469", "16659", "table 1", "medical_basics"),
+                ("59746", "5873", "table 1", "medical_basics"),
+            ],
+        )
+        fts.commit()
+        fts.close()
+
+        db = ClinRefDatabase(db_dir)
+        try:
+            out = db.search_topics_detailed("fiber treat constipation pregnancy")
+            table_ids = [t["graphicId"] for t in out["matched_tables"]]
+            result_topic_ids = [r["id"] for r in out["results"]]
+            assert "52349" in table_ids
+            assert "59746" in table_ids
+            assert "99999" not in table_ids
+            assert "57469" not in table_ids
+            assert table_ids[0] == "52349"
+            assert "5873" not in result_topic_ids
+        finally:
+            db.close()
+
+
+

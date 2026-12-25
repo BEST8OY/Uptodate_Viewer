@@ -11,6 +11,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+internal val BOILERPLATE_GRAPHIC_IDS = setOf("57469", "116421")
+
 class ContentDao(
     private val dbManager: DatabaseManager
 ) {
@@ -230,6 +232,5 @@ class ContentDao(
 
     private companion object {
         /** Lexidrug appendix tables attached to nearly every drug topic. */
-        val BOILERPLATE_GRAPHIC_IDS = setOf("57469", "116421")
     }
 }

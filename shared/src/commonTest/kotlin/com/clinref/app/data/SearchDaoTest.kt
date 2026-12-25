@@ -565,4 +565,125 @@ class SearchDaoTest {
             satFtsDb.close()
         }
     }
+
+    @Test
+    fun `searchTopicsDetailed keeps qualified OR tables and resolves linked section tables`() {
+        val ftsDb = createInMemoryFtsDb()
+        try {
+            // Section satisfies AND on "fiber treat constipation pregnancy" and cites ( table 1 ) past the 18-word snippet window.
+            insertTopic("16659", "Patient education: Taking medicines during pregnancy (The Basics)")
+            insertTopic("5873", "Guidelines for a high-fiber diet for children")
+            insertFtsDoc(
+                ftsDb,
+                id = 1001L,
+                kind = 1,
+                entityId = "16659",
+                sectionId = "H6761904",
+                subtype = "medical_basics",
+                title = "Patient education: Taking medicines during pregnancy (The Basics)",
+                heading = "What can I take to treat constipation?",
+                body = "First, try adding more fiber to your diet to treat constipation during pregnancy. " +
+                    "Additional counseling text explaining fluids activity bowel habits and timing across thirty extra words " +
+                    "so the explicit reference sits far past the snippet window ( table 1 )."
+            )
+            // Linked table 52349 matches only "fiber" + "constipation" (outside snippet if long), not "treat" or "pregnancy".
+            insertFtsDoc(
+                ftsDb,
+                id = 1002L,
+                kind = 2,
+                entityId = "52349",
+                sectionId = null,
+                subtype = "graphic_table",
+                title = "Amount of fiber in different foods",
+                heading = "Fiber in foods PI",
+                body = "Food | Serving | Grams of fiber Apple | 1 medium | 4.4 g " +
+                    "extra filler words padding out the snippet window so constipation appears later " +
+                    "helps relieve constipation symptoms"
+            )
+            // Qualified OR table matching >=2 query tokens ("fiber" + "constipation").
+            insertFtsDoc(
+                ftsDb,
+                id = 1003L,
+                kind = 2,
+                entityId = "59746",
+                sectionId = null,
+                subtype = "graphic_table",
+                title = "Medications for the treatment of constipation",
+                heading = "Constipation medications",
+                body = "Psyllium | 3.5 g fiber | Bulk-forming laxative for constipation treatment"
+            )
+            // Noise OR table matching only 1 token ("fiber") — must be filtered out.
+            insertFtsDoc(
+                ftsDb,
+                id = 1004L,
+                kind = 2,
+                entityId = "99999",
+                sectionId = null,
+                subtype = "graphic_table",
+                title = "Dietary fiber sources for lipids",
+                heading = "Lipid diet",
+                body = "Oats provide soluble fiber for cholesterol lowering"
+            )
+            // Boilerplate table 57469 must be excluded even if linked.
+            insertFtsDoc(
+                ftsDb,
+                id = 1005L,
+                kind = 2,
+                entityId = "57469",
+                sectionId = null,
+                subtype = "graphic_table",
+                title = "UpToDate Lexidrug abbreviations",
+                heading = "Abbreviations",
+                body = "Common abbreviations table"
+            )
+            ftsDb.useExecute(
+                "INSERT INTO graphic_topics (graphic_id, topic_id, table_label, topic_subtype) VALUES (?, ?, ?, ?)",
+                bind = {
+                    it.bindText(1, "52349")
+                    it.bindText(2, "16659")
+                    it.bindText(3, "table 1")
+                    it.bindText(4, "medical_basics")
+                }
+            )
+            ftsDb.useExecute(
+                "INSERT INTO graphic_topics (graphic_id, topic_id, table_label, topic_subtype) VALUES (?, ?, ?, ?)",
+                bind = {
+                    it.bindText(1, "57469")
+                    it.bindText(2, "16659")
+                    it.bindText(3, "table 1")
+                    it.bindText(4, "medical_basics")
+                }
+            )
+
+            ftsDb.useExecute(
+                "INSERT INTO graphic_topics (graphic_id, topic_id, table_label, topic_subtype) VALUES (?, ?, ?, ?)",
+                bind = {
+                    it.bindText(1, "59746")
+                    it.bindText(2, "5873")
+                    it.bindText(3, "table 1")
+                    it.bindText(4, "medical_basics")
+                }
+            )
+
+            val dbMgr = mockk<DatabaseManager>(relaxed = true).also { mgr ->
+                every { mgr.getUnidexDb() } returns unidexDb
+                every { mgr.getAssetsDb() } returns assetsDb
+                every { mgr.hasFtsDb() } returns true
+                every { mgr.getFtsDbOrNull() } returns ftsDb
+            }
+            val dao = SearchDao(dbMgr)
+
+            val outcome = dao.searchTopicsDetailed("fiber treat constipation pregnancy")
+            val tableIds = outcome.matchedTables.map { it.graphicId }
+            val resultTopicIds = outcome.results.map { it["topic_id"] }
+            assertTrue("Expected linked table 52349 (beyond snippet) in $tableIds", "52349" in tableIds)
+            assertTrue("Expected qualified OR table 59746 in $tableIds", "59746" in tableIds)
+            assertTrue("1-token noise table 99999 should be excluded from $tableIds", "99999" !in tableIds)
+            assertTrue("Boilerplate table 57469 should be excluded from $tableIds", "57469" !in tableIds)
+            assertEquals("Linked table 52349 should precede OR-only fallback", "52349", tableIds.first())
+            assertTrue("OR-only table parent topic 5873 should not leak into $resultTopicIds", "5873" !in resultTopicIds)
+        } finally {
+            ftsDb.close()
+        }
+    }
 }

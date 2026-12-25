@@ -60,6 +60,7 @@ class SearchDao(
 
     private companion object {
         val WHITESPACE_REGEX = Regex("\\s+")
+        val TABLE_REF_REGEX = Regex("""(?i)\b(?:table|tbl\.?)\s+(\d+[a-z]?)\b""")
         val NUMERIC_ID_REGEX = Regex("""\d+""")
         val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
         val STEM_SUFFIXES = listOf(
@@ -456,24 +457,34 @@ class SearchDao(
             limit = FTS_HYBRID_POOL_LIMIT
         )
         val baseTableHits = ftsOutcome.hits.filter { it.kind == 2 }
-        val tableHits = if (baseTableHits.size >= 2) {
-            baseTableHits
+        val baseAndTables = baseTableHits.filter { it.fromAndQuery }
+        val extraTableHits = if (baseAndTables.size >= 2) {
+            emptyList()
         } else {
-            val extraTables = searchFtsWithAndFallback(
+            searchFtsWithAndFallback(
                 tokens = norm.significantFtsTokens,
                 preference = preference,
                 includeMedia = false,
                 includeSnippets = true,
                 limit = FTS_EXTRA_TABLES_LIMIT,
                 kindsOverride = "d.kind = 2"
-            ).hits.filter { !ftsOutcome.matchedAllTokens || it.fromAndQuery }
-            (baseTableHits + extraTables).distinctBy { it.entityId }
+            ).hits
         }
-        if (ftsOutcome.hits.isEmpty() && tableHits.isEmpty()) {
+        val minOrOverlap = minOf(2, norm.significantFtsTokens.size)
+        val rawDirectTables = (baseTableHits + extraTableHits).distinctBy { it.entityId }
+        val andTableHits = rawDirectTables.filter { it.fromAndQuery }
+        val orTableCandidates = rawDirectTables.filter { !it.fromAndQuery }
+        val qualifiedOrTableHits = if (orTableCandidates.isNotEmpty() && minOrOverlap >= 2) {
+            filterTablesByMinTokenOverlap(orTableCandidates, norm.significantFtsTokens, minOrOverlap)
+        } else {
+            emptyList()
+        }
+        val directTableHits = (andTableHits + qualifiedOrTableHits).distinctBy { it.entityId }
+        if (ftsOutcome.hits.isEmpty() && directTableHits.isEmpty()) {
             return unidexOutcome
         }
 
-        val allFtsHits = (ftsOutcome.hits + tableHits)
+        val allFtsHits = (ftsOutcome.hits.filter { it.kind != 2 || it.fromAndQuery } + andTableHits)
             .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
         val ftsTopicRows = extractTopicRowsFromFts(allFtsHits)
         val interleaveFts = ftsOutcome.matchedAllTokens && (
@@ -503,10 +514,9 @@ class SearchDao(
                     snippet = hit.snippet
                 )
             }
-        val matchedTables = tableHits
-            .asSequence()
-            .distinctBy { it.entityId }
-            .take(FTS_MAX_TABLE_HITS)
+        val linkedTableHints = resolveLinkedTablesForSections(matchedSections)
+        val andDirectHints = directTableHits
+            .filter { it.fromAndQuery }
             .map { hit ->
                 MatchedTableHint(
                     graphicId = hit.entityId,
@@ -516,7 +526,21 @@ class SearchDao(
                     snippet = hit.snippet
                 )
             }
-            .toList()
+        val orDirectHints = directTableHits
+            .filter { !it.fromAndQuery }
+            .map { hit ->
+                MatchedTableHint(
+                    graphicId = hit.entityId,
+                    title = hit.topicTitle,
+                    parentTopicId = hit.parentTopicId,
+                    parentTopicTitle = hit.parentTopicTitle,
+                    snippet = hit.snippet
+                )
+            }
+        // Priority: AND-matched tables -> linked (table N) tables from matchedSections -> qualified OR-matched tables.
+        val matchedTables = (andDirectHints + linkedTableHints + orDirectHints)
+            .distinctBy { it.graphicId }
+            .take(FTS_MAX_TABLE_HITS)
 
         val finalMatchType = when {
             unidexOutcome.matchType == SearchMatchType.EMPTY && mergedRows.isNotEmpty() -> SearchMatchType.FTS_HYBRID
@@ -1390,5 +1414,121 @@ class SearchDao(
             val rawId = row["topic_id"].orEmpty()
             rawId.isNotEmpty() && extractNumericId(rawId) in existingIds
         }
+    }
+
+    private fun filterTablesByMinTokenOverlap(
+        candidates: List<FtsSearchHit>,
+        queryTokens: List<String>,
+        minOverlap: Int
+    ): List<FtsSearchHit> {
+        val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
+        val cleanQueryTerms = queryTokens
+            .flatMap { it.lowercase().split(NON_ALNUM_REGEX) }
+            .filter { it.length >= 2 || (it.length == 1 && it[0].isDigit()) }
+            .distinct()
+        if (cleanQueryTerms.size < minOverlap) return emptyList()
+        val queryStems = cleanQueryTerms.map { it to stemWord(it) }
+
+        val ids = candidates.map { it.entityId }.distinct()
+        val bodyById = HashMap<String, String>(ids.size)
+        for (chunk in ids.chunked(200)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            try {
+                ftsDb.useQuery(
+                    "SELECT entity_id, body FROM fts_docs WHERE kind = 2 AND entity_id IN ($placeholders)",
+                    bind = { stmt ->
+                        chunk.forEachIndexed { idx, id -> stmt.bindText(idx + 1, id) }
+                    }
+                ) { stmt ->
+                    bodyById[stmt.getText(0)] = stmt.getText(1)
+                }
+            } catch (_: Exception) {
+                // Best-effort lookup; fall back to title/heading/snippet below
+            }
+        }
+
+        return candidates.filter { hit ->
+            val hay = "${hit.topicTitle} ${hit.heading} ${bodyById[hit.entityId] ?: hit.snippet}".lowercase()
+            val hayTokens = hay.split(NON_ALNUM_REGEX).filter { it.isNotEmpty() }.toHashSet()
+            val hayStems = hayTokens.mapTo(HashSet(hayTokens.size)) { stemWord(it) }
+            val overlap = queryStems.count { (tok, stem) -> tok in hayTokens || stem in hayStems }
+            overlap >= minOverlap
+        }
+    }
+
+    internal fun resolveLinkedTablesForSections(
+        matchedSections: List<MatchedSectionHint>
+    ): List<MatchedTableHint> {
+        if (matchedSections.isEmpty()) return emptyList()
+        val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
+
+        val refs = LinkedHashSet<Pair<String, String>>() // (topicId, normalized "table N")
+        val topicTitleById = HashMap<String, String>(matchedSections.size)
+        for (sec in matchedSections) {
+            val tid = sec.topicId.trim()
+            if (tid.isEmpty()) continue
+            if (sec.topicTitle.isNotBlank()) {
+                topicTitleById.putIfAbsent(tid, sec.topicTitle)
+            }
+            val scanText = if (sec.sectionId.isNotBlank()) {
+                try {
+                    ftsDb.useQueryFirstOrNull(
+                        "SELECT body FROM fts_docs WHERE kind = 1 AND entity_id = ? AND section_id = ? LIMIT 1",
+                        bind = { stmt ->
+                            stmt.bindText(1, tid)
+                            stmt.bindText(2, sec.sectionId)
+                        }
+                    ) { stmt -> stmt.getText(0) } ?: sec.snippet
+                } catch (_: Exception) {
+                    sec.snippet
+                }
+            } else {
+                sec.snippet
+            }
+            if (scanText.isBlank()) continue
+            for (match in TABLE_REF_REGEX.findAll(scanText)) {
+                val label = "table ${match.groupValues[1].lowercase()}"
+                refs.add(tid to label)
+            }
+        }
+        if (refs.isEmpty()) return emptyList()
+
+        val linked = mutableListOf<MatchedTableHint>()
+        val seenGraphicIds = HashSet<String>()
+        for ((topicId, tableLabel) in refs) {
+            try {
+                ftsDb.useQuery(
+                    """
+                    SELECT g.graphic_id, d.topic_title, d.heading
+                    FROM graphic_topics g
+                    JOIN fts_docs d ON d.entity_id = g.graphic_id AND d.kind = 2
+                    WHERE g.topic_id = ? AND LOWER(g.table_label) = ?
+                    LIMIT 2
+                    """.trimIndent(),
+                    bind = { stmt ->
+                        stmt.bindText(1, topicId)
+                        stmt.bindText(2, tableLabel)
+                    }
+                ) { stmt ->
+                    val gid = stmt.getText(0).trim()
+                    if (gid.isEmpty() || gid in BOILERPLATE_GRAPHIC_IDS || !seenGraphicIds.add(gid)) {
+                        return@useQuery
+                    }
+                    val title = stmt.getText(1).ifBlank { stmt.getText(2) }.ifBlank { gid }
+                    linked.add(
+                        MatchedTableHint(
+                            graphicId = gid,
+                            title = title,
+                            parentTopicId = topicId,
+                            parentTopicTitle = topicTitleById[topicId] ?: getTopicTitle(topicId) ?: topicId,
+                            snippet = "Referenced as $tableLabel in matched section"
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+                // Best-effort linked-table enrichment
+            }
+        }
+        return linked
     }
 }

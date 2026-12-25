@@ -86,6 +86,9 @@ def inject_whats_new_html(body_html: str, whats_new_info: Optional[list]) -> str
         return f'<div id="topicWhatsNewContainer">{injected}</div>{body_html}'
 
 
+# Lexidrug appendix tables filtered as boilerplate across ClinRef
+BOILERPLATE_GRAPHIC_IDS = frozenset({"57469", "116421"})
+
 class ClinRefDatabase:
     """Unified access to all ClinRef SQLite databases."""
 
@@ -1058,7 +1061,8 @@ class ClinRefDatabase:
                 sig_fts_tokens, include_media=False, include_snippets=True, limit=self._FTS_HYBRID_POOL_LIMIT
             )
             base_tables = [h for h in fts_hits if h["kind"] == 2]
-            if len(base_tables) < 2:
+            base_and_tables = [h for h in base_tables if h.get("from_and_query", True)]
+            if len(base_and_tables) < 2:
                 extra_tables, _ = self._search_fts_with_and_fallback(
                     sig_fts_tokens,
                     include_media=False,
@@ -1066,22 +1070,32 @@ class ClinRefDatabase:
                     limit=self._FTS_EXTRA_TABLES_LIMIT,
                     kinds_override="d.kind = 2",
                 )
-                seen_tbl_ids = {h["entity_id"] for h in base_tables}
-                table_hits = base_tables + [
-                    h
-                    for h in extra_tables
-                    if h["entity_id"] not in seen_tbl_ids
-                    and (not matched_all or h.get("from_and_query", True))
-                ]
             else:
-                table_hits = base_tables
+                extra_tables = []
+            seen_tbl_ids: set[str] = set()
+            raw_direct_tables: list[dict[str, Any]] = []
+            for h in base_tables + extra_tables:
+                eid = str(h["entity_id"])
+                if eid not in seen_tbl_ids:
+                    seen_tbl_ids.add(eid)
+                    raw_direct_tables.append(h)
+            and_tables = [h for h in raw_direct_tables if h.get("from_and_query", True)]
+            or_candidates = [h for h in raw_direct_tables if not h.get("from_and_query", True)]
+            min_or_overlap = min(2, len(sig_fts_tokens))
+            or_tables = (
+                self._filter_tables_by_min_token_overlap(or_candidates, sig_fts_tokens, min_or_overlap)
+                if or_candidates and min_or_overlap >= 2
+                else []
+            )
+            table_hits = and_tables + or_tables
 
             if not fts_hits and not table_hits:
                 return unidex_out
 
-            # Extract valid topic rows from FTS hits
+            # Extract valid topic rows from FTS hits (exclude OR-only table fallbacks so tangential parents do not leak into results)
             cand_topics: dict[str, dict] = {}
-            for h in fts_hits + table_hits:
+            topic_source_hits = [h for h in fts_hits if h["kind"] != 2 or h.get("from_and_query", True)] + and_tables
+            for h in topic_source_hits:
                 if h["kind"] in (1, 3):
                     tid = h["entity_id"]
                     if tid not in cand_topics:
@@ -1139,18 +1153,37 @@ class ClinRefDatabase:
                 for h in selected_secs[: self._FTS_MAX_SECTION_HITS]
             ]
 
+            linked_tables = self._resolve_linked_tables_for_sections(matched_sections)
+            and_table_dicts = [
+                {
+                    "graphicId": h["entity_id"],
+                    "title": h["topic_title"],
+                    "parentTopicId": h.get("parent_topic_id"),
+                    "parentTopicTitle": h.get("parent_topic_title"),
+                    "snippet": h["snippet"],
+                }
+                for h in table_hits
+                if h.get("from_and_query", True)
+            ]
+            or_table_dicts = [
+                {
+                    "graphicId": h["entity_id"],
+                    "title": h["topic_title"],
+                    "parentTopicId": h.get("parent_topic_id"),
+                    "parentTopicTitle": h.get("parent_topic_title"),
+                    "snippet": h["snippet"],
+                }
+                for h in table_hits
+                if not h.get("from_and_query", True)
+            ]
             matched_tables: list[dict[str, Optional[str]]] = []
             seen_tbls: set[str] = set()
-            for h in table_hits:
-                if h["entity_id"] not in seen_tbls:
-                    seen_tbls.add(h["entity_id"])
-                    matched_tables.append({
-                        "graphicId": h["entity_id"],
-                        "title": h["topic_title"],
-                        "parentTopicId": h.get("parent_topic_id"),
-                        "parentTopicTitle": h.get("parent_topic_title"),
-                        "snippet": h["snippet"],
-                    })
+            # Priority: AND-matched tables -> linked (table N) tables -> qualified OR-matched tables.
+            for tbl in and_table_dicts + linked_tables + or_table_dicts:
+                gid = str(tbl.get("graphicId") or "")
+                if gid and gid not in seen_tbls:
+                    seen_tbls.add(gid)
+                    matched_tables.append(tbl)
                     if len(matched_tables) >= self._FTS_MAX_TABLE_HITS:
                         break
 
@@ -1166,6 +1199,119 @@ class ClinRefDatabase:
                 "matched_sections": matched_sections,
                 "matched_tables": matched_tables,
             }
+
+    _TABLE_REF_RE = re.compile(r"\b(?:table|tbl\.?)\s+(\d+[a-z]?)\b", re.IGNORECASE)
+
+    def _filter_tables_by_min_token_overlap(
+        self,
+        candidates: list[dict[str, Any]],
+        query_tokens: list[str],
+        min_overlap: int,
+    ) -> list[dict[str, Any]]:
+        if not candidates or self.fts is None:
+            return []
+        clean_terms = list(dict.fromkeys(
+            part
+            for raw in query_tokens
+            for part in re.split(r"[^a-z0-9]+", raw.lower())
+            if len(part) >= 2 or (len(part) == 1 and part.isdigit())
+        ))
+        if len(clean_terms) < min_overlap:
+            return []
+        query_stems = [(t, self._stem_word(t)) for t in clean_terms]
+        ids = list(dict.fromkeys(str(h["entity_id"]) for h in candidates))
+        body_by_id: dict[str, str] = {}
+        for i in range(0, len(ids), 200):
+            chunk = ids[i : i + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                rows = self.fts.execute(
+                    f"SELECT entity_id, body FROM fts_docs WHERE kind = 2 AND entity_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    body_by_id[str(row[0])] = str(row[1] or "")
+            except sqlite3.Error:
+                pass
+        kept: list[dict[str, Any]] = []
+        for h in candidates:
+            eid = str(h["entity_id"])
+            hay = f"{h.get('topic_title', '')} {h.get('heading', '')} {body_by_id.get(eid, h.get('snippet', ''))}".lower()
+            hay_tokens = {p for p in re.split(r"[^a-z0-9]+", hay) if p}
+            hay_stems = {self._stem_word(p) for p in hay_tokens}
+            overlap = sum(1 for tok, stem in query_stems if tok in hay_tokens or stem in hay_stems)
+            if overlap >= min_overlap:
+                kept.append(h)
+        return kept
+
+    def _resolve_linked_tables_for_sections(
+        self,
+        matched_sections: list[dict[str, Any]],
+    ) -> list[dict[str, Optional[str]]]:
+        if not matched_sections or self.fts is None:
+            return []
+        refs: list[tuple[str, str]] = []
+        seen_refs: set[tuple[str, str]] = set()
+        topic_titles: dict[str, str] = {}
+        for sec in matched_sections:
+            tid = str(sec.get("topicId") or "").strip()
+            if not tid:
+                continue
+            if sec.get("topicTitle"):
+                topic_titles.setdefault(tid, str(sec["topicTitle"]))
+            sid = str(sec.get("sectionId") or "").strip()
+            scan_text = ""
+            if sid:
+                try:
+                    row = self.fts.execute(
+                        "SELECT body FROM fts_docs WHERE kind = 1 AND entity_id = ? AND section_id = ? LIMIT 1",
+                        (tid, sid),
+                    ).fetchone()
+                    if row and row[0]:
+                        scan_text = str(row[0])
+                except sqlite3.Error:
+                    pass
+            if not scan_text:
+                scan_text = str(sec.get("snippet") or "")
+            if not scan_text:
+                continue
+            for m in self._TABLE_REF_RE.finditer(scan_text):
+                key = (tid, f"table {m.group(1).lower()}")
+                if key not in seen_refs:
+                    seen_refs.add(key)
+                    refs.append(key)
+        if not refs:
+            return []
+        linked: list[dict[str, Optional[str]]] = []
+        seen_gids: set[str] = set()
+        for tid, label in refs:
+            try:
+                rows = self.fts.execute(
+                    """
+                    SELECT g.graphic_id, d.topic_title, d.heading
+                    FROM graphic_topics g
+                    JOIN fts_docs d ON d.entity_id = g.graphic_id AND d.kind = 2
+                    WHERE g.topic_id = ? AND LOWER(g.table_label) = ?
+                    LIMIT 2
+                    """,
+                    (tid, label),
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            for row in rows:
+                gid = str(row[0] or "").strip()
+                if not gid or gid in BOILERPLATE_GRAPHIC_IDS or gid in seen_gids:
+                    continue
+                seen_gids.add(gid)
+                title = str(row[1] or row[2] or gid)
+                linked.append({
+                    "graphicId": gid,
+                    "title": title,
+                    "parentTopicId": tid,
+                    "parentTopicTitle": topic_titles.get(tid) or self.get_topic_title(tid) or tid,
+                    "snippet": f"Referenced as {label} in matched section",
+                })
+        return linked
 
     def _search_unidex(self, query: str) -> list[dict]:
         """Search unidex.en.sqlite for exact query → topic hits."""
