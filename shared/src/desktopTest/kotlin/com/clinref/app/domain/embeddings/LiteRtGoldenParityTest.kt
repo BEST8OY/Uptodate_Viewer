@@ -32,7 +32,8 @@ class LiteRtGoldenParityTest {
     @Test
     fun litertJvmMatchesGoldenVectorsWithinThreshold() = runTest {
         val modelFile = findRepoFile("models/embeddinggemma-2-text-270m.litertlm")
-        val goldenFile = findRepoFile("python_prototype/embedding_phase0/golden_vectors.json")
+        val goldenFile = findRepoFile("python_prototype/artifacts/golden_vectors.json")
+            ?: findRepoFile("python_prototype/embedding_phase0/golden_vectors.json")
         if (modelFile == null || goldenFile == null) {
             println("[LiteRtGoldenParityTest] Skipping (model=${modelFile != null}, golden=${goldenFile != null})")
             return@runTest

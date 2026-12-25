@@ -4,10 +4,10 @@ Whenever `clinref_fts5.db` is updated, rebuild the optional offline vector index
 
 1. **Upload inputs** as a private Kaggle dataset:
    - Updated `clinref_fts5.db.gz`
-   - **Re-zipped `python_prototype/`** (`clinref_m2.zip`) — required so Kaggle uses the cleaned natural-key schema v1 (no `doc_id`, single `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)`, blank `topic_title` on `kind = 1`, `2` `intent_prototypes`).
+   - **Re-zipped `python_prototype/`** (`./scripts/package_kaggle.sh` → `clinref_m2.zip`) — required so Kaggle uses the `src/clinref` layout and cleaned natural-key schema v1 (no `doc_id`, single `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)`, blank `topic_title` on `kind = 1`, `2` `intent_prototypes`).
    - Previous `clinref_embeddings.db` *(optional — enables incremental `--prev-index` reuse via `content_hash`, matched on natural key `(kind, entity_id, section_id, chunk_idx)` even when `fts_docs.id` shifts across UpToDate updates)*
-   - Local `python_prototype/embedding_phase0/golden_vectors.json` *(optional — enables automated parity check)*
-2. **Run `python_prototype/build_embeddings_kaggle.ipynb`:**
+   - Local `python_prototype/artifacts/golden_vectors.json` *(optional — enables automated parity check)*
+2. **Run `python_prototype/notebooks/build_embeddings_kaggle.ipynb`:**
    - Accelerator: **`GPU T4 x2`**, Internet: **On**, `MODE = "t4x2"`.
    - Builds mixed-dim MRL schema v1 (`max_seq_len = 2048`, `doc_prefix_mode = 'v1_plain'`):
      - `22,454` topics (`256-d`, carries `title` + `content_hash`)
@@ -23,7 +23,7 @@ Whenever `clinref_fts5.db` is updated, rebuild the optional offline vector index
 3. **Verify before deploying:**
    ```bash
    cd python_prototype
-   uv run python verify_embeddings.py verify --index ../clinref_embeddings.db
+   uv run clinref-verify-embeddings verify --index ../clinref_embeddings.db --fts-db ../clinref_fts5.db
    ```
    Confirm `index_check.ok == true`, `errors == []`, `golden_parity.min_cosine >= 0.97`, and matching SHA-256 against the Kaggle manifest.
    *(Note: if passing `--prev-index` from an older pre-cleanup DB that still has `doc_id`, `load_previous_index` reads only `(kind, entity_id, section_id, chunk_idx, content_hash, dim, scale, vector)` so it remains forward-compatible automatically!)*
@@ -35,5 +35,5 @@ Whenever `clinref_fts5.db` is updated, rebuild the optional offline vector index
 5. **Re-run calibration if model or prefix changes:**
    ```bash
    cd python_prototype
-   uv run python eval_embeddings.py full-eval --index ../clinref_embeddings.db --out-json embedding_phase0/m3_results.json
+   uv run clinref-eval-embeddings full-eval --index ../clinref_embeddings.db --out-json artifacts/caches/m3_results.json
    ```

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "clinref"
 version = "0.1.0"
@@ -29,3 +33,30 @@ embeddings = [
     "onnxruntime>=1.32.0",
     "tokenizers>=0.21.0",
 ]
+
+[project.scripts]
+clinref = "clinref.cli:main"
+clinref-build-embeddings = "clinref.embeddings.builder:main"
+clinref-verify-embeddings = "clinref.embeddings.verify:main"
+clinref-eval-embeddings = "clinref.evals.embeddings.runner:main"
+clinref-eval-prompt = "clinref.evals.prompt:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clinref"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "integration: requires root SQLite databases",
+    "e2e: runs full end-to-end agent scenarios",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
