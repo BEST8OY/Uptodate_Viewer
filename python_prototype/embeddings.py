@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -651,6 +652,10 @@ class TorchEmbedder:
             buckets.setdefault(b, []).append(idx)
 
         result = np.zeros((len(cleaned), NATIVE_DIM), dtype=np.float32)
+        total = len(cleaned)
+        done = 0
+        started = time.time()
+        last_log = started
         with torch.no_grad():
             for bucket_len in sorted(buckets):
                 indices = buckets[bucket_len]
@@ -684,6 +689,18 @@ class TorchEmbedder:
                     vec_np = normalize_matrix(vec_np)
                     for row_i, orig_idx in enumerate(slice_indices):
                         result[orig_idx] = vec_np[row_i]
+                    done += real_count
+                    now = time.time()
+                    if done >= total or now - last_log >= 15.0:
+                        elapsed = now - started
+                        rate = done / elapsed if elapsed > 0 else 0.0
+                        eta = (total - done) / rate if rate > 0 else 0.0
+                        print(
+                            f"  [torch] {done}/{total} (bucket={bucket_len}, {rate:.1f} items/s, "
+                            f"elapsed={elapsed:.0f}s, eta={eta:.0f}s)",
+                            flush=True,
+                        )
+                        last_log = now
         return result
 
     def embed_texts(
@@ -697,21 +714,41 @@ class TorchEmbedder:
         cleaned = [_trim_text(t) for t in texts]
         if self.static_buckets:
             return self._embed_with_static_buckets(cleaned, batch_size=batch_size)
-        # Length-sort within the call to minimize padding waste on GPU.
+        # Length-sort across the whole bucket window to minimize padding waste on GPU.
         order = sorted(range(len(cleaned)), key=lambda idx: len(cleaned[idx]))
-        sorted_texts = [cleaned[i] for i in order]
-        # Never pass prompt_name: texts are already manually prefixed in embeddings.py.
-        encoded = self._model.encode(
-            sorted_texts,
-            batch_size=batch_size,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
-        arr = normalize_matrix(np.asarray(encoded, dtype=np.float32))
-        result = np.zeros_like(arr)
-        for sorted_idx, original_idx in enumerate(order):
-            result[original_idx] = arr[sorted_idx]
+        total = len(order)
+        result = np.zeros((total, NATIVE_DIM), dtype=np.float32)
+        # Process in sub-slices so long bucket flushes emit live items/s + ETA every ~15s.
+        slice_size = max(batch_size * 4, 128)
+        started = time.time()
+        last_log = started
+        done = 0
+        for start in range(0, total, slice_size):
+            batch_indices = order[start : start + slice_size]
+            batch_texts = [cleaned[i] for i in batch_indices]
+            # Never pass prompt_name: texts are already manually prefixed in embeddings.py.
+            encoded = self._model.encode(
+                batch_texts,
+                batch_size=batch_size,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
+            arr = normalize_matrix(np.asarray(encoded, dtype=np.float32))
+            for row_idx, original_idx in enumerate(batch_indices):
+                result[original_idx] = arr[row_idx]
+            done += len(batch_indices)
+            now = time.time()
+            if total > slice_size and (done >= total or now - last_log >= 15.0):
+                elapsed = now - started
+                rate = done / elapsed if elapsed > 0 else 0.0
+                eta = (total - done) / rate if rate > 0 else 0.0
+                print(
+                    f"  [torch] {done}/{total} ({rate:.1f} items/s, "
+                    f"elapsed={elapsed:.0f}s, eta={eta:.0f}s)",
+                    flush=True,
+                )
+                last_log = now
         return result
 
     def close(self) -> None:
