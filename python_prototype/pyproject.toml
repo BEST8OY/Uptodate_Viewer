@@ -23,3 +23,9 @@ agent = [
     "langgraph>=1.2.9",
     "litellm>=1.93.0",
 ]
+embeddings = [
+    "litert-lm>=0.21.0",
+    "numpy>=2.0.0",
+    "onnxruntime>=1.32.0",
+    "tokenizers>=0.21.0",
+]

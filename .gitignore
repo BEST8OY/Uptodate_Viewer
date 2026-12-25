@@ -45,5 +45,10 @@ eval_report.json
 eval_*.json
 python_prototype/eval_*.json
 
+# Local embedding models and Phase 0 benchmark artifacts
+models/
+python_prototype/.embedding_cache/
+python_prototype/embedding_phase0/
+
 # Session dumps
 dsh-session-*/
