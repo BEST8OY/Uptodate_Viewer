@@ -34,6 +34,11 @@
 -dontwarn javax.annotation.**
 -dontwarn org.checkerframework.**
 
+# LiteRT-LM on-device EmbeddingGemma 2 runtime (verify manifest merge & R8 in Android CI)
+-keep class com.google.ai.edge.litertlm.** { *; }
+-dontwarn com.google.ai.edge.litert.**
+-dontwarn com.google.gson.**
+
 
 
 

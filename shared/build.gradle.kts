@@ -92,6 +92,7 @@ kotlin {
                 implementation(libs.activity.compose)
                 implementation(libs.koog.http.client.okhttp)
                 implementation(libs.koog.utils.jvm)
+                implementation(libs.litertlm.android)
             }
         }
 
@@ -100,6 +101,7 @@ kotlin {
                 implementation(libs.koog.http.client.okhttp)
                 implementation(libs.koog.utils.jvm)
                 implementation(libs.kotlinx.coroutines.swing)
+                implementation(libs.litertlm.jvm)
             }
         }
 

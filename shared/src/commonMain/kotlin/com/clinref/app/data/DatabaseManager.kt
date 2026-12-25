@@ -29,6 +29,7 @@ class DatabaseManager(
     companion object {
         const val FTS_DB_FILE = "clinref_fts5.db"
         const val PATHWAYS_DB_FILE = "utdpathways.db"
+        const val EMBEDDINGS_DB_FILE = "clinref_embeddings.db"
         val DB_FILES = listOf(
             "unidex.en.sqlite",
             "utdtoc.db",
@@ -91,6 +92,9 @@ class DatabaseManager(
 
     fun hasPathwaysDb(): Boolean = hasOptionalDb(PATHWAYS_DB_FILE)
     fun getPathwaysDbOrNull(): SQLiteConnection? = getOptionalDbOrNull(PATHWAYS_DB_FILE)
+
+    fun hasEmbeddingsDb(): Boolean = hasOptionalDb(EMBEDDINGS_DB_FILE)
+    fun getEmbeddingsDbOrNull(): SQLiteConnection? = getOptionalDbOrNull(EMBEDDINGS_DB_FILE)
 
     private fun hasOptionalDb(dbName: String): Boolean {
         val dir = dbDirectory ?: return false

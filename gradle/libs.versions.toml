@@ -27,6 +27,7 @@ mockk = "1.14.13"
 coroutinesTest = "1.11.0"
 kover = "0.9.11"
 turbine = "1.2.1"
+litertlm = "0.21.0"
 
 [libraries]
 compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose-plugin" }
@@ -82,6 +83,10 @@ koin-compose-viewmodel = { group = "io.insert-koin", name = "koin-compose-viewmo
 
 # Zstandard decompression (pure-Kotlin multiplatform codec)
 kzstd = { group = "org.meshtastic", name = "kzstd", version.ref = "kzstd" }
+
+# On-device EmbeddingGemma 2 runtime (LiteRT-LM)
+litertlm-jvm = { group = "com.google.ai.edge.litertlm", name = "litertlm-jvm", version.ref = "litertlm" }
+litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlm" }
 
 # Testing
 junit = { group = "junit", name = "junit", version.ref = "junit" }
