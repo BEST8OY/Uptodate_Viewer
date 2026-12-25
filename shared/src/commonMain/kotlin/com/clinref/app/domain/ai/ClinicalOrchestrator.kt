@@ -753,7 +753,12 @@ class ClinicalOrchestrator(
 
     /**
      * Extract per-section excerpts cleanly from [TopicSectionsResponse.markdown] so
-     * sections 2–4 are never clipped off by a single global `.take(450)`.
+     * sections 2–6 are never clipped off by a single global `.take(450)`.
+     *
+     * Matches `MedicalDatabaseTools`'s `=== Section: $sid ===` delimiters first (mirroring
+     * `TurnContextAccumulator.extractSectionText` and Python `hybrid_retrieval.py`), stripping
+     * the header even for single-section batches so subsumption stub checks always match.
+     * Falls back to `### ` headings when `=== Section: ` markers are absent.
      */
     private fun extractSectionExcerpts(
         markdown: String,
@@ -761,13 +766,29 @@ class ClinicalOrchestrator(
         sectionTitles: Map<String, String>
     ): Map<String, String> {
         if (sectionIds.isEmpty() || markdown.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>(sectionIds.size)
+
+        if (markdown.contains("=== Section: ")) {
+            for (sid in sectionIds) {
+                val marker = "=== Section: $sid ==="
+                val start = markdown.indexOf(marker)
+                if (start == -1) continue
+                val textStart = start + marker.length
+                val next = markdown.indexOf("=== Section: ", textStart)
+                val block = (if (next != -1) markdown.substring(textStart, next) else markdown.substring(textStart)).trim()
+                if (block.isNotEmpty()) {
+                    out[sid] = block
+                }
+            }
+            if (out.isNotEmpty()) return out
+        }
+
         if (sectionIds.size == 1) {
             return mapOf(sectionIds.first() to markdown.trim())
         }
         val blocks = markdown.split(Regex("""(?m)^(?=###\s+)"""))
             .map { it.trim() }
             .filter { it.isNotBlank() }
-        val out = LinkedHashMap<String, String>(sectionIds.size)
         for (sid in sectionIds) {
             val title = sectionTitles[sid]?.trim().orEmpty()
             val matched = if (title.isNotEmpty()) {
@@ -913,7 +934,12 @@ class ClinicalOrchestrator(
 
         // Merge M1 linked/AND tables FIRST (gated by semantic floor), then semantic 768-d tables.
         val m1TableIds = resp.matchedTables.map { it.graphicId }
+        val m1TableSet = m1TableIds.toSet()
         val m1TableScores = if (m1TableIds.isNotEmpty()) service.scoreTablesById(m1TableIds, queryVec) else emptyMap()
+        val filteredM1TableIds = m1TableIds.filter { gid ->
+            val sc = m1TableScores[gid]
+            sc != null && sc < service.config.m1TableMinSemanticScore
+        }
         val selectedTableIds = HybridSearchRanker.selectPrefetchTables(
             m1MatchedTableIds = m1TableIds,
             semanticTables = outcome.topTables,
@@ -1032,6 +1058,28 @@ class ClinicalOrchestrator(
         }
 
         val finalItems = fusedItems.ifEmpty { resp.results.take(DEFAULT_SEARCH_RESULTS) }
+        val secSummary = if (prefetchedSectionEntries.isEmpty()) "none" else prefetchedSectionEntries.joinToString(", ") {
+            "${it.topicId}#${it.sectionId} (${it.excerpt.length}c)"
+        }
+        val tblSummary = if (prefetchedTableEntries.isEmpty()) "none" else prefetchedTableEntries.joinToString(", ") {
+            val tag = if (it.graphicId in m1TableSet) "[M1]" else ""
+            "${it.graphicId}$tag (${it.excerpt.length}c)"
+        }
+        val filteredSummary = if (filteredM1TableIds.isEmpty()) "" else {
+            " | filteredM1=" + filteredM1TableIds.joinToString(",") { gid ->
+                "$gid(${"%.3f".format(m1TableScores[gid] ?: 0f)})"
+            }
+        }
+        val gateNote = if (outcome.triage.isLowConfidence) " [Prefetch Gated: lowConf]" else ""
+        Log.i(
+            TAG,
+            "[local_prefetch]$gateNote maxTopicSim=${"%.3f".format(outcome.triage.maxTopicSim)} " +
+                "lowConf=${outcome.triage.isLowConfidence} drug=${outcome.triage.needsDrugMonograph} " +
+                "table=${outcome.triage.needsTableData} preg=${outcome.triage.isPregnancyOrLactation} " +
+                "ped=${outcome.triage.isPediatric} match=${resp.matchType} | " +
+                "sections(${prefetchedSectionEntries.size})=[$secSummary] | " +
+                "tables(${prefetchedTableEntries.size})=[$tblSummary]$filteredSummary"
+        )
         val updatedResp = resp.copy(
             results = finalItems,
             matchedSections = mergedSections.take(8),

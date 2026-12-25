@@ -32,6 +32,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -266,5 +267,120 @@ class Milestone5HybridIntegrationTest {
         assertTrue(stage1PromptText.contains("graphicId=52349"))
         assertTrue(result.topicRefs.isNotEmpty() || result.graphicRefs.isNotEmpty())
         assertTrue(result.content.contains("Psyllium"))
+    }
+
+    @Test
+    fun preRunLocalPrefetchSplitsSectionDelimitersAndDropsSubsumptionStubsFromManifest() = runTest {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.getTopicTitle("2636") } returns "Management of chronic constipation"
+        every { tools.searchTopics("fiber constipation") } returns SearchTopicsResponse(
+            query = "fiber constipation",
+            results = listOf(SearchResultTopicItem("2636", "Management of chronic constipation")),
+            matchType = "multi_token"
+        )
+        every { tools.getTopicSectionsText("2636", listOf("H1", "H2", "H3")) } returns com.clinref.app.data.TopicSectionsResponse(
+            topicId = "2636",
+            topicTitle = "Management of chronic constipation",
+            sectionTitles = mapOf("H1" to "Optimizing fiber", "H2" to "Subsumed child", "H3" to "Second distinct"),
+            markdown = "=== Section: H1 ===\n" +
+                "Parent fiber prose. ".repeat(30) +
+                "\n\n=== Section: H2 ===\n(Content included in section [H1] above)\n\n" +
+                "=== Section: H3 ===\nDISTINCT_SECOND_MARKER_ABC"
+        )
+
+        val fakeVec = FloatArray(768) { if (it == 0) 1f else 0f }
+        val service = mockk<SemanticRetrievalService>()
+        every { service.isTier1Ready } returns true
+        every { service.isTier2Ready } returns true
+        every { service.config } returns HybridFusionConfig()
+        every { service.scoreTablesById(any(), any()) } returns emptyMap()
+        coEvery { service.embedSearchVector768("fiber constipation") } returns fakeVec
+        every { service.rerankTopicsAndSections(any(), any(), fakeVec) } returns LocalHybridOutcome(
+            rankedTopicIds = listOf("2636"),
+            topicHitsById = mapOf("2636" to VectorHit("2636", 0.85f, 1, "2636", null, 0, "medical_review", "Management of chronic constipation", "")),
+            topSections = listOf(
+                VectorHit("2636#H1", 0.88f, 1, "2636", "H1", 0, "medical_review", "Management of chronic constipation", "Optimizing fiber"),
+                VectorHit("2636#H2", 0.86f, 1, "2636", "H2", 0, "medical_review", "Management of chronic constipation", "Subsumed child"),
+                VectorHit("2636#H3", 0.84f, 1, "2636", "H3", 0, "medical_review", "Management of chronic constipation", "Second distinct")
+            ),
+            topTables = emptyList(),
+            intents = IntentScores.EMPTY,
+            triage = LocalRetrievalTriage(
+                isLowConfidence = false,
+                needsDrugMonograph = false,
+                needsTableData = false,
+                isPediatric = false,
+                isPregnancyOrLactation = false,
+                maxTopicSim = 0.85f,
+                topMargin = 0.04f,
+                prefetchedSectionCount = 3
+            ),
+            maxTopicSim = 0.85f
+        )
+
+        val capturedPrompts = mutableListOf<ai.koog.prompt.Prompt>()
+        val capturedStage2Prompts = mutableListOf<ai.koog.prompt.Prompt>()
+        val fakeExecutor = object : ai.koog.prompt.executor.model.PromptExecutor() {
+            override suspend fun execute(
+                prompt: ai.koog.prompt.Prompt,
+                model: ai.koog.prompt.llm.LLModel,
+                tools: List<ai.koog.agents.core.tools.ToolDescriptor>
+            ): ai.koog.prompt.message.Message.Assistant {
+                capturedPrompts.add(prompt)
+                return ai.koog.prompt.message.Message.Assistant(
+                    content = "Evidence retrieved.",
+                    metaInfo = ai.koog.prompt.message.ResponseMetaInfo(ai.koog.utils.time.KoogClock.System.now())
+                )
+            }
+
+            override fun executeStreaming(
+                prompt: ai.koog.prompt.Prompt,
+                model: ai.koog.prompt.llm.LLModel,
+                tools: List<ai.koog.agents.core.tools.ToolDescriptor>
+            ): kotlinx.coroutines.flow.Flow<ai.koog.prompt.streaming.StreamFrame> {
+                capturedStage2Prompts.add(prompt)
+                return kotlinx.coroutines.flow.flowOf(
+                    ai.koog.prompt.streaming.StreamFrame.TextDelta("**Fiber works.**")
+                )
+            }
+
+            override suspend fun moderate(
+                prompt: ai.koog.prompt.Prompt,
+                model: ai.koog.prompt.llm.LLModel
+            ): ai.koog.prompt.dsl.ModerationResult =
+                ai.koog.prompt.dsl.ModerationResult(isHarmful = false, categories = emptyMap())
+
+            override fun close() = Unit
+        }
+
+        val orchestrator = com.clinref.app.domain.ai.ClinicalOrchestrator(
+            medicalDatabaseTools = tools,
+            semanticRetrievalService = service
+        )
+        val model = ai.koog.prompt.llm.LLModel(
+            provider = ai.koog.prompt.llm.LLMProvider.OpenAI,
+            id = "test-model"
+        )
+        orchestrator.runTurn(
+            question = "fiber constipation",
+            patientProfile = com.clinref.app.domain.ai.PatientProfile(),
+            chatHistory = emptyList(),
+            executor = fakeExecutor,
+            model = model,
+            providerParams = null,
+            streamingManager = com.clinref.app.domain.ai.StreamingManager()
+        )
+
+        val stage1Text = capturedPrompts.first().messages.joinToString("\n") { it.toString() }
+        assertTrue(stage1Text.contains("sectionId=H1"))
+        assertFalse(stage1Text.contains("sectionId=H2"))
+        assertFalse(stage1Text.contains("=== Section: H1 ==="))
+        assertTrue(stage1Text.contains("DISTINCT_SECOND_MARKER_ABC"))
+
+        val stage2Text = capturedStage2Prompts.first().messages.joinToString("\n") { it.toString() }
+        assertTrue(stage2Text.contains("Parent fiber prose."))
+        assertTrue(stage2Text.contains("DISTINCT_SECOND_MARKER_ABC"))
+        assertFalse(stage2Text.contains("<local_prefetch_manifest>"))
+        assertFalse(stage2Text.contains("(Content included in section [H1] above)"))
     }
 }
