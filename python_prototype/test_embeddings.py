@@ -525,8 +525,18 @@ class TestEvalHarness:
             "table",
             "section",
             "negative",
+            "pregnancy",
+            "population",
+            "audience",
+            "multi_entity",
+            "algorithm",
+            "negative_near",
         }
         assert {q["category"] for q in eval_embeddings.QUERIES} <= allowed
+        full_ids = [q["id"] for q in eval_embeddings.FULL_QUERIES]
+        assert len(full_ids) == len(set(full_ids))
+        assert {q["category"] for q in eval_embeddings.FULL_QUERIES} <= allowed
+        assert len(full_ids) >= 200
 
     def test_compute_metrics_supports_any_of_and_multi_group(self):
         single = eval_embeddings.compute_metrics(["b", "a", "c"], [["a", "z"]])
