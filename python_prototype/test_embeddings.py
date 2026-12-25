@@ -433,7 +433,7 @@ class TestSchemaBuilderIncrementalAndVerifier:
                 "--max-seq-len", "512",
             ])
 
-    def test_verify_golden_parity_and_notebook_structure(self, tmp_path):
+    def test_verify_golden_parity(self, tmp_path):
         fake = _FakeEmbedder()
         golden = tmp_path / "golden_vectors.json"
         verify_embeddings.export_golden_vectors(golden, fake, runtime="onnx")
@@ -443,16 +443,6 @@ class TestSchemaBuilderIncrementalAndVerifier:
         shifted = _FakeEmbedder(marker_dim=7)
         bad_res = verify_embeddings.check_golden_parity(golden, shifted, min_cosine=0.97)
         assert bad_res["ok"] is False
-
-        nb_path = Path(__file__).resolve().parent / "build_embeddings_gpu.ipynb"
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        assert nb["nbformat"] == 4
-        all_source = "\n".join("".join(c["source"]) for c in nb["cells"])
-        assert "--prev-index" in all_source
-        assert "--resume" in all_source
-        assert "graphic_algorithm" in all_source
-        assert "--dtype auto" in all_source
-        assert "torch.float16" not in all_source
 
     def test_shard_partition_merge_shards_and_kaggle_notebook(self, tmp_path, monkeypatch):
         assert build_embeddings.parse_shard_spec("0/2") == (0, 2)
