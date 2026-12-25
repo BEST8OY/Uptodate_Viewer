@@ -16,6 +16,10 @@ android {
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionCode = 1
         versionName = "1.0"
+        ndk {
+            // minSdk = 35 targets 64-bit ARM devices; drops ~19 MB of unused x86/x86_64/armeabi-v7a native libs.
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -39,6 +43,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // Runtime uses Backend.CPU (YNNPACK/XNNPACK); exclude unused ~2 MB GPU accelerator library.
+            excludes += "**/libLiteRtClGlAccelerator.so"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

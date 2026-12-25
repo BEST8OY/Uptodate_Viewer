@@ -78,12 +78,37 @@ class HybridSearchRankerTest {
 
     @Test
     fun linkedTablesPrecedeSemanticTablesAndRespectTableCriteriaCap() {
-        val sem = listOf(hit("59746", 0.88f, kind = 2), hit("60000", 0.85f, kind = 2), hit("60001", 0.82f, kind = 2))
+        val sem = listOf(
+            hit("59746", 0.88f, kind = 2),
+            hit("60000", 0.85f, kind = 2),
+            hit("60001", 0.82f, kind = 2),
+            hit("60002", 0.80f, kind = 2)
+        )
         val normal = HybridSearchRanker.selectPrefetchTables(listOf("52349"), sem, needsTableData = false)
-        assertEquals(listOf("52349", "59746"), normal)
+        assertEquals(listOf("52349", "59746", "60000", "60001"), normal)
 
         val tableQuery = HybridSearchRanker.selectPrefetchTables(listOf("52349"), sem, needsTableData = true)
         assertEquals(listOf("52349", "59746", "60000", "60001"), tableQuery)
+    }
+
+    @Test
+    fun selectDiverseSectionsCapsPerTopicAndBackfillsRemainingSlots() {
+        val hits = listOf(
+            hit("A#1", 0.95f, topicId = "A", sectionId = "1"),
+            hit("A#2", 0.94f, topicId = "A", sectionId = "2"),
+            hit("A#3", 0.93f, topicId = "A", sectionId = "3"),
+            hit("A#4", 0.92f, topicId = "A", sectionId = "4"),
+            hit("B#1", 0.85f, topicId = "B", sectionId = "1"),
+            hit("B#2", 0.84f, topicId = "B", sectionId = "2"),
+            hit("C#1", 0.80f, topicId = "C", sectionId = "1")
+        )
+        val selected = HybridSearchRanker.selectDiverseSections(hits)
+        assertEquals(6, selected.size)
+        assertEquals(listOf("A#1", "A#2", "A#3", "B#1", "B#2", "C#1"), selected.map { it.id })
+
+        // Backfills from deferred A#4 when fewer than 6 diverse sections exist.
+        val singleTopic = hits.take(4)
+        assertEquals(4, HybridSearchRanker.selectDiverseSections(singleTopic).size)
     }
 
     @Test

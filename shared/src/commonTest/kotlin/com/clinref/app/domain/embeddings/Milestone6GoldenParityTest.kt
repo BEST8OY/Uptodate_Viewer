@@ -21,7 +21,7 @@ class Milestone6GoldenParityTest {
             semanticTables = listOf(vec("59746", 0.90f, kind = 2), vec("60001", 0.85f, kind = 2)),
             needsTableData = false
         )
-        assertEquals(listOf("52349", "59746"), selected)
+        assertEquals(listOf("52349", "59746", "60001"), selected)
     }
 
     @Test
@@ -56,8 +56,9 @@ class Milestone6GoldenParityTest {
         assertTrue(cfg.pinExact)
         assertEquals(2, cfg.pinCount)
         assertEquals(30, cfg.tier2ShortlistSize)
-        assertEquals(4, cfg.prefetchSectionK)
-        assertEquals(2, cfg.prefetchTableK)
+        assertEquals(6, cfg.prefetchSectionK)
+        assertEquals(3, cfg.maxPrefetchSectionsPerTopic)
+        assertEquals(4, cfg.prefetchTableK)
         assertEquals(4, cfg.prefetchTableMaxK)
     }
 }

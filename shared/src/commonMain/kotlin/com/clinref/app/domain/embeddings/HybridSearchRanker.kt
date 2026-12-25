@@ -15,8 +15,9 @@ data class HybridFusionConfig(
     val lexicalPool: Int = 50,
     val tier2ShortlistSize: Int = 30,
     val tier2BlendWeight: Float = 0.25f,
-    val prefetchSectionK: Int = 4,
-    val prefetchTableK: Int = 2,
+    val prefetchSectionK: Int = 6,
+    val maxPrefetchSectionsPerTopic: Int = 3,
+    val prefetchTableK: Int = 4,
     val prefetchTableMaxK: Int = 4,
     val lowConfidenceThreshold: Float = 0.76f,
     val previewExcerptCharsPerItem: Int = 250,
@@ -186,6 +187,42 @@ object HybridSearchRanker {
         }
         val seen = finalShortlist.toSet()
         return finalShortlist + tier1.rankedIds.filter { it !in seen }
+    }
+
+    /**
+     * Select up to `config.prefetchSectionK` (default `6`) highest-scoring Tier 2 sections
+     * with a per-topic diversity cap (`config.maxPrefetchSectionsPerTopic`, default `3`) so a
+     * single long review never crowds out a complementary drug monograph or guideline topic.
+     * Backfills from deferred hits if fewer than `prefetchSectionK` diverse sections exist.
+     */
+    fun selectDiverseSections(
+        sectionHits: List<VectorHit>,
+        config: HybridFusionConfig = HybridFusionConfig()
+    ): List<VectorHit> {
+        val cap = config.prefetchSectionK
+        if (cap <= 0 || sectionHits.isEmpty()) return emptyList()
+        val perTopicCap = config.maxPrefetchSectionsPerTopic.coerceAtLeast(1)
+        val countByTopic = HashMap<String, Int>()
+        val selected = ArrayList<VectorHit>(minOf(cap, sectionHits.size))
+        val deferred = ArrayList<VectorHit>()
+
+        for (hit in sectionHits) {
+            if (selected.size >= cap) break
+            val used = countByTopic[hit.topicId] ?: 0
+            if (used < perTopicCap) {
+                selected.add(hit)
+                countByTopic[hit.topicId] = used + 1
+            } else {
+                deferred.add(hit)
+            }
+        }
+        if (selected.size < cap && deferred.isNotEmpty()) {
+            for (hit in deferred) {
+                if (selected.size >= cap) break
+                selected.add(hit)
+            }
+        }
+        return selected
     }
 
     /**

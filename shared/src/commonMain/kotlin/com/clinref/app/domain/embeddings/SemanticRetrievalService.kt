@@ -98,7 +98,7 @@ class SemanticRetrievalService(
         semTopics.forEach { topicHitsById.putIfAbsent(it.topicId, it) }
         semCalcs.forEach { topicHitsById.putIfAbsent(it.id, it) }
 
-        val topSections = secHits.take(config.prefetchSectionK)
+        val topSections = HybridSearchRanker.selectDiverseSections(secHits, config)
         val triage = HybridSearchRanker.triage(
             topicRanking = tier1,
             intents = intents,
