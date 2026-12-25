@@ -1,20 +1,31 @@
 """Local EmbeddingGemma 2 text embedding helpers for ClinRef.
 
 This module is intentionally standalone from the LangGraph agent so offline index
-builders and benchmarks can reuse the exact prompt formatting and vector storage
-logic without pulling in LLM dependencies.
+builders and benchmarks can reuse the exact prompt formatting, chunking, MRL
+truncation, quantization, and vector storage logic without pulling in LLM
+dependencies.
 
-Supported local runtimes:
+Supported runtimes:
+- ``torch``: PyTorch / sentence-transformers CUDA (or CPU) backend for batched
+  workstation/Colab builds. NEVER uses ``float16`` (uses ``bfloat16`` when
+  supported, otherwise ``float32``).
 - ``litert``: LiteRT-LM Python package using the ``.litertlm`` bundle (same
   runtime family as the KMP app).
 - ``onnx``: ONNX Runtime + Hugging Face ``tokenizers`` using the quantized
   ``onnx-community/embeddinggemma-2-ONNX`` export (CPU friendly).
 
-Model facts (EmbeddingGemma 2 text 270M):
+Model facts (EmbeddingGemma 2 text 270M, Apache 2.0):
 - 768 native dimensions, Matryoshka truncation to 512/256/128 (renormalized).
-- Asymmetric retrieval prefixes are mandatory for best quality:
-  query   = "task: search result | query: {query}"
-  document = "title: {title} | text: {content}"
+- Native 8,192-token context window; Milestone 2 builds at ``max_seq_len=2048``
+  with sliding-window chunking for outliers.
+- Task instruction prefixes steer query embeddings:
+  - ``search``:              "task: search result | query: {query}"
+  - ``question_answering``:  "task: question answering | query: {query}"
+  - ``classification``:      "task: classification | query: {query}"
+  - ``sentence_similarity``: "task: sentence similarity | query: {query}"
+- Document prefix variants (A/B-tested in Milestone 3):
+  - ``v1_plain``: "title: {title} | text: {content}"
+  - ``v2_task``:  "task: search result | title: {title} | text: {content}"
 """
 from __future__ import annotations
 
@@ -22,7 +33,7 @@ import hashlib
 import sqlite3
 import tempfile
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -33,15 +44,76 @@ DEFAULT_LITERT_MODEL_FILENAME = "embeddinggemma-2-text-270m.litertlm"
 DEFAULT_ONNX_FILENAME = "model_q4.onnx"
 
 MODEL_ID = "embeddinggemma-2-text-270m"
+HF_TORCH_MODEL_ID = "google/embeddinggemma-2"
 MODEL_URL = (
     "https://huggingface.co/litert-community/"
     "embeddinggemma-2-text-270m-litert-lm"
 )
 NATIVE_DIM = 768
 SUPPORTED_DIMS = (128, 256, 512, 768)
-QUERY_TASK_PREFIX = "task: search result | query: "
-DOCUMENT_PREFIX = "title: {title} | text: {content}"
 EMBEDDING_SCHEMA_VERSION = 1
+TOPIC_SUMMARY_VERSION = 2  # Prioritizes "Summary and Recommendations" + H1/H2 outline
+
+TASK_PREFIXES: dict[str, str] = {
+    "search": "task: search result | query: ",
+    "question_answering": "task: question answering | query: ",
+    "classification": "task: classification | query: ",
+    "sentence_similarity": "task: sentence similarity | query: ",
+}
+QUERY_TASK_PREFIX = TASK_PREFIXES["search"]
+
+DOC_PREFIX_TEMPLATES: dict[str, str] = {
+    "v1_plain": "title: {title} | text: {content}",
+    "v2_task": "task: search result | title: {title} | text: {content}",
+}
+DEFAULT_DOC_PREFIX_MODE = "v1_plain"
+DOCUMENT_PREFIX = DOC_PREFIX_TEMPLATES[DEFAULT_DOC_PREFIX_MODE]
+
+# Subtype priority when selecting diverse parent topics for kind=2 table context.
+PARENT_SUBTYPE_PRIORITY: dict[str, int] = {
+    "medical_review": 0,
+    "medical_society_guidelines": 1,
+    "drug_general": 2,
+    "drug_pediatric": 3,
+    "medical_basics": 4,
+    "medical_patient": 5,
+    "drug_patient": 6,
+    "drug_international": 7,
+}
+
+# Precomputed zero-LLM classification prototypes (task: classification | query: ...).
+DEFAULT_INTENT_PROTOTYPES: tuple[tuple[str, str, str], ...] = (
+    (
+        "drug_monograph",
+        "Drug dosing / monograph",
+        "specific medication dosing, renal or hepatic adjustment, contraindications, adverse effects, or drug-drug interactions",
+    ),
+    (
+        "table_criteria",
+        "Reference table / criteria",
+        "reference table, comparison chart, dosing table, diagnostic criteria, staging, or clinical severity score point values",
+    ),
+    (
+        "pediatric",
+        "Pediatric population",
+        "infants, neonates, children, adolescents, pediatric dosing, or childhood medical management",
+    ),
+    (
+        "pregnancy_lactation",
+        "Pregnancy / lactation",
+        "pregnant patients, prenatal care, obstetrics, postpartum, lactation, breastfeeding, or teratogenic safety",
+    ),
+    (
+        "diagnostic_workup",
+        "Diagnosis / workup",
+        "clinical presentation, differential diagnosis, laboratory testing, imaging, diagnostic criteria, or initial evaluation",
+    ),
+    (
+        "management",
+        "Treatment / management",
+        "first-line therapy, initial treatment, pharmacologic and nonpharmacologic management, or follow-up guidelines",
+    ),
+)
 
 # Boilerplate headings that add little semantic signal for topic-level summaries.
 _TOPIC_SKIP_HEADING_PREFIXES = (
@@ -69,29 +141,154 @@ _TOPIC_SKIP_HEADING_PREFIXES = (
     "disclaimer",
 )
 
+# Default approximate char-per-token ratios used for conservative outlier chunking.
+_CHARS_PER_TOKEN_PROSE = 3.5
+_CHARS_PER_TOKEN_TABLE = 2.5
+DEFAULT_MAX_CHUNKS = 16
+
 
 # ---------------------------------------------------------------------------
-# Prompt formatting
+# Prompt formatting, hashing & chunking
 # ---------------------------------------------------------------------------
 
 def _trim_text(value: Optional[str]) -> str:
     return (value or "").strip()
 
 
-def format_query(text: str) -> str:
-    """Format a query with EmbeddingGemma's asymmetric search task prefix."""
-    return f"{QUERY_TASK_PREFIX}{_trim_text(text)}"
+def compute_content_hash(text: str) -> str:
+    """Deterministic 64-bit SHA-256 hex digest for incremental rebuild checks."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def format_document(title: Optional[str], content: Optional[str]) -> str:
-    """Format a document as ``title: ... | text: ...`` (trimmed)."""
+def doc_natural_key(
+    kind: int,
+    entity_id: str,
+    section_id: Optional[str],
+    chunk_idx: int = 0,
+) -> tuple[int, str, str, int]:
+    """Stable key across ``clinref_fts5.db`` rebuilds where ``fts_docs.id`` may shift."""
+    return (int(kind), str(entity_id), str(section_id or ""), int(chunk_idx))
+
+
+def format_query(text: str, *, task: str = "search") -> str:
+    """Format a query with EmbeddingGemma's task instruction prefix."""
+    key = task.lower().strip()
+    if key not in TASK_PREFIXES:
+        raise ValueError(f"Unsupported task {task!r}; expected one of {tuple(TASK_PREFIXES)}")
+    return f"{TASK_PREFIXES[key]}{_trim_text(text)}"
+
+
+def format_document(
+    title: Optional[str],
+    content: Optional[str],
+    *,
+    doc_prefix_mode: str = DEFAULT_DOC_PREFIX_MODE,
+) -> str:
+    """Format a document using ``v1_plain`` or ``v2_task`` template."""
+    if doc_prefix_mode not in DOC_PREFIX_TEMPLATES:
+        raise ValueError(
+            f"Unsupported doc_prefix_mode {doc_prefix_mode!r}; "
+            f"expected one of {tuple(DOC_PREFIX_TEMPLATES)}"
+        )
     clean_title = _trim_text(title) or "none"
     clean_content = _trim_text(content)
-    return f"title: {clean_title} | text: {clean_content}"
+    return DOC_PREFIX_TEMPLATES[doc_prefix_mode].format(
+        title=clean_title,
+        content=clean_content,
+    )
 
 
-def format_fts_doc(row: Mapping[str, Any]) -> str:
-    """Format an ``fts_docs`` row (kind 1/2/3) as an embedding document."""
+def _normalize_parent_label(title: str) -> str:
+    clean = _trim_text(title)
+    for prefix in ("Patient education: ", "patient education: "):
+        if clean.startswith(prefix):
+            clean = clean[len(prefix):]
+    for suffix in (" (The Basics)", " (Beyond the Basics)", " (the basics)", " (beyond the basics)"):
+        if clean.endswith(suffix):
+            clean = clean[: -len(suffix)]
+    return clean.strip()
+
+
+def format_parent_context_prefix(
+    parent_titles: Optional[Sequence[tuple[str, str]]],
+    *,
+    max_parents: int = 16,
+    max_chars: int = 800,
+) -> str:
+    """Format diverse ``(topic_title, table_label)`` parent cues for kind=2 tables.
+
+    Strips repetitive ``Patient education:`` / ``(The Basics)`` / ``(Beyond the Basics)``
+    wrappers before deduplicating so shared tables capture far more distinct clinical
+    contexts (e.g. constipation, high-fiber diet, pregnancy) inside ~100 tokens.
+    """
+    if not parent_titles:
+        return ""
+    parts: list[str] = []
+    seen: set[str] = set()
+    used = 0
+    for title, label in parent_titles:
+        clean_title = _normalize_parent_label(title)
+        if not clean_title:
+            continue
+        low = clean_title.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        clean_label = _trim_text(label)
+        piece = f"{clean_title} ({clean_label})" if clean_label else clean_title
+        sep_len = 2 if parts else 0
+        if parts and used + sep_len + len(piece) > max_chars:
+            break
+        parts.append(piece)
+        used += sep_len + len(piece)
+        if len(parts) >= max_parents:
+            break
+    if not parts:
+        return ""
+    return f"Related topics: {'; '.join(parts)}."
+
+
+def split_text_chunks(
+    text: str,
+    *,
+    max_chars: int,
+    overlap_chars: int = 400,
+    max_chunks: int = DEFAULT_MAX_CHUNKS,
+) -> list[str]:
+    """Split oversized text cleanly on newline/space boundaries with overlap."""
+    clean = _trim_text(text)
+    if not clean or max_chars <= 0 or len(clean) <= max_chars:
+        return [clean]
+    effective_overlap = min(max(0, overlap_chars), max_chars // 3)
+    chunks: list[str] = []
+    start = 0
+    length = len(clean)
+    while start < length and len(chunks) < max_chunks:
+        end = min(length, start + max_chars)
+        if end < length:
+            # Prefer breaking on a newline, then space, in the trailing 25% window.
+            floor = start + (max_chars * 3) // 4
+            cut = clean.rfind("\n", floor, end)
+            if cut == -1:
+                cut = clean.rfind(" ", floor, end)
+            if cut > floor:
+                end = cut
+        chunk = clean[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= length:
+            break
+        next_start = max(end - effective_overlap, start + 1)
+        start = next_start
+    return chunks or [clean[:max_chars]]
+
+
+def extract_fts_doc_title_and_content(
+    row: Mapping[str, Any],
+    *,
+    parent_titles: Optional[Sequence[tuple[str, str]]] = None,
+) -> tuple[str, str]:
+    """Return ``(title, content)`` for an ``fts_docs`` row (kinds 1/2/3/4)."""
     kind = int(row["kind"])
     topic_title = _trim_text(row["topic_title"])
     heading = _trim_text(row["heading"])
@@ -105,42 +302,113 @@ def format_fts_doc(row: Mapping[str, Any]) -> str:
             title = topic_title or heading_display
         content = body or heading_display
     elif kind == 2:
-        # Graphic table: topic_title is the table title; heading is a label.
+        # Graphic table: enrich body with diverse parent-topic context from graphic_topics.
         title = topic_title or heading
-        content = body or heading
+        parent_prefix = format_parent_context_prefix(parent_titles)
+        base_body = body or heading
+        content = f"{parent_prefix} {base_body}".strip() if parent_prefix else base_body
+    elif kind == 4:
+        # UI-only non-table graphic (e.g. graphic_algorithm): include subtype label.
+        subtype = _trim_text(row.get("topic_subtype")).replace("graphic_", "").replace("_", " ")
+        title = topic_title or heading
+        prefix = f"[{subtype}] " if subtype else ""
+        content = f"{prefix}{body or heading}".strip()
     else:
         # kind 3: calculator / narrative full body
         title = topic_title or heading
         content = body or heading
-    return format_document(title, content)
+    return title, content
+
+
+def format_fts_doc(
+    row: Mapping[str, Any],
+    *,
+    parent_titles: Optional[Sequence[tuple[str, str]]] = None,
+    doc_prefix_mode: str = DEFAULT_DOC_PREFIX_MODE,
+) -> str:
+    """Format an ``fts_docs`` row (kind 1/2/3/4) as a single embedding document."""
+    title, content = extract_fts_doc_title_and_content(row, parent_titles=parent_titles)
+    return format_document(title, content, doc_prefix_mode=doc_prefix_mode)
+
+
+def format_fts_doc_chunks(
+    row: Mapping[str, Any],
+    *,
+    max_seq_len: int = 2048,
+    parent_titles: Optional[Sequence[tuple[str, str]]] = None,
+    doc_prefix_mode: str = DEFAULT_DOC_PREFIX_MODE,
+    max_chunks: int = DEFAULT_MAX_CHUNKS,
+) -> list[str]:
+    """Format an ``fts_docs`` row into 1+ overlapping chunks if it exceeds ``max_seq_len``."""
+    kind = int(row["kind"])
+    title, content = extract_fts_doc_title_and_content(row, parent_titles=parent_titles)
+    ratio = _CHARS_PER_TOKEN_TABLE if kind == 2 else _CHARS_PER_TOKEN_PROSE
+    max_content_chars = max(400, int(max_seq_len * ratio) - len(title) - 64)
+    # Keep parent context pinned onto every chunk of an oversized table.
+    parent_prefix = format_parent_context_prefix(parent_titles) if kind == 2 else ""
+    if parent_prefix and content.startswith(parent_prefix):
+        raw_body = _trim_text(content[len(parent_prefix):])
+        body_budget = max(256, max_content_chars - len(parent_prefix) - 1)
+        body_chunks = split_text_chunks(
+            raw_body,
+            max_chars=body_budget,
+            overlap_chars=min(360, body_budget // 4),
+            max_chunks=max_chunks,
+        )
+        return [
+            format_document(
+                title,
+                f"{parent_prefix} {chunk}".strip(),
+                doc_prefix_mode=doc_prefix_mode,
+            )
+            for chunk in body_chunks
+        ]
+    content_chunks = split_text_chunks(
+        content,
+        max_chars=max_content_chars,
+        overlap_chars=min(400, max_content_chars // 4),
+        max_chunks=max_chunks,
+    )
+    return [
+        format_document(title, chunk, doc_prefix_mode=doc_prefix_mode)
+        for chunk in content_chunks
+    ]
 
 
 def build_topic_document(
     rows: Sequence[Mapping[str, Any]],
     *,
-    max_chars: int = 520,
-    max_heading_chars: int = 240,
-    max_headings: int = 12,
+    max_chars: int = 2000,
+    max_heading_chars: int = 600,
+    max_headings: int = 28,
+    doc_prefix_mode: str = DEFAULT_DOC_PREFIX_MODE,
 ) -> str:
-    """Build a compact topic-level summary document from grouped fts_docs rows.
+    """Build a rich topic-level fingerprint from grouped ``fts_docs`` rows.
 
-    Concatenating early clinical sections and headings gives a cheap semantic
-    fingerprint for the topic without embedding the full article on device.
+    Prioritizes ``Summary and Recommendations`` lead prose (present in 8,281
+    topics) alongside non-boilerplate outline headings so long clinical reviews
+    are represented accurately instead of only their opening 520 characters.
     """
     if not rows:
-        return format_document("none", "")
+        return format_document("none", "", doc_prefix_mode=doc_prefix_mode)
     topic_title = _trim_text(rows[0]["topic_title"])
 
     # Calculator/narrative topics are already a single compact document.
     if any(int(r["kind"]) == 3 for r in rows):
         row3 = next(r for r in rows if int(r["kind"]) == 3)
-        return format_document(topic_title, _trim_text(row3["body"])[:max_chars])
+        return format_document(
+            topic_title,
+            _trim_text(row3["body"])[:max_chars],
+            doc_prefix_mode=doc_prefix_mode,
+        )
 
     headings: list[str] = []
     seen_headings: set[str] = set()
     heading_budget = max_heading_chars
-    snippets: list[str] = []
-    body_budget = max_chars
+    summary_snippets: list[str] = []
+    other_snippets: list[str] = []
+    summary_budget = max_chars
+    other_budget = max_chars
 
     for row in rows:
         heading = _trim_text(row["heading"])
@@ -152,24 +420,45 @@ def build_topic_document(
             continue
         display = heading.replace(" > ", ": ")
         if display not in seen_headings:
-            piece = display
-            if headings:
-                piece = "; " + piece
+            piece = display if not headings else f"; {display}"
             if len(piece) <= heading_budget and len(headings) < max_headings:
                 seen_headings.add(display)
                 headings.append(display)
                 heading_budget -= len(piece)
+
         body = _trim_text(row["body"])
-        if len(body) > 40 and body_budget > 0:
-            # Avoid repeating the heading at the start of the snippet.
-            if body.lower().startswith(heading_lower):
-                body = _trim_text(body[len(heading):])
-            if body:
-                take = body[:body_budget]
-                snippets.append(take)
-                body_budget -= len(take)
-        if body_budget <= 0 and heading_budget <= 20:
+        if len(body) <= 40:
+            continue
+        # Avoid repeating the heading at the start of the snippet.
+        if body.lower().startswith(heading_lower):
+            body = _trim_text(body[len(heading):]).lstrip("—–-: ")
+        if not body:
+            continue
+        if "summary and recommendations" in heading_lower:
+            if summary_budget > 0:
+                take = body[:summary_budget]
+                summary_snippets.append(take)
+                summary_budget -= len(take)
+        elif other_budget > 0:
+            take = body[:other_budget]
+            other_snippets.append(take)
+            other_budget -= len(take)
+
+    # Prefer Summary and Recommendations first; top up remaining budget with opening clinical sections.
+    snippets: list[str] = []
+    remaining = max_chars
+    for chunk in summary_snippets:
+        if remaining <= 0:
             break
+        take = chunk[:remaining]
+        snippets.append(take)
+        remaining -= len(take)
+    for chunk in other_snippets:
+        if remaining <= 0:
+            break
+        take = chunk[:remaining]
+        snippets.append(take)
+        remaining -= len(take)
 
     content_parts: list[str] = []
     if headings:
@@ -177,7 +466,7 @@ def build_topic_document(
     if snippets:
         content_parts.append(" ".join(snippets))
     content = " ".join(content_parts)[: max_chars + max_heading_chars]
-    return format_document(topic_title, content)
+    return format_document(topic_title, content, doc_prefix_mode=doc_prefix_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +511,97 @@ def dequantize_int8(raw: bytes, scale: float, dim: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Local embedding engines
+# Embedding engines
 # ---------------------------------------------------------------------------
+
+def resolve_torch_dtype(torch_mod: Any, *, device: str, requested: Optional[str] = None) -> str:
+    """Select a safe dtype for EmbeddingGemma 2 (never ``float16``)."""
+    req = (requested or "auto").lower().strip()
+    if req in ("fp16", "float16", "half"):
+        raise ValueError(
+            "float16 is forbidden for EmbeddingGemma 2 (causes NaN / degraded embeddings). "
+            "Use 'float32' on T4 or 'bfloat16' on L4/A100."
+        )
+    if req != "auto":
+        if req not in ("float32", "bfloat16"):
+            raise ValueError(f"Unsupported torch dtype {requested!r}; expected auto/float32/bfloat16")
+        return req
+    if device.startswith("cuda") and torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported():
+        return "bfloat16"
+    return "float32"
+
+
+class TorchEmbedder:
+    """PyTorch / sentence-transformers backend for Colab/workstation GPU builds.
+
+    Loads ``google/embeddinggemma-2`` text-only (``vision_config=None``,
+    ``audio_config=None``) and explicitly disables ``prompt_name`` so our manual
+    task/document prefixes are never double-prefixed.
+    """
+
+    name = "torch"
+    native_dim = NATIVE_DIM
+
+    def __init__(
+        self,
+        model_id: str = HF_TORCH_MODEL_ID,
+        *,
+        device: str = "cuda",
+        dtype: Optional[str] = "auto",
+        max_seq_len: int = 2048,
+    ) -> None:
+        try:
+            import torch
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:  # pragma: no cover - optional Colab/GPU dependency
+            raise RuntimeError(
+                "torch and sentence-transformers are required for --runtime torch. "
+                "Install with: pip install 'transformers>=5.19.0' 'sentence-transformers>=6.1.0' accelerate"
+            ) from exc
+
+        dtype_name = resolve_torch_dtype(torch, device=device, requested=dtype)
+        torch_dtype = torch.bfloat16 if dtype_name == "bfloat16" else torch.float32
+        self.model_id = model_id
+        self.device = device
+        self.dtype_name = dtype_name
+        self.max_seq_len = max_seq_len
+        self._model = SentenceTransformer(
+            model_id,
+            device=device,
+            model_kwargs={"dtype": torch_dtype},
+            config_kwargs={"vision_config": None, "audio_config": None},
+        )
+        self._model.max_seq_length = max_seq_len
+
+    def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        batch_size: int = 32,
+    ) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, NATIVE_DIM), dtype=np.float32)
+        cleaned = [_trim_text(t) for t in texts]
+        # Length-sort within the call to minimize padding waste on GPU.
+        order = sorted(range(len(cleaned)), key=lambda idx: len(cleaned[idx]))
+        sorted_texts = [cleaned[i] for i in order]
+        # Never pass prompt_name: texts are already manually prefixed in embeddings.py.
+        encoded = self._model.encode(
+            sorted_texts,
+            batch_size=batch_size,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        )
+        arr = normalize_matrix(np.asarray(encoded, dtype=np.float32))
+        result = np.zeros_like(arr)
+        for sorted_idx, original_idx in enumerate(order):
+            result[original_idx] = arr[sorted_idx]
+        return result
+
+    def close(self) -> None:
+        self._model = None
+
 
 class LiteRtEmbedder:
     """LiteRT-LM local text embedder (CPU or GPU/WebGPU backend)."""
@@ -371,8 +749,7 @@ class OnnxEmbedder:
         if not texts:
             return np.zeros((0, NATIVE_DIM), dtype=np.float32)
         encodings = self._tokenizer.encode_batch([_trim_text(t) for t in texts])
-        ids_list = [enc.ids[: self._max_seq_len] for encodings_item in encodings
-                    for enc in [encodings_item]]
+        ids_list = [enc.ids[: self._max_seq_len] for enc in encodings]
         order = sorted(range(len(ids_list)), key=lambda idx: len(ids_list[idx]))
         result = np.zeros((len(texts), NATIVE_DIM), dtype=np.float32)
 
@@ -408,13 +785,23 @@ def create_embedder(
     runtime: str = "litert",
     *,
     backend: str = "cpu",
+    device: str = "cuda",
+    dtype: Optional[str] = "auto",
     threads: int = 8,
     max_seq_len: int = 512,
     model_path: Optional[Path | str] = None,
+    hf_model_id: str = HF_TORCH_MODEL_ID,
     onnx_dir: Optional[Path | str] = None,
     litert_cache_dir: Optional[Path | str] = None,
-) -> LiteRtEmbedder | OnnxEmbedder:
+) -> TorchEmbedder | LiteRtEmbedder | OnnxEmbedder:
     runtime = runtime.lower()
+    if runtime == "torch":
+        return TorchEmbedder(
+            hf_model_id,
+            device=device,
+            dtype=dtype,
+            max_seq_len=max_seq_len,
+        )
     if runtime == "litert":
         return LiteRtEmbedder(
             model_path or DEFAULT_LITERT_MODEL,
@@ -433,7 +820,7 @@ def create_embedder(
 
 
 # ---------------------------------------------------------------------------
-# Optional SQLite vector cache for evaluation / incremental builds
+# Optional SQLite vector cache for evaluation / ad-hoc scripts
 # ---------------------------------------------------------------------------
 
 class VectorCache:
@@ -493,7 +880,7 @@ class VectorCache:
 
 
 # ---------------------------------------------------------------------------
-# SQLite index schema
+# Finalized SQLite index schema (version 1)
 # ---------------------------------------------------------------------------
 
 INDEX_SCHEMA_SQL = """
@@ -503,24 +890,41 @@ CREATE TABLE IF NOT EXISTS embedding_meta (
 );
 
 CREATE TABLE IF NOT EXISTS doc_embeddings (
-    doc_id INTEGER PRIMARY KEY,
+    doc_id INTEGER NOT NULL,
+    chunk_idx INTEGER NOT NULL DEFAULT 0,
     kind INTEGER NOT NULL,
     entity_id TEXT NOT NULL,
     section_id TEXT,
     topic_subtype TEXT NOT NULL,
     topic_title TEXT NOT NULL,
     heading TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
     dim INTEGER NOT NULL,
     scale REAL NOT NULL,
-    vector BLOB NOT NULL
+    vector BLOB NOT NULL,
+    PRIMARY KEY (doc_id, chunk_idx)
 );
 
 CREATE INDEX IF NOT EXISTS idx_doc_embeddings_entity_kind
     ON doc_embeddings(kind, entity_id);
 
+CREATE INDEX IF NOT EXISTS idx_doc_embeddings_natural
+    ON doc_embeddings(kind, entity_id, section_id, chunk_idx);
+
 CREATE TABLE IF NOT EXISTS topic_embeddings (
     topic_id TEXT PRIMARY KEY,
+    topic_subtype TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    scale REAL NOT NULL,
+    vector BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intent_prototypes (
+    intent_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
     dim INTEGER NOT NULL,
     scale REAL NOT NULL,
     vector BLOB NOT NULL
