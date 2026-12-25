@@ -61,6 +61,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -105,6 +107,7 @@ fun ContentScreen(
     val pathwayNotice by viewModel.pathwayNotice.collectAsStateWithLifecycle()
     val openExternalUrl by viewModel.onOpenExternalUrl.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
 
     var showSearch by remember { mutableStateOf(false) }
@@ -406,7 +409,19 @@ fun ContentScreen(
                                 viewModel.scrollToSection(section.id)
                             }
                         },
-                        onDismiss = { viewModel.dismissOutline() }
+                        onDismiss = { viewModel.dismissOutline() },
+                        onSemanticJump = if (viewModel.isSemanticSectionJumpAvailable) {
+                            { phrase ->
+                                scope.launch {
+                                    val heading = viewModel.findAndJumpToMatchingSection(phrase)
+                                    if (heading != null) {
+                                        viewModel.dismissOutline()
+                                    } else {
+                                        snackbarHostState.showSnackbar("No matching section found")
+                                    }
+                                }
+                            }
+                        } else null
                     )
                 }
             }

@@ -2,12 +2,14 @@ package com.clinref.app.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.clinref.app.data.EmbeddingDao
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.AiProvider
 import com.clinref.app.domain.ai.DecisionMode
 import com.clinref.app.domain.ai.KoogAgentFactory
 import com.clinref.app.domain.ai.ReliabilityManager
 import com.clinref.app.domain.ai.defaultSettingsForProvider
+import com.clinref.app.domain.embeddings.EmbeddingPackStatus
 import com.clinref.shared.secure.SecurePreferences
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,7 +21,8 @@ import kotlinx.coroutines.launch
 class SettingsViewModel(
     private val securePreferences: SecurePreferences,
     private val koogAgentFactory: KoogAgentFactory,
-    private val reliabilityManager: ReliabilityManager = ReliabilityManager()
+    private val reliabilityManager: ReliabilityManager = ReliabilityManager(),
+    private val embeddingDao: EmbeddingDao? = null
 ) : ViewModel() {
 
     private val _configuration = MutableStateFlow(AiConfiguration())
@@ -40,6 +43,9 @@ class SettingsViewModel(
     private val _isSaving = MutableStateFlow(false)
     val isSaving: StateFlow<Boolean> = _isSaving.asStateFlow()
 
+    private val _embeddingPackStatus = MutableStateFlow(EmbeddingPackStatus.UNAVAILABLE)
+    val embeddingPackStatus: StateFlow<EmbeddingPackStatus> = _embeddingPackStatus.asStateFlow()
+
     private var reloadJob: Job? = null
     private var loadModelsJob: Job? = null
 
@@ -55,8 +61,17 @@ class SettingsViewModel(
             val config = _configuration.value
             _apiKey.value = securePreferences.getApiKey(config.provider)
             _decisionApiKey.value = securePreferences.getApiKey(AiProvider.GOOGLE)
+            refreshEmbeddingPackStatus()
             loadModels(config.provider, config.baseUrl)
             _testResult.value = null
+        }
+    }
+
+    fun refreshEmbeddingPackStatus() {
+        val dao = embeddingDao ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            dao.clearCache()
+            _embeddingPackStatus.value = dao.getStatus()
         }
     }
 

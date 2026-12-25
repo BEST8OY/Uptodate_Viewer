@@ -89,6 +89,7 @@ internal fun OutlineOverlay(
     activeSectionId: String?,
     onSectionClick: (OutlineSection) -> Unit,
     onDismiss: () -> Unit,
+    onSemanticJump: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val allSections = remember(outlineSections) {
@@ -225,13 +226,42 @@ internal fun OutlineOverlay(
                     }
                 },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                onKeyboardAction = { focusManager.clearFocus() },
+                onKeyboardAction = {
+                    focusManager.clearFocus()
+                    val q = searchFieldState.text.toString().trim()
+                    if (selectedTab == OverviewTab.OUTLINE && q.length >= 3 && onSemanticJump != null) {
+                        onSemanticJump(q)
+                    }
+                },
                 shape = SearchBarDefaults.inputFieldShape,
                 colors = TextFieldDefaults.tonalColors(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = sheetHorizontalMargin, vertical = 6.dp)
             )
+
+            AnimatedVisibility(
+                visible = selectedTab == OverviewTab.OUTLINE &&
+                    searchFieldState.text.toString().trim().length >= 3 &&
+                    onSemanticJump != null
+            ) {
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        focusManager.clearFocus()
+                        onSemanticJump?.invoke(searchFieldState.text.toString().trim())
+                    },
+                    label = { Text("Jump to best matching section") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = ClinRefIcons.Filled.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(FilterChipDefaults.IconSize)
+                        )
+                    },
+                    modifier = Modifier.padding(horizontal = sheetHorizontalMargin, vertical = 2.dp)
+                )
+            }
 
             // Segmented Pill Navigation Row
             Row(

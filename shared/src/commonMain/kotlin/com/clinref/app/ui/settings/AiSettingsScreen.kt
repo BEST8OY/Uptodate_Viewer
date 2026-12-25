@@ -51,6 +51,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
@@ -86,6 +87,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.AiProvider
 import com.clinref.app.domain.ai.DecisionMode
+import com.clinref.app.domain.embeddings.EmbeddingPackStatus
 import com.clinref.app.domain.ai.ProviderSettings
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.BottomAndHorizontalSafeInsetsExcludingIme
@@ -113,6 +115,7 @@ fun AiSettingsScreen(
     val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
     val testResult by viewModel.testResult.collectAsStateWithLifecycle()
     val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
+    val embeddingPackStatus by viewModel.embeddingPackStatus.collectAsStateWithLifecycle()
 
     AiSettingsContent(
         configuration = configuration,
@@ -133,6 +136,8 @@ fun AiSettingsScreen(
         decisionApiKey = decisionApiKey,
         onUpdateDecisionMode = { viewModel.updateDecisionMode(it) },
         onUpdateDecisionApiKey = { viewModel.updateDecisionApiKey(it) },
+        embeddingPackStatus = embeddingPackStatus,
+        onRefreshEmbeddingStatus = { viewModel.refreshEmbeddingPackStatus() },
         modifier = modifier
     )
 }
@@ -161,7 +166,9 @@ fun AiSettingsContent(
     modifier: Modifier = Modifier,
     decisionApiKey: String = "",
     onUpdateDecisionMode: (DecisionMode) -> Unit = {},
-    onUpdateDecisionApiKey: (String) -> Unit = {}
+    onUpdateDecisionApiKey: (String) -> Unit = {},
+    embeddingPackStatus: EmbeddingPackStatus = EmbeddingPackStatus.UNAVAILABLE,
+    onRefreshEmbeddingStatus: () -> Unit = {}
 ) {
     var showApiKey by rememberSaveable { mutableStateOf(false) }
     var showDecisionApiKey by rememberSaveable { mutableStateOf(false) }
@@ -577,6 +584,69 @@ fun AiSettingsContent(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                // PANEL 2C: LOCAL EMBEDDING INDEX (OFFLINE SEMANTIC RETRIEVAL)
+                SettingsGroupCard(
+                    title = "Offline Semantic Index",
+                    icon = ClinRefIcons.Filled.AutoAwesome
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val badgeLabel = when {
+                            !embeddingPackStatus.isAvailable -> "Not installed"
+                            embeddingPackStatus.isStale -> "Stale (${embeddingPackStatus.tier})"
+                            else -> embeddingPackStatus.tier.replaceFirstChar { it.uppercase() }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Status: $badgeLabel",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (embeddingPackStatus.isAvailable && !embeddingPackStatus.isStale) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            TextButton(onClick = onRefreshEmbeddingStatus) {
+                                Text("Refresh")
+                            }
+                        }
+                        if (embeddingPackStatus.isAvailable) {
+                            Text(
+                                text = "Model: ${embeddingPackStatus.modelId.ifBlank { "embeddinggemma-2-text-270m" }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Topics: ${embeddingPackStatus.topicCount} • Sections: ${embeddingPackStatus.sectionCount} • " +
+                                    "Tables: ${embeddingPackStatus.tableCount} • Calcs: ${embeddingPackStatus.calcCount} • " +
+                                    "UI Algorithms: ${embeddingPackStatus.mediaCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Text(
+                                text = "Place clinref_embeddings.db in the database folder to enable offline hybrid search and section jump. " +
+                                    "Lexical search remains active automatically when absent.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        embeddingPackStatus.error?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                     }
                 }

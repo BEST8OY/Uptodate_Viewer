@@ -5,6 +5,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.clinref.app.data.AssetDao
 import com.clinref.app.data.ContentDao
 import com.clinref.app.data.DatabaseManager
+import com.clinref.app.data.EmbeddingDao
 import com.clinref.app.data.MedicalDatabaseTools
 import com.clinref.app.data.SearchDao
 import com.clinref.app.data.TocDao
@@ -14,6 +15,9 @@ import com.clinref.app.domain.ai.KoogAgentFactory
 import com.clinref.app.domain.ai.ReliabilityManager
 import com.clinref.app.domain.ai.SecureLogger
 import com.clinref.app.domain.ai.StreamingManager
+import com.clinref.app.domain.embeddings.NoOpQueryEmbedder
+import com.clinref.app.domain.embeddings.QueryEmbedder
+import com.clinref.app.domain.embeddings.SemanticRetrievalService
 import com.clinref.app.repository.AssetRepository
 import com.clinref.app.repository.ContentRepository
 import com.clinref.app.repository.ConversationRepository
@@ -37,6 +41,7 @@ val commonDatabaseModule: Module = module {
     single { ContentDao(dbManager = get()) }
     single { AssetDao(dbManager = get()) }
     single { PathwayDao(dbManager = get()) }
+    single { EmbeddingDao(dbManager = get()) }
 
     single { get<AppDatabase>().conversationDao() }
     single { get<AppDatabase>().messageDao() }
@@ -80,9 +85,16 @@ val commonAiModule: Module = module {
         )
     }
     single {
+        SemanticRetrievalService(
+            embeddingDao = get(),
+            queryEmbedder = getOrNull<QueryEmbedder>() ?: NoOpQueryEmbedder
+        )
+    }
+    single {
         com.clinref.app.domain.ai.ClinicalOrchestrator(
             medicalDatabaseTools = get(),
-            secureLogger = get()
+            secureLogger = get(),
+            semanticRetrievalService = get()
         )
     }
     single {
@@ -100,15 +112,15 @@ val commonAiModule: Module = module {
 }
 
 val commonViewModelModule: Module = module {
-    factory { com.clinref.app.ui.search.SearchViewModel(get()) }
+    factory { com.clinref.app.ui.search.SearchViewModel(get(), semanticRetrievalService = getOrNull()) }
     factory { com.clinref.app.ui.toc.TocViewModel(get()) }
     factory { com.clinref.app.ui.history.HistoryViewModel(get()) }
     factory { com.clinref.app.ui.favorites.FavoritesViewModel(get()) }
     factory { com.clinref.app.ui.conversations.ConversationListViewModel(get()) }
     factory { com.clinref.app.ui.setup.SetupViewModel(get()) }
     factory { com.clinref.app.ui.content.GraphicViewModel(get()) }
-    factory { com.clinref.app.ui.content.ContentViewModel(get(), get(), get(), get(), pathwayRepository = get()) }
-    factory { com.clinref.app.ui.settings.SettingsViewModel(get(), get(), get()) }
+    factory { com.clinref.app.ui.content.ContentViewModel(get(), get(), get(), get(), pathwayRepository = get(), semanticRetrievalService = getOrNull()) }
+    factory { com.clinref.app.ui.settings.SettingsViewModel(get(), get(), get(), embeddingDao = getOrNull()) }
     factory { com.clinref.app.ui.pathways.PathwayBrowserViewModel(get()) }
     factory { com.clinref.app.ui.pathways.PathwayViewerViewModel(get()) }
     factory {
