@@ -96,13 +96,8 @@ class Milestone5HybridIntegrationTest {
                     isLowConfidence = false,
                     needsDrugMonograph = false,
                     needsTableData = false,
-                    isPediatric = false,
-                    isPregnancyOrLactation = false,
-                    maxTopicSim = 0.85f,
-                    topMargin = 0.05f,
-                    prefetchedSectionCount = 0
-                ),
-                maxTopicSim = 0.85f
+                    maxTopicSim = 0.85f
+                )
             )
 
             val vm = SearchViewModel(
@@ -170,7 +165,7 @@ class Milestone5HybridIntegrationTest {
             topicId = "16659",
             topicTitle = "Taking medicines during pregnancy",
             sectionTitles = mapOf("H1" to "Constipation", "H2" to "Fiber intake"),
-            markdown = "### Constipation\n" + "First section detail ".repeat(40) + "\n\n### Fiber intake\nSecond section UNIQUE_MARKER_XYZ"
+            markdown = "=== Section: H1 ===\n" + "First section detail ".repeat(40) + "\n\n=== Section: H2 ===\nSecond section UNIQUE_MARKER_XYZ"
         )
         every { tools.getGraphicContent("52349") } returns com.clinref.app.data.GraphicContentResponse(
             graphicId = "52349",
@@ -198,13 +193,8 @@ class Milestone5HybridIntegrationTest {
                 isLowConfidence = false,
                 needsDrugMonograph = false,
                 needsTableData = false,
-                isPediatric = false,
-                isPregnancyOrLactation = true,
-                maxTopicSim = 0.88f,
-                topMargin = 0.06f,
-                prefetchedSectionCount = 2
-            ),
-            maxTopicSim = 0.88f
+                maxTopicSim = 0.88f
+            )
         )
 
         val capturedPrompts = mutableListOf<ai.koog.prompt.Prompt>()
@@ -309,13 +299,8 @@ class Milestone5HybridIntegrationTest {
                 isLowConfidence = false,
                 needsDrugMonograph = false,
                 needsTableData = false,
-                isPediatric = false,
-                isPregnancyOrLactation = false,
-                maxTopicSim = 0.85f,
-                topMargin = 0.04f,
-                prefetchedSectionCount = 3
-            ),
-            maxTopicSim = 0.85f
+                maxTopicSim = 0.85f
+            )
         )
 
         val capturedPrompts = mutableListOf<ai.koog.prompt.Prompt>()

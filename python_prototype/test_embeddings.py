@@ -597,7 +597,7 @@ class TestHybridRetrieval:
             hr.VectorHit(id="tbl_sem3", score=0.87, kind=hr.KIND_TABLE),
             hr.VectorHit(id="tbl_sem4", score=0.86, kind=hr.KIND_TABLE),
         ]
-        picked = hr.select_prefetch_tables(["52349"], sem_tables, needs_table_data=False)
+        picked = hr.select_prefetch_tables(["52349"], sem_tables)
         assert picked[0] == "52349"
         assert len(picked) == 4
         assert len(set(picked)) == 4
@@ -610,7 +610,7 @@ class TestHybridRetrieval:
             + ("Long first section prose. " * 40)
             + "\n\n=== Section: H2 ===\nSecond section fiber dosing 25 to 30 g/day."
         )
-        excerpts = hr.extract_section_excerpts(md, ["H1", "H2"], {"H1": "Overview", "H2": "Fiber"})
+        excerpts = hr.extract_section_excerpts(md, ["H1", "H2"])
         assert "Long first section" in excerpts["H1"]
         assert "25 to 30 g/day" in excerpts["H2"]
 
@@ -618,11 +618,7 @@ class TestHybridRetrieval:
             is_low_confidence=False,
             needs_drug_monograph=False,
             needs_table_data=False,
-            is_pediatric=False,
-            is_pregnancy_or_lactation=True,
             max_topic_sim=0.86,
-            top_margin=0.05,
-            prefetched_section_count=2,
         )
         manifest = hr.build_local_prefetch_manifest(
             candidate_topics=[{"id": "112420", "title": "Constipation in pregnancy"}],
@@ -711,7 +707,6 @@ class TestHybridRetrieval:
         assert "999999" not in outcome.ranked_topic_ids
         assert all(h.id != "999999" for h in outcome.top_sections)
         assert all(h.id != "999999" for h in outcome.top_tables)
-        assert outcome.triage.is_pregnancy_or_lactation is True
         retriever.close()
 
     def test_agent_local_prefetch_seeds_turn_context_and_isolates_manifest(self):
@@ -740,11 +735,7 @@ class TestHybridRetrieval:
                     is_low_confidence=False,
                     needs_drug_monograph=False,
                     needs_table_data=False,
-                    is_pediatric=False,
-                    is_pregnancy_or_lactation=True,
                     max_topic_sim=0.88,
-                    top_margin=0.04,
-                    prefetched_section_count=1,
                 )
                 return hr.PreRunLocalPrefetchResult(
                     manifest="<local_prefetch_manifest>\ntopicId=100 sectionId=H1\n</local_prefetch_manifest>",
@@ -845,7 +836,6 @@ class TestHybridRetrieval:
         picked = hr.select_prefetch_tables(
             ["52349", "59746", "90186", "91103", "unindexed_new"],
             sem_tables,
-            needs_table_data=False,
             m1_table_scores=m1_scores,
         )
         assert picked == ["52349", "59746", "unindexed_new", "62957"]

@@ -10,8 +10,7 @@ data class LocalHybridOutcome(
     val topSections: List<VectorHit>,
     val topTables: List<VectorHit>,
     val intents: IntentScores,
-    val triage: LocalRetrievalTriage,
-    val maxTopicSim: Float
+    val triage: LocalRetrievalTriage
 )
 
 /**
@@ -102,7 +101,6 @@ class SemanticRetrievalService(
         val triage = HybridSearchRanker.triage(
             topicRanking = tier1,
             intents = intents,
-            prefetchedSectionCount = topSections.size,
             config = config
         )
 
@@ -112,8 +110,7 @@ class SemanticRetrievalService(
             topSections = topSections,
             topTables = semTables,
             intents = intents,
-            triage = triage,
-            maxTopicSim = tier1.maxSemanticSim
+            triage = triage
         )
     }
 
@@ -135,10 +132,6 @@ class SemanticRetrievalService(
         if (!embeddingDao.getStatus().hasUiMedia) return emptyList()
         return embeddingDao.searchUiMedia(queryVec768, limit = limit)
     }
-
-    /** Score precomputed `task: classification` intent prototypes from cached `search` `768-d` vector. */
-    fun scoreIntents(queryVec768: FloatArray): IntentScores =
-        embeddingDao.scoreIntents(queryVec768)
 
     /** Compute max-pooled `768-d` cosine similarity for specific M1 linked graphic table IDs. */
     fun scoreTablesById(tableIds: Collection<String>, queryVec768: FloatArray): Map<String, Float> =

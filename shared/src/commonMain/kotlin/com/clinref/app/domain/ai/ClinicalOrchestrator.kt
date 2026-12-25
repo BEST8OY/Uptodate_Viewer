@@ -678,8 +678,6 @@ class ClinicalOrchestrator(
         val matchedTablesByTopic = java.util.concurrent.ConcurrentHashMap<String, MutableList<MatchedTableHint>>()
         val searchQueryByTopic = java.util.concurrent.ConcurrentHashMap<String, String>()
         val queryEmbeddingByText = java.util.concurrent.ConcurrentHashMap<String, FloatArray>()
-        @kotlin.concurrent.Volatile
-        var lastTriage: LocalRetrievalTriage? = null
     }
 
     private suspend fun getOrEmbedTurnQuery(
@@ -752,61 +750,28 @@ class ClinicalOrchestrator(
     )
 
     /**
-     * Extract per-section excerpts cleanly from [TopicSectionsResponse.markdown] so
-     * sections 2–6 are never clipped off by a single global `.take(450)`.
-     *
-     * Matches `MedicalDatabaseTools`'s `=== Section: $sid ===` delimiters first (mirroring
-     * `TurnContextAccumulator.extractSectionText` and Python `hybrid_retrieval.py`), stripping
-     * the header even for single-section batches so subsumption stub checks always match.
-     * Falls back to `### ` headings when `=== Section: ` markers are absent.
+     * Extract per-section excerpts cleanly from `MedicalDatabaseTools`'s `=== Section: $sid ===`
+     * blocks so every prefetched section retains its own excerpt in `<local_prefetch_manifest>`
+     * and subsumption stub checks match cleanly.
      */
     private fun extractSectionExcerpts(
         markdown: String,
-        sectionIds: List<String>,
-        sectionTitles: Map<String, String>
+        sectionIds: List<String>
     ): Map<String, String> {
         if (sectionIds.isEmpty() || markdown.isBlank()) return emptyMap()
+        if (!markdown.contains("=== Section: ")) {
+            return if (sectionIds.size == 1) mapOf(sectionIds.first() to markdown.trim()) else emptyMap()
+        }
         val out = LinkedHashMap<String, String>(sectionIds.size)
-
-        if (markdown.contains("=== Section: ")) {
-            for (sid in sectionIds) {
-                val marker = "=== Section: $sid ==="
-                val start = markdown.indexOf(marker)
-                if (start == -1) continue
-                val textStart = start + marker.length
-                val next = markdown.indexOf("=== Section: ", textStart)
-                val block = (if (next != -1) markdown.substring(textStart, next) else markdown.substring(textStart)).trim()
-                if (block.isNotEmpty()) {
-                    out[sid] = block
-                }
-            }
-            if (out.isNotEmpty()) return out
-        }
-
-        if (sectionIds.size == 1) {
-            return mapOf(sectionIds.first() to markdown.trim())
-        }
-        val blocks = markdown.split(Regex("""(?m)^(?=###\s+)"""))
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
         for (sid in sectionIds) {
-            val title = sectionTitles[sid]?.trim().orEmpty()
-            val matched = if (title.isNotEmpty()) {
-                blocks.firstOrNull { it.contains(title, ignoreCase = true) }
-            } else null
-            if (matched != null) {
-                out[sid] = matched
-            }
-        }
-        if (out.size < sectionIds.size) {
-            val used = out.values.toSet()
-            val remainingBlocks = blocks.filter { it !in used }
-            var cursor = 0
-            for (sid in sectionIds) {
-                if (sid !in out) {
-                    val fallback = remainingBlocks.getOrNull(cursor++) ?: markdown.trim()
-                    out[sid] = fallback
-                }
+            val marker = "=== Section: $sid ==="
+            val start = markdown.indexOf(marker)
+            if (start == -1) continue
+            val textStart = start + marker.length
+            val next = markdown.indexOf("=== Section: ", textStart)
+            val block = (if (next != -1) markdown.substring(textStart, next) else markdown.substring(textStart)).trim()
+            if (block.isNotEmpty()) {
+                out[sid] = block
             }
         }
         return out
@@ -893,7 +858,6 @@ class ClinicalOrchestrator(
             matchType = matchType,
             queryVec768 = queryVec
         )
-        cache.lastTriage = outcome.triage
 
         // Build fused results (fall back cleanly when lexical returned EMPTY and confidence passes advisory gate).
         val titleById = resp.results.associateBy({ it.id }, { it.title })
@@ -943,7 +907,6 @@ class ClinicalOrchestrator(
         val selectedTableIds = HybridSearchRanker.selectPrefetchTables(
             m1MatchedTableIds = m1TableIds,
             semanticTables = outcome.topTables,
-            needsTableData = outcome.triage.needsTableData,
             config = service.config,
             m1TableScores = m1TableScores
         )
@@ -1008,7 +971,7 @@ class ClinicalOrchestrator(
                     if (hits.any { it.subtype.startsWith("drug_") }) {
                         satisfiedDrug = true
                     }
-                    val excerpts = extractSectionExcerpts(secResp.markdown, sids, secResp.sectionTitles)
+                    val excerpts = extractSectionExcerpts(secResp.markdown, sids)
                     hits.distinctBy { it.sectionId }.forEach { h ->
                         val sid = h.sectionId ?: return@forEach
                         val excerptText = excerpts[sid].orEmpty()
@@ -1075,8 +1038,7 @@ class ClinicalOrchestrator(
             TAG,
             "[local_prefetch]$gateNote maxTopicSim=${"%.3f".format(outcome.triage.maxTopicSim)} " +
                 "lowConf=${outcome.triage.isLowConfidence} drug=${outcome.triage.needsDrugMonograph} " +
-                "table=${outcome.triage.needsTableData} preg=${outcome.triage.isPregnancyOrLactation} " +
-                "ped=${outcome.triage.isPediatric} match=${resp.matchType} | " +
+                "table=${outcome.triage.needsTableData} match=${resp.matchType} | " +
                 "sections(${prefetchedSectionEntries.size})=[$secSummary] | " +
                 "tables(${prefetchedTableEntries.size})=[$tblSummary]$filteredSummary"
         )

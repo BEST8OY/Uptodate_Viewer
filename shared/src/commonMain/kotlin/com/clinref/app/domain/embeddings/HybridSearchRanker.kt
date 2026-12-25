@@ -18,17 +18,12 @@ data class HybridFusionConfig(
     val prefetchSectionK: Int = 6,
     val maxPrefetchSectionsPerTopic: Int = 3,
     val prefetchTableK: Int = 4,
-    val prefetchTableMaxK: Int = 4,
     val lowConfidenceThreshold: Float = 0.76f,
     val m1TableMinSemanticScore: Float = 0.70f,
     val previewExcerptCharsPerItem: Int = 250,
-    // Locked advisory intent thresholds (calibrated for cached EmbeddingTask.SEARCH 768-d vector
+    // Active advisory intent thresholds (calibrated for cached EmbeddingTask.SEARCH 768-d vector
     // against LiteRT-LM-embedded intent_prototypes under LiteRT-LM 0.21.0; see M3 decision memo §3).
-    val pregnancyThreshold: Float = 0.69f,
-    val pediatricThreshold: Float = 0.70f,
     val drugMonographThreshold: Float = 0.67f,
-    val diagnosticWorkupThreshold: Float = 0.68f,
-    val managementThreshold: Float = 0.66f,
     val tableCriteriaThreshold: Float = 0.68f
 )
 
@@ -38,29 +33,23 @@ data class LexicalTopicCandidate(
     val title: String
 )
 
-/** Fused topic ranking plus confidence and diagnostics. */
+/** Fused topic ranking plus confidence diagnostic. */
 data class HybridTopicRanking(
     val rankedIds: List<String>,
     val scoresById: Map<String, Float>,
     val maxSemanticSim: Float,
-    val topMargin: Float,
     val isLowConfidence: Boolean
 )
 
 /**
  * Language-agnostic vector & structural triage signals computed with zero hardcoded
- * prose word lists. Stage 1 LLM always runs as the gap-filler/verifier, using these
- * advisory signals to check for missing monographs, tables, or low-confidence recall.
+ * prose word lists. Stage 1 LLM always runs as the gap-filler/verifier.
  */
 data class LocalRetrievalTriage(
     val isLowConfidence: Boolean,
     val needsDrugMonograph: Boolean,
     val needsTableData: Boolean,
-    val isPediatric: Boolean,
-    val isPregnancyOrLactation: Boolean,
-    val maxTopicSim: Float,
-    val topMargin: Float,
-    val prefetchedSectionCount: Int
+    val maxTopicSim: Float
 )
 
 /**
@@ -106,10 +95,7 @@ object HybridSearchRanker {
             if (prev == null || hit.score > prev) semScoreById[hit.id] = hit.score
         }
 
-        val sortedSem = semSlice.sortedByDescending { it.score }
-        val maxSem = sortedSem.firstOrNull()?.score ?: 0f
-        val secondSem = sortedSem.getOrNull(1)?.score ?: 0f
-        val margin = (maxSem - secondSem).coerceAtLeast(0f)
+        val maxSem = semSlice.maxOfOrNull { it.score } ?: 0f
 
         val pool = LinkedHashSet<String>(lexRank.size + semScoreById.size)
         lexRank.keys.forEach(pool::add)
@@ -123,23 +109,31 @@ object HybridSearchRanker {
             totalById[id] = config.wSem * sSem + config.wLex * sLex
         }
 
-        var ranked = pool.sortedWith(
-            compareByDescending<String> { totalById[it] ?: 0f }.thenBy { it }
+        val ranked = applyExactPins(
+            ranked = pool.sortedWith(compareByDescending<String> { totalById[it] ?: 0f }.thenBy { it }),
+            lexical = lexSlice,
+            matchType = matchType,
+            config = config
         )
-
-        if (config.pinExact && matchType in EXACT_MATCH_TYPES && lexSlice.isNotEmpty()) {
-            val pinned = lexSlice.map { it.id }.filter { it.isNotBlank() }.distinct().take(config.pinCount)
-            val pinnedSet = pinned.toSet()
-            ranked = pinned + ranked.filter { it !in pinnedSet }
-        }
 
         return HybridTopicRanking(
             rankedIds = ranked,
             scoresById = totalById,
             maxSemanticSim = maxSem,
-            topMargin = margin,
             isLowConfidence = maxSem < config.lowConfidenceThreshold
         )
+    }
+
+    private fun applyExactPins(
+        ranked: List<String>,
+        lexical: List<LexicalTopicCandidate>,
+        matchType: SearchDao.SearchMatchType,
+        config: HybridFusionConfig
+    ): List<String> {
+        if (!config.pinExact || matchType !in EXACT_MATCH_TYPES || lexical.isEmpty()) return ranked
+        val pinned = lexical.map { it.id }.filter { it.isNotBlank() }.distinct().take(config.pinCount)
+        val pinnedSet = pinned.toSet()
+        return pinned + ranked.filter { it !in pinnedSet }
     }
 
     /**
@@ -180,13 +174,7 @@ object HybridSearchRanker {
                 config.wSem * blendedSem + config.wLex * sLex
             }.thenBy { it }
         )
-        val finalShortlist = if (config.pinExact && matchType in EXACT_MATCH_TYPES && lexical.isNotEmpty()) {
-            val pinned = lexical.map { it.id }.filter { it.isNotBlank() }.distinct().take(config.pinCount)
-            val pinnedSet = pinned.toSet()
-            pinned + reranked.filter { it !in pinnedSet }
-        } else {
-            reranked
-        }
+        val finalShortlist = applyExactPins(reranked, lexical, matchType, config)
         val seen = finalShortlist.toSet()
         return finalShortlist + tier1.rankedIds.filter { it !in seen }
     }
@@ -265,11 +253,10 @@ object HybridSearchRanker {
     fun selectPrefetchTables(
         m1MatchedTableIds: List<String>,
         semanticTables: List<VectorHit>,
-        needsTableData: Boolean,
         config: HybridFusionConfig = HybridFusionConfig(),
         m1TableScores: Map<String, Float>? = null
     ): List<String> {
-        val cap = if (needsTableData) config.prefetchTableMaxK else config.prefetchTableK
+        val cap = config.prefetchTableK
         if (cap <= 0) return emptyList()
         val out = LinkedHashSet<String>(cap)
         m1MatchedTableIds.forEach { gid ->
@@ -284,20 +271,15 @@ object HybridSearchRanker {
         return out.toList()
     }
 
-    /** Compute language-agnostic advisory triage signals from vector scores and prototype intents. */
+    /** Compute language-agnostic advisory triage signals from vector scores and active intent prototypes. */
     fun triage(
         topicRanking: HybridTopicRanking,
         intents: IntentScores,
-        prefetchedSectionCount: Int,
         config: HybridFusionConfig = HybridFusionConfig()
     ): LocalRetrievalTriage = LocalRetrievalTriage(
         isLowConfidence = topicRanking.isLowConfidence,
         needsDrugMonograph = intents.scoreOf("drug_monograph") >= config.drugMonographThreshold,
         needsTableData = intents.scoreOf("table_criteria") >= config.tableCriteriaThreshold,
-        isPediatric = intents.scoreOf("pediatric") >= config.pediatricThreshold,
-        isPregnancyOrLactation = intents.scoreOf("pregnancy_lactation") >= config.pregnancyThreshold,
-        maxTopicSim = topicRanking.maxSemanticSim,
-        topMargin = topicRanking.topMargin,
-        prefetchedSectionCount = prefetchedSectionCount
+        maxTopicSim = topicRanking.maxSemanticSim
     )
 }

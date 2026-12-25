@@ -428,7 +428,6 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
                         f"rank={lp.get('rank_ms', 0.0):.0f}ms fetch={lp.get('prefetch_ms', 0.0):.0f}ms | "
                         f"maxTopicSim={lp.get('max_topic_sim', 0.0):.3f} lowConf={lp.get('low_confidence')} "
                         f"drug={lp.get('needs_drug_monograph')} table={lp.get('needs_table_data')} "
-                        f"preg={lp.get('is_pregnancy_or_lactation')} ped={lp.get('is_pediatric')} "
                         f"match={lp.get('match_type')}"
                     )
                     cands = lp.get("candidate_topics") or []

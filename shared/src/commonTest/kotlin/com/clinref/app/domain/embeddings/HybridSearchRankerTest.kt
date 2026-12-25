@@ -84,11 +84,8 @@ class HybridSearchRankerTest {
             hit("60001", 0.82f, kind = 2),
             hit("60002", 0.80f, kind = 2)
         )
-        val normal = HybridSearchRanker.selectPrefetchTables(listOf("52349"), sem, needsTableData = false)
+        val normal = HybridSearchRanker.selectPrefetchTables(listOf("52349"), sem)
         assertEquals(listOf("52349", "59746", "60000", "60001"), normal)
-
-        val tableQuery = HybridSearchRanker.selectPrefetchTables(listOf("52349"), sem, needsTableData = true)
-        assertEquals(listOf("52349", "59746", "60000", "60001"), tableQuery)
     }
 
     @Test
@@ -113,18 +110,16 @@ class HybridSearchRankerTest {
 
     @Test
     fun triageUsesPureVectorAndIntentSignalsWithZeroWordLists() {
-        val high = HybridTopicRanking(listOf("1031", "1022"), mapOf("1031" to 0.95f), 0.88f, 0.08f, isLowConfidence = false)
-        val low = HybridTopicRanking(listOf("1031"), mapOf("1031" to 0.70f), 0.70f, 0.01f, isLowConfidence = true)
-        val intents = IntentScores(mapOf("drug_monograph" to 0.71f, "pregnancy_lactation" to 0.72f, "pediatric" to 0.60f))
+        val high = HybridTopicRanking(listOf("1031", "1022"), mapOf("1031" to 0.95f), 0.88f, isLowConfidence = false)
+        val low = HybridTopicRanking(listOf("1031"), mapOf("1031" to 0.70f), 0.70f, isLowConfidence = true)
+        val intents = IntentScores(mapOf("drug_monograph" to 0.71f, "table_criteria" to 0.72f))
 
-        val highTriage = HybridSearchRanker.triage(high, intents, prefetchedSectionCount = 3)
+        val highTriage = HybridSearchRanker.triage(high, intents)
         assertFalse(highTriage.isLowConfidence)
         assertTrue(highTriage.needsDrugMonograph)
-        assertTrue(highTriage.isPregnancyOrLactation)
-        assertFalse(highTriage.isPediatric)
-        assertEquals(3, highTriage.prefetchedSectionCount)
+        assertTrue(highTriage.needsTableData)
 
-        val lowTriage = HybridSearchRanker.triage(low, IntentScores.EMPTY, prefetchedSectionCount = 0)
+        val lowTriage = HybridSearchRanker.triage(low, IntentScores.EMPTY)
         assertTrue(lowTriage.isLowConfidence)
         assertFalse(lowTriage.needsDrugMonograph)
         assertFalse(lowTriage.needsTableData)
@@ -174,7 +169,6 @@ class HybridSearchRankerTest {
         val picked = HybridSearchRanker.selectPrefetchTables(
             m1MatchedTableIds = listOf("52349", "59746", "90186", "91103", "unindexed_new"),
             semanticTables = sem,
-            needsTableData = false,
             m1TableScores = m1Scores
         )
         assertEquals(listOf("52349", "59746", "unindexed_new", "62957"), picked)

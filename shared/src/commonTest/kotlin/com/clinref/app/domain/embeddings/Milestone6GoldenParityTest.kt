@@ -18,8 +18,7 @@ class Milestone6GoldenParityTest {
     fun pregnancyConstipationPrefetchPrioritizesLinkedTable52349OverSemanticTables() {
         val selected = HybridSearchRanker.selectPrefetchTables(
             m1MatchedTableIds = listOf("52349"),
-            semanticTables = listOf(vec("59746", 0.90f, kind = 2), vec("60001", 0.85f, kind = 2)),
-            needsTableData = false
+            semanticTables = listOf(vec("59746", 0.90f, kind = 2), vec("60001", 0.85f, kind = 2))
         )
         assertEquals(listOf("52349", "59746", "60001"), selected)
     }
@@ -59,6 +58,5 @@ class Milestone6GoldenParityTest {
         assertEquals(6, cfg.prefetchSectionK)
         assertEquals(3, cfg.maxPrefetchSectionsPerTopic)
         assertEquals(4, cfg.prefetchTableK)
-        assertEquals(4, cfg.prefetchTableMaxK)
     }
 }
