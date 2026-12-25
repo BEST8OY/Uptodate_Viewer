@@ -115,7 +115,7 @@ class HybridSearchRankerTest {
     fun triageUsesPureVectorAndIntentSignalsWithZeroWordLists() {
         val high = HybridTopicRanking(listOf("1031", "1022"), mapOf("1031" to 0.95f), 0.88f, 0.08f, isLowConfidence = false)
         val low = HybridTopicRanking(listOf("1031"), mapOf("1031" to 0.70f), 0.70f, 0.01f, isLowConfidence = true)
-        val intents = IntentScores(mapOf("drug_monograph" to 0.81f, "pregnancy_lactation" to 0.79f, "pediatric" to 0.70f))
+        val intents = IntentScores(mapOf("drug_monograph" to 0.71f, "pregnancy_lactation" to 0.70f, "pediatric" to 0.60f))
 
         val highTriage = HybridSearchRanker.triage(high, intents, prefetchedSectionCount = 3)
         assertFalse(highTriage.isLowConfidence)

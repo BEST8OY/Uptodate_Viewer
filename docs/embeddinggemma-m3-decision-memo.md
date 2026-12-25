@@ -58,14 +58,28 @@
 
 ## 3. `intent_prototypes` Thresholds (Reusing Cached `search` 768-d Vector)
 
-| Intent | n+ | AUC (`clf`) | AUC (`search`) | Advisory Threshold (`search` / `clf`) |
-|---|---:|---:|---:|---:|
-| `pregnancy_lactation` | 15 | 0.995 | **1.000** | `0.75` |
-| `pediatric` | 15 | **0.988** | 0.985 | `0.78` |
-| `diagnostic_workup` | 11 | **0.955** | 0.915 | `0.74` |
-| `drug_monograph` | 51 | 0.905 | **0.943** | `0.75` |
-| `management` | 57 | 0.782 | **0.869** | `0.73` |
-| `table_criteria` | 18 | **0.852** | 0.833 | `0.75` |
+> **Post-M6 Calibration Addendum (2026-12-26):** The original advisory thresholds (`0.73–0.78`)
+> were read from `classification`-prefixed query vectors (`task: classification | query: ...`).
+> Because production reuses the single cached **`search`-prefixed** query vector against DB
+> PyTorch `float32` `intent_prototypes`, scores sit ~`0.08–0.11` lower (giving `TPR = 0.00` on 5/6
+> intents at `0.73–0.78`). Production configs (`HybridFusionConfig` in Kotlin & Python) now use
+> the `search`-calibrated LiteRT thresholds below (DB kept untouched so verified SHA-256 and
+> `LiteRtGoldenParityTest` remain intact).
+
+| Intent | n+ | AUC (`clf`) | AUC (`search`, ONNX) | AUC (`search`, LiteRT × DB) | Old `clf` Thr | **Locked `search` Thr (LiteRT × DB)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `pregnancy_lactation` | 15 | 0.995 | **1.000** | **1.000** (`bal_acc 1.000`) | `0.75` | **`0.67`** |
+| `pediatric` | 15 | **0.988** | 0.971 | 0.968 (`bal_acc 0.931`) | `0.78` | **`0.68`** |
+| `diagnostic_workup` | 11 | **0.955** | 0.842 | 0.803 (`bal_acc 0.781`) | `0.74` | **`0.64`** |
+| `drug_monograph` | 51 | 0.905 | 0.877 | **0.891** (`bal_acc 0.838`) | `0.75` | **`0.65`** |
+| `management` | 57 | 0.782 | 0.687 | 0.656 (`bal_acc 0.659`) | `0.73` | **`0.64`** |
+| `table_criteria` | 18 | **0.852** | 0.707 | 0.659 (`bal_acc 0.645`) | `0.75` | **`0.66`** |
+
+*(Non-negative clinical pool: `n = 124`. `max_topic_sim < 0.76` was already calibrated on `search`
+vectors and stays unchanged: LiteRT `AUC = 1.000`, `best_thr = 0.782`, `@0.76`: `TPR = 0.992`,
+`FPR = 0.028`. ONNX vs LiteRT query cosine: `mean = 0.97876`, `min = 0.96146`. Re-embedding just
+the 6 prototype rows with `.litertlm` in a future schema update lifts `pediatric` AUC to `0.994`,
+`management` to `0.768`, and `table_criteria` to `0.711`.)*
 
 ---
 
