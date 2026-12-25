@@ -1,1 +1,1 @@
-"""Offline clinical retrieval, prompt conformance, and remediation benchmarks."""
+"""Offline clinical retrieval, prompt conformance, and embedding benchmarks."""

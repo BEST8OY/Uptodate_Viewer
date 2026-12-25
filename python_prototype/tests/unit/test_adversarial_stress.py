@@ -245,14 +245,14 @@ class TestDatabaseImmutability:
     """Verify that root SQLite databases remain strictly read-only and unmodified."""
 
     def test_databases_unmodified_checksum_verification(self):
-        # Known baseline hashes
+        # Known baseline hashes (2026-12-17 UpToDate DB snapshot)
         expected_hashes = {
-            "unidex.en.sqlite": "3fe9ba3d945f80f48e258f4b1b5b7bb2",
-            "utdasset.sqlite": "87a15a5f89569d1880d38044ee5ff3e3",
+            "unidex.en.sqlite": "4ee230fcf5aaba81f149e8d6cd8177a0",
+            "utdasset.sqlite": "0b26eaa705e949a3022039ff81b28c3e",
             "utdqf.sqlite": "7bceac354eb581c69eab9e051fba888b",
-            "fsearch.db": "981e3c56b5eb70de963437f7317bab77",
+            "fsearch.db": "a35e14abe04788ce61838928ac3243a1",
             "thumbs.db": "016b759647162f16f423ff1db9edacfb",
-            "utdtoc.db": "4e6786edb469303ffb9bc8a1e93c7c2e",
+            "utdtoc.db": "59b2656957901b34b9a66be8cfd0a226",
         }
 
         for db_name, expected_hash in expected_hashes.items():
