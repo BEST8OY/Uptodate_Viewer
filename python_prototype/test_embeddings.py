@@ -791,3 +791,120 @@ class TestHybridRetrieval:
         assert all("<local_prefetch_manifest>" not in str(m.content) for m in captured_stage2_msgs)
         assert out["turn_context"]["fetched_sections"][0]["topic_id"] == "100"
         assert "25 to 30 g/day" in out["messages"][-1].content
+
+    def test_collapse_subsumed_candidates_drops_children_of_selected_ancestor(self):
+        import hybrid_retrieval as hr
+
+        hits = [
+            hr.VectorHit(
+                id="2636#H4220371780",
+                score=0.854,
+                topic_id="2636",
+                section_id="H4220371780",
+                heading="INITIAL MEASURES > Optimizing fiber > Strategies > Fiber supplementation",
+            ),
+            hr.VectorHit(
+                id="2636#H3894129084",
+                score=0.847,
+                topic_id="2636",
+                section_id="H3894129084",
+                heading="INITIAL MEASURES > Optimizing fiber > Strategies > High-fiber foods",
+            ),
+            hr.VectorHit(
+                id="2636#H808981831",
+                score=0.836,
+                topic_id="2636",
+                section_id="H808981831",
+                heading="INITIAL MEASURES > Optimizing fiber",
+            ),
+            hr.VectorHit(
+                id="112420#H3652078498",
+                score=0.820,
+                topic_id="112420",
+                section_id="H3652078498",
+                heading="Prenatal care > Constipation",
+            ),
+        ]
+        selected = hr.select_diverse_sections(hits)
+        assert [h.id for h in selected] == ["2636#H808981831", "112420#H3652078498"]
+
+    def test_select_prefetch_tables_filters_low_semantic_m1_tables_and_fails_open(self):
+        import hybrid_retrieval as hr
+
+        sem_tables = [
+            hr.VectorHit(id="59746", score=0.784, kind=hr.KIND_TABLE),
+            hr.VectorHit(id="62957", score=0.765, kind=hr.KIND_TABLE),
+            hr.VectorHit(id="103146", score=0.764, kind=hr.KIND_TABLE),
+        ]
+        m1_scores = {
+            "52349": 0.746,
+            "59746": 0.784,
+            "90186": 0.671,
+            "91103": 0.548,
+        }
+        picked = hr.select_prefetch_tables(
+            ["52349", "59746", "90186", "91103", "unindexed_new"],
+            sem_tables,
+            needs_table_data=False,
+            m1_table_scores=m1_scores,
+        )
+        assert picked == ["52349", "59746", "unindexed_new", "62957"]
+
+    def test_prefetch_gates_sections_and_tables_on_low_confidence(self, tmp_path: Path):
+        import hybrid_retrieval as hr
+
+        db_path = tmp_path / "lowconf.db"
+        conn = sqlite3.connect(str(db_path))
+        embeddings.init_index_schema(conn)
+        embeddings.write_meta(conn, {"schema_version": 1})
+
+        # Orthogonal query vs topic -> cosine ~0.0 (< 0.76 lowConf threshold).
+        vec256 = np.zeros(256, dtype=np.float32)
+        vec256[1] = 1.0
+        q256, s256 = embeddings.quantize_int8(vec256)
+        vec768 = np.zeros(768, dtype=np.float32)
+        vec768[1] = 1.0
+        q768, s768 = embeddings.quantize_int8(vec768)
+        conn.execute(
+            "INSERT INTO topic_embeddings VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("100", "medical_review", "Unrelated topic", "h1", 256, s256, q256),
+        )
+        conn.execute(
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, 0, 1, "100", "H1", "medical_review", "Unrelated", "Body", "h2", 256, s256, q256),
+        )
+        conn.execute(
+            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (2, 0, 2, "52349", "", "graphic_table", "Table", "", "h3", 768, s768, q768),
+        )
+        conn.commit()
+        conn.close()
+
+        class _ZeroDimEmbedder:
+            def embed_texts(self, texts, *, batch_size=1):
+                arr = np.zeros((len(texts), 768), dtype=np.float32)
+                arr[:, 0] = 1.0
+                return arr
+
+            def close(self):
+                pass
+
+        class _FakeDb:
+            def search_topics_detailed(self, query, limit=50):
+                return {
+                    "results": [{"id": "100", "title": "Unrelated topic"}],
+                    "match_type": "anchor_fallback",
+                    "matched_sections": [],
+                    "matched_tables": [{"graphicId": "52349", "title": "Table"}],
+                }
+
+        retriever = hr.LocalHybridRetriever(db_path, embedder=_ZeroDimEmbedder())
+        res = retriever.prefetch("paxlovid simvastatin", db=_FakeDb())
+        assert res is not None
+        assert res.triage.is_low_confidence is True
+        assert res.telemetry["skipped_prefetch_low_conf"] is True
+        assert res.deferred_calls == []
+        assert res.prefetched_sections == []
+        assert res.prefetched_tables == []
+        assert "lowConfidence=true" in res.manifest
+        retriever.close()

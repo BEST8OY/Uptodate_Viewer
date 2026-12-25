@@ -139,4 +139,8 @@ class SemanticRetrievalService(
     /** Score precomputed `task: classification` intent prototypes from cached `search` `768-d` vector. */
     fun scoreIntents(queryVec768: FloatArray): IntentScores =
         embeddingDao.scoreIntents(queryVec768)
+
+    /** Compute max-pooled `768-d` cosine similarity for specific M1 linked graphic table IDs. */
+    fun scoreTablesById(tableIds: Collection<String>, queryVec768: FloatArray): Map<String, Float> =
+        embeddingDao.scoreTablesById(tableIds, queryVec768)
 }

@@ -182,6 +182,7 @@ class Milestone5HybridIntegrationTest {
         every { service.isTier1Ready } returns true
         every { service.isTier2Ready } returns true
         every { service.config } returns HybridFusionConfig()
+        every { service.scoreTablesById(any(), any()) } returns mapOf("52349" to 0.746f)
         coEvery { service.embedSearchVector768("constipation in pregnancy") } returns fakeVec
         every { service.rerankTopicsAndSections(any(), any(), fakeVec) } returns LocalHybridOutcome(
             rankedTopicIds = listOf("16659"),

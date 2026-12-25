@@ -449,6 +449,13 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
                             for t in p_tbls
                         )
                         print(f"    [Prefetched Tables ({len(p_tbls)})] {t_str}")
+                    if lp.get("skipped_prefetch_low_conf"):
+                        print("    [Prefetch Gated] skipped section/table prefetch (lowConf=True)")
+                    filt_tbls = lp.get("filtered_m1_table_ids") or []
+                    if filt_tbls:
+                        m1_scores = lp.get("m1_table_scores") or {}
+                        f_str = ", ".join(f"{gid} ({m1_scores.get(gid, 0.0):.3f})" for gid in filt_tbls)
+                        print(f"    [Filtered M1 Tables] {f_str}")
                 elif lp.get("error"):
                     print(f"  [Local Prefetch SKIPPED] {lp['error']}")
 

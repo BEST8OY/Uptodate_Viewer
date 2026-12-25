@@ -120,6 +120,28 @@ class EmbeddingDao(
         return searchPackedMaxPool(index.tables, queryVec, limit)
     }
 
+    /** Compute max-pooled `768-d` cosine similarity for specific graphic table IDs (no SQL I/O). */
+    fun scoreTablesById(tableIds: Collection<String>, queryVec: FloatArray): Map<String, Float> {
+        if (tableIds.isEmpty()) return emptyMap()
+        val index = ensureTier1Loaded() ?: return emptyMap()
+        val matrix = index.tables
+        if (matrix.count == 0 || queryVec.size < matrix.dim) return emptyMap()
+        val targets = tableIds.filter { it.isNotBlank() }.toSet()
+        if (targets.isEmpty()) return emptyMap()
+        val q = if (queryVec.size == matrix.dim) queryVec else VectorMath.truncateMrl(queryVec, matrix.dim)
+        val out = HashMap<String, Float>(targets.size)
+        for (i in 0 until matrix.count) {
+            val eid = matrix.entityIds[i]
+            if (eid !in targets) continue
+            val score = VectorMath.cosineInt8(q, matrix.vectors, i * matrix.dim, matrix.dim, matrix.scales[i])
+            val prev = out[eid]
+            if (prev == null || score > prev) {
+                out[eid] = score
+            }
+        }
+        return out
+    }
+
     /** Rank Tier 1 `kind = 3` calculators/narratives (`768-d`), max-pooled across `chunk_idx`. */
     fun searchCalculators(queryVec: FloatArray, limit: Int = 12): List<VectorHit> {
         if (limit <= 0) return emptyList()

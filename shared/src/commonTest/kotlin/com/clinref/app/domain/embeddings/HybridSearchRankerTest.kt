@@ -129,4 +129,54 @@ class HybridSearchRankerTest {
         assertFalse(lowTriage.needsDrugMonograph)
         assertFalse(lowTriage.needsTableData)
     }
+
+    @Test
+    fun selectDiverseSectionsCollapsesSubsumedChildrenUnderAncestor() {
+        val hits = listOf(
+            VectorHit(
+                id = "2636#H4220371780", score = 0.854f, kind = 1, topicId = "2636",
+                sectionId = "H4220371780", subtype = "medical_review", title = "Constipation",
+                heading = "INITIAL MEASURES > Optimizing fiber > Strategies > Fiber supplementation"
+            ),
+            VectorHit(
+                id = "2636#H3894129084", score = 0.847f, kind = 1, topicId = "2636",
+                sectionId = "H3894129084", subtype = "medical_review", title = "Constipation",
+                heading = "INITIAL MEASURES > Optimizing fiber > Strategies > High-fiber foods"
+            ),
+            VectorHit(
+                id = "2636#H808981831", score = 0.836f, kind = 1, topicId = "2636",
+                sectionId = "H808981831", subtype = "medical_review", title = "Constipation",
+                heading = "INITIAL MEASURES > Optimizing fiber"
+            ),
+            VectorHit(
+                id = "112420#H3652078498", score = 0.820f, kind = 1, topicId = "112420",
+                sectionId = "H3652078498", subtype = "medical_review", title = "Prenatal care",
+                heading = "Prenatal care > Constipation"
+            )
+        )
+        val selected = HybridSearchRanker.selectDiverseSections(hits)
+        assertEquals(listOf("2636#H808981831", "112420#H3652078498"), selected.map { it.id })
+    }
+
+    @Test
+    fun selectPrefetchTablesFiltersNoisyM1TablesAndFailsOpenWhenUnindexed() {
+        val sem = listOf(
+            hit("59746", 0.784f, kind = 2),
+            hit("62957", 0.765f, kind = 2),
+            hit("103146", 0.764f, kind = 2)
+        )
+        val m1Scores = mapOf(
+            "52349" to 0.746f,
+            "59746" to 0.784f,
+            "90186" to 0.671f,
+            "91103" to 0.548f
+        )
+        val picked = HybridSearchRanker.selectPrefetchTables(
+            m1MatchedTableIds = listOf("52349", "59746", "90186", "91103", "unindexed_new"),
+            semanticTables = sem,
+            needsTableData = false,
+            m1TableScores = m1Scores
+        )
+        assertEquals(listOf("52349", "59746", "unindexed_new", "62957"), picked)
+    }
 }

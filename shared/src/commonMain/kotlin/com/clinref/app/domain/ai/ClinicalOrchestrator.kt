@@ -911,13 +911,15 @@ class ClinicalOrchestrator(
             }
         }
 
-        // Merge M1 linked/AND tables FIRST, then semantic 768-d tables.
+        // Merge M1 linked/AND tables FIRST (gated by semantic floor), then semantic 768-d tables.
         val m1TableIds = resp.matchedTables.map { it.graphicId }
+        val m1TableScores = if (m1TableIds.isNotEmpty()) service.scoreTablesById(m1TableIds, queryVec) else emptyMap()
         val selectedTableIds = HybridSearchRanker.selectPrefetchTables(
             m1MatchedTableIds = m1TableIds,
             semanticTables = outcome.topTables,
             needsTableData = outcome.triage.needsTableData,
-            config = service.config
+            config = service.config,
+            m1TableScores = m1TableScores
         )
         val m1TableById = resp.matchedTables.associateBy { it.graphicId }
         val semTableById = outcome.topTables.associateBy { it.id }
@@ -983,13 +985,16 @@ class ClinicalOrchestrator(
                     val excerpts = extractSectionExcerpts(secResp.markdown, sids, secResp.sectionTitles)
                     hits.distinctBy { it.sectionId }.forEach { h ->
                         val sid = h.sectionId ?: return@forEach
+                        val excerptText = excerpts[sid].orEmpty()
+                        // Belt-and-suspenders: omit subsumption stubs from manifest listing.
+                        if (excerptText.trimStart().startsWith("(Content included in section [")) return@forEach
                         prefetchedSectionEntries.add(
                             PrefetchedSectionEntry(
                                 topicId = tid,
                                 topicTitle = secResp.topicTitle.ifBlank { h.title },
                                 sectionId = sid,
                                 heading = secResp.sectionTitles[sid] ?: h.heading,
-                                excerpt = excerpts[sid].orEmpty()
+                                excerpt = excerptText
                             )
                         )
                     }

@@ -54,6 +54,8 @@ class HybridFusionConfig:
     prefetch_table_k: int = 4
     prefetch_table_max_k: int = 4
     low_confidence_threshold: float = 0.76
+    skip_prefetch_on_low_confidence: bool = True
+    m1_table_min_semantic_score: float = 0.70
     preview_excerpt_chars_per_item: int = 250
     # Locked advisory intent thresholds (reusing cached `search` 768-d vector).
     pregnancy_threshold: float = 0.75
@@ -292,20 +294,62 @@ def apply_tier2_section_boost(
     return final_shortlist + [tid for tid in tier1.ranked_ids if tid not in seen]
 
 
+_SUBSUMED_MARKER = "(Content included in section ["
+
+
+def _is_descendant_heading(child_heading: str, parent_heading: str) -> bool:
+    """Return True when `child_heading` sits strictly beneath `parent_heading` (`Parent > Child`)."""
+    c = (child_heading or "").strip()
+    p = (parent_heading or "").strip()
+    return bool(c and p and c.startswith(p + " > "))
+
+
+def _collapse_subsumed_candidates(section_hits: Sequence[VectorHit]) -> list[VectorHit]:
+    """Drop child sections whose ancestor is already present in the candidate list (same topic).
+
+    Keeping the higher-level ancestor prevents wasting prefetch slots on `(Content included in
+    section [...] above)` stubs while still extracting full prose for both parent and children.
+    """
+    if len(section_hits) <= 1:
+        return list(section_hits)
+    # Collect all headings per topic from candidate hits that carry breadcrumb paths.
+    by_topic: dict[str, list[VectorHit]] = {}
+    for hit in section_hits:
+        if hit.topic_id and hit.heading.strip():
+            by_topic.setdefault(hit.topic_id, []).append(hit)
+
+    kept: list[VectorHit] = []
+    for hit in section_hits:
+        siblings = by_topic.get(hit.topic_id)
+        if not siblings or not hit.heading.strip():
+            kept.append(hit)
+            continue
+        is_subsumed = any(
+            other is not hit
+            and other.topic_id == hit.topic_id
+            and _is_descendant_heading(hit.heading, other.heading)
+            for other in siblings
+        )
+        if not is_subsumed:
+            kept.append(hit)
+    return kept
+
+
 def select_diverse_sections(
     section_hits: Sequence[VectorHit],
     config: HybridFusionConfig = HybridFusionConfig(),
 ) -> list[VectorHit]:
-    """Select up to `prefetch_section_k` sections with per-topic cap and backfill."""
+    """Select up to `prefetch_section_k` non-subsumed sections with per-topic cap and backfill."""
     cap = config.prefetch_section_k
     if cap <= 0 or not section_hits:
         return []
+    deduped_hits = _collapse_subsumed_candidates(section_hits)
     per_topic_cap = max(1, config.max_prefetch_sections_per_topic)
     count_by_topic: dict[str, int] = {}
     selected: list[VectorHit] = []
     deferred: list[VectorHit] = []
 
-    for hit in section_hits:
+    for hit in deduped_hits:
         if len(selected) >= cap:
             break
         used = count_by_topic.get(hit.topic_id, 0)
@@ -329,18 +373,29 @@ def select_prefetch_tables(
     semantic_tables: Sequence[VectorHit],
     needs_table_data: bool,
     config: HybridFusionConfig = HybridFusionConfig(),
+    m1_table_scores: Optional[Mapping[str, float]] = None,
 ) -> list[str]:
-    """Merge M1 linked `(table N)` graphic IDs ahead of semantic `768-d` table hits."""
+    """Merge M1 linked `(table N)` graphic IDs ahead of semantic `768-d` table hits.
+
+    When `m1_table_scores` is supplied, M1 tables whose known `768-d` cosine falls below
+    `config.m1_table_min_semantic_score` are filtered out so generic multi-token matches
+    (e.g., anorexia criteria on a constipation query) cannot crowd out relevant tables.
+    """
     cap = config.prefetch_table_max_k if needs_table_data else config.prefetch_table_k
     if cap <= 0:
         return []
     out: list[str] = []
     seen: set[str] = set()
+    min_score = config.m1_table_min_semantic_score
     for gid in m1_matched_table_ids:
         clean = str(gid or "").strip()
-        if clean and clean not in seen and len(out) < cap:
-            seen.add(clean)
-            out.append(clean)
+        if not clean or clean in seen or len(out) >= cap:
+            continue
+        if m1_table_scores is not None and clean in m1_table_scores:
+            if m1_table_scores[clean] < min_score:
+                continue
+        seen.add(clean)
+        out.append(clean)
     for hit in semantic_tables:
         clean = str(hit.id or "").strip()
         if clean and clean not in seen and len(out) < cap:
@@ -739,6 +794,31 @@ class LocalHybridRetriever:
             for i in range(len(self._intents.ids))
         }
 
+    def score_tables_by_id(
+        self,
+        table_ids: Sequence[str],
+        query_vec_768: np.ndarray,
+    ) -> dict[str, float]:
+        """Compute max-pooled `768-d` cosine similarity for specific graphic table IDs."""
+        if self._tables is None or self._tables.matrix.shape[0] == 0 or not table_ids:
+            return {}
+        target_set = {str(gid).strip() for gid in table_ids if str(gid).strip()}
+        if not target_set:
+            return {}
+        q = (
+            embeddings.truncate_mrl(query_vec_768, self._tables.dim)[0]
+            if query_vec_768.shape[0] > self._tables.dim
+            else query_vec_768
+        )
+        out: dict[str, float] = {}
+        for idx, gid in enumerate(self._tables.ids):
+            if gid in target_set:
+                score = float(self._tables.matrix[idx] @ q)
+                prev = out.get(gid)
+                if prev is None or score > prev:
+                    out[gid] = score
+        return out
+
     def rerank_topics_and_sections(
         self,
         lexical: Sequence[Mapping[str, Any]],
@@ -861,7 +941,8 @@ class LocalHybridRetriever:
         else:
             fused_items = []
 
-        # 4. Prefetch diverse top sections (K_sec=6, max 3/topic) + tables (K_tbl=4, M1 linked first).
+        # 4. Gate prefetch on lowConfidence; otherwise prefetch diverse non-subsumed sections
+        #    (K_sec=6, max 3/topic) + tables (K_tbl=4, M1 linked tables gated by semantic floor).
         t_fetch = time.perf_counter()
         deferred_calls: list[tuple[str, dict[str, Any], Any, str, bool]] = []
         inspected_ids: list[str] = []
@@ -877,89 +958,106 @@ class LocalHybridRetriever:
         }
         search_json = json.dumps(search_payload, ensure_ascii=False)
 
-        # Group top_sections by topic_id preserving score order.
-        sec_ids_by_topic: dict[str, list[str]] = {}
-        sec_hits_by_key: dict[tuple[str, str], VectorHit] = {}
-        for hit in outcome.top_sections:
-            sid = (hit.section_id or "").strip()
-            if not hit.topic_id or not sid:
-                continue
-            lst = sec_ids_by_topic.setdefault(hit.topic_id, [])
-            if sid not in lst:
-                lst.append(sid)
-            sec_hits_by_key[(hit.topic_id, sid)] = hit
-
-        for tid, sids in sec_ids_by_topic.items():
-            args = {"topic_id": tid, "section_ids": sids}
-            try:
-                raw = tools_mod.get_topic_sections_text.invoke(args)
-                res_json = raw.model_dump_json() if hasattr(raw, "model_dump_json") else json.dumps(raw, ensure_ascii=False)
-                raw_dict = raw.model_dump() if hasattr(raw, "model_dump") else (raw if isinstance(raw, dict) else {})
-                md = str(raw_dict.get("markdown") or "")
-                ok = not raw_dict.get("error") and bool(md.strip())
-            except Exception as exc:
-                raw = None
-                raw_dict = {}
-                md = ""
-                res_json = json.dumps({"error": str(exc)})
-                ok = False
-            deferred_calls.append(("get_topic_sections_text", args, raw, res_json, ok))
-            if ok:
-                if tid not in inspected_ids:
-                    inspected_ids.append(tid)
-                sec_titles = dict(raw_dict.get("sectionTitles") or raw_dict.get("section_titles") or {})
-                topic_title = str(raw_dict.get("topicTitle") or raw_dict.get("topic_title") or title_by_id.get(tid) or tid)
-                excerpts = extract_section_excerpts(md, sids, sec_titles)
-                for sid in sids:
-                    hit = sec_hits_by_key.get((tid, sid))
-                    prefetched_sections.append(
-                        PrefetchedSectionEntry(
-                            topic_id=tid,
-                            topic_title=topic_title,
-                            section_id=sid,
-                            heading=str(sec_titles.get(sid) or (hit.heading if hit else sid)),
-                            excerpt=excerpts.get(sid, ""),
-                            score=hit.score if hit else 0.0,
-                        )
-                    )
-
         m1_table_ids = [
             str(t.get("graphicId") or t.get("graphic_id") or "").strip()
             for t in m1_tables
             if str(t.get("graphicId") or t.get("graphic_id") or "").strip()
         ]
-        table_score_by_id = {h.id: h.score for h in outcome.top_tables}
-        selected_table_ids = select_prefetch_tables(
-            m1_matched_table_ids=m1_table_ids,
-            semantic_tables=outcome.top_tables,
-            needs_table_data=outcome.triage.needs_table_data,
-            config=self.config,
+        m1_table_scores = self.score_tables_by_id(m1_table_ids, q_vec) if m1_table_ids else {}
+        skipped_low_conf = bool(
+            self.config.skip_prefetch_on_low_confidence and outcome.triage.is_low_confidence
         )
+        filtered_m1_table_ids: list[str] = []
 
-        for gid in selected_table_ids:
-            args = {"graphic_id": gid}
-            try:
-                raw = tools_mod.get_graphic_content.invoke(args)
-                res_json = raw.model_dump_json() if hasattr(raw, "model_dump_json") else json.dumps(raw, ensure_ascii=False)
-                raw_dict = raw.model_dump() if hasattr(raw, "model_dump") else (raw if isinstance(raw, dict) else {})
-                md = str(raw_dict.get("markdown") or "")
-                ok = not raw_dict.get("error") and bool(md.strip())
-            except Exception as exc:
-                raw = None
-                raw_dict = {}
-                md = ""
-                res_json = json.dumps({"error": str(exc)})
-                ok = False
-            deferred_calls.append(("get_graphic_content", args, raw, res_json, ok))
-            if ok:
-                prefetched_tables.append(
-                    PrefetchedTableEntry(
-                        graphic_id=gid,
-                        title=str(raw_dict.get("title") or f"Table {gid}"),
-                        excerpt=md.strip(),
-                        score=table_score_by_id.get(gid, 0.0),
+        if not skipped_low_conf:
+            # Group top_sections by topic_id preserving score order.
+            sec_ids_by_topic: dict[str, list[str]] = {}
+            sec_hits_by_key: dict[tuple[str, str], VectorHit] = {}
+            for hit in outcome.top_sections:
+                sid = (hit.section_id or "").strip()
+                if not hit.topic_id or not sid:
+                    continue
+                lst = sec_ids_by_topic.setdefault(hit.topic_id, [])
+                if sid not in lst:
+                    lst.append(sid)
+                sec_hits_by_key[(hit.topic_id, sid)] = hit
+
+            for tid, sids in sec_ids_by_topic.items():
+                args = {"topic_id": tid, "section_ids": sids}
+                try:
+                    raw = tools_mod.get_topic_sections_text.invoke(args)
+                    res_json = raw.model_dump_json() if hasattr(raw, "model_dump_json") else json.dumps(raw, ensure_ascii=False)
+                    raw_dict = raw.model_dump() if hasattr(raw, "model_dump") else (raw if isinstance(raw, dict) else {})
+                    md = str(raw_dict.get("markdown") or "")
+                    ok = not raw_dict.get("error") and bool(md.strip())
+                except Exception as exc:
+                    raw = None
+                    raw_dict = {}
+                    md = ""
+                    res_json = json.dumps({"error": str(exc)})
+                    ok = False
+                deferred_calls.append(("get_topic_sections_text", args, raw, res_json, ok))
+                if ok:
+                    if tid not in inspected_ids:
+                        inspected_ids.append(tid)
+                    sec_titles = dict(raw_dict.get("sectionTitles") or raw_dict.get("section_titles") or {})
+                    topic_title = str(raw_dict.get("topicTitle") or raw_dict.get("topic_title") or title_by_id.get(tid) or tid)
+                    excerpts = extract_section_excerpts(md, sids, sec_titles)
+                    for sid in sids:
+                        excerpt_text = excerpts.get(sid, "")
+                        # Belt-and-suspenders: omit subsumption stubs from manifest listing.
+                        if excerpt_text.strip().startswith(_SUBSUMED_MARKER):
+                            continue
+                        hit = sec_hits_by_key.get((tid, sid))
+                        prefetched_sections.append(
+                            PrefetchedSectionEntry(
+                                topic_id=tid,
+                                topic_title=topic_title,
+                                section_id=sid,
+                                heading=str(sec_titles.get(sid) or (hit.heading if hit else sid)),
+                                excerpt=excerpt_text,
+                                score=hit.score if hit else 0.0,
+                            )
+                        )
+
+            table_score_by_id = {h.id: h.score for h in outcome.top_tables}
+            table_score_by_id.update(m1_table_scores)
+            selected_table_ids = select_prefetch_tables(
+                m1_matched_table_ids=m1_table_ids,
+                semantic_tables=outcome.top_tables,
+                needs_table_data=outcome.triage.needs_table_data,
+                config=self.config,
+                m1_table_scores=m1_table_scores,
+            )
+            filtered_m1_table_ids = [
+                gid for gid in m1_table_ids
+                if gid in m1_table_scores and m1_table_scores[gid] < self.config.m1_table_min_semantic_score
+            ]
+
+            for gid in selected_table_ids:
+                args = {"graphic_id": gid}
+                try:
+                    raw = tools_mod.get_graphic_content.invoke(args)
+                    res_json = raw.model_dump_json() if hasattr(raw, "model_dump_json") else json.dumps(raw, ensure_ascii=False)
+                    raw_dict = raw.model_dump() if hasattr(raw, "model_dump") else (raw if isinstance(raw, dict) else {})
+                    md = str(raw_dict.get("markdown") or "")
+                    ok = not raw_dict.get("error") and bool(md.strip())
+                except Exception as exc:
+                    raw = None
+                    raw_dict = {}
+                    md = ""
+                    res_json = json.dumps({"error": str(exc)})
+                    ok = False
+                deferred_calls.append(("get_graphic_content", args, raw, res_json, ok))
+                if ok:
+                    prefetched_tables.append(
+                        PrefetchedTableEntry(
+                            graphic_id=gid,
+                            title=str(raw_dict.get("title") or f"Table {gid}"),
+                            excerpt=md.strip(),
+                            score=table_score_by_id.get(gid, 0.0),
+                        )
                     )
-                )
 
         prefetch_ms = (time.perf_counter() - t_fetch) * 1000.0
         total_ms = (time.perf_counter() - t_total) * 1000.0
@@ -980,6 +1078,7 @@ class LocalHybridRetriever:
             "max_topic_sim": round(outcome.triage.max_topic_sim, 4),
             "top_margin": round(outcome.triage.top_margin, 4),
             "low_confidence": outcome.triage.is_low_confidence,
+            "skipped_prefetch_low_conf": skipped_low_conf,
             "needs_drug_monograph": outcome.triage.needs_drug_monograph,
             "needs_table_data": outcome.triage.needs_table_data,
             "is_pediatric": outcome.triage.is_pediatric,
@@ -987,6 +1086,8 @@ class LocalHybridRetriever:
             "match_type": match_type,
             "intent_scores": outcome.triage.intent_scores,
             "m1_table_ids": m1_table_ids,
+            "filtered_m1_table_ids": filtered_m1_table_ids,
+            "m1_table_scores": {k: round(v, 4) for k, v in m1_table_scores.items()},
             "prefetched_sections": [
                 {
                     "topicId": s.topic_id,

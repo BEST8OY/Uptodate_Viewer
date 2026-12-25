@@ -20,6 +20,7 @@ data class HybridFusionConfig(
     val prefetchTableK: Int = 4,
     val prefetchTableMaxK: Int = 4,
     val lowConfidenceThreshold: Float = 0.76f,
+    val m1TableMinSemanticScore: Float = 0.70f,
     val previewExcerptCharsPerItem: Int = 250,
     // Locked advisory intent thresholds (reusing cached EmbeddingTask.SEARCH 768-d vector).
     val pregnancyThreshold: Float = 0.75f,
@@ -190,9 +191,34 @@ object HybridSearchRanker {
     }
 
     /**
-     * Select up to `config.prefetchSectionK` (default `6`) highest-scoring Tier 2 sections
-     * with a per-topic diversity cap (`config.maxPrefetchSectionsPerTopic`, default `3`) so a
-     * single long review never crowds out a complementary drug monograph or guideline topic.
+     * Drop child sections whose ancestor (`Parent > Child`) is already present in the candidate
+     * list for the same topic so prefetch slots are never wasted on `(Content included in section
+     * [...] above)` subsumption stubs.
+     */
+    private fun collapseSubsumedCandidates(sectionHits: List<VectorHit>): List<VectorHit> {
+        if (sectionHits.size <= 1) return sectionHits
+        val byTopic = HashMap<String, MutableList<VectorHit>>()
+        for (hit in sectionHits) {
+            if (hit.topicId.isNotBlank() && hit.heading.isNotBlank()) {
+                byTopic.getOrPut(hit.topicId) { ArrayList() }.add(hit)
+            }
+        }
+        return sectionHits.filter { hit ->
+            val siblings = byTopic[hit.topicId]
+            val childHeading = hit.heading.trim()
+            if (siblings == null || childHeading.isEmpty()) return@filter true
+            siblings.none { other ->
+                other !== hit &&
+                    other.heading.isNotBlank() &&
+                    childHeading.startsWith("${other.heading.trim()} > ")
+            }
+        }
+    }
+
+    /**
+     * Select up to `config.prefetchSectionK` (default `6`) highest-scoring non-subsumed Tier 2
+     * sections with a per-topic diversity cap (`config.maxPrefetchSectionsPerTopic`, default `3`)
+     * so a single long review never crowds out a complementary drug monograph or guideline topic.
      * Backfills from deferred hits if fewer than `prefetchSectionK` diverse sections exist.
      */
     fun selectDiverseSections(
@@ -201,12 +227,13 @@ object HybridSearchRanker {
     ): List<VectorHit> {
         val cap = config.prefetchSectionK
         if (cap <= 0 || sectionHits.isEmpty()) return emptyList()
+        val dedupedHits = collapseSubsumedCandidates(sectionHits)
         val perTopicCap = config.maxPrefetchSectionsPerTopic.coerceAtLeast(1)
         val countByTopic = HashMap<String, Int>()
-        val selected = ArrayList<VectorHit>(minOf(cap, sectionHits.size))
+        val selected = ArrayList<VectorHit>(minOf(cap, dedupedHits.size))
         val deferred = ArrayList<VectorHit>()
 
-        for (hit in sectionHits) {
+        for (hit in dedupedHits) {
             if (selected.size >= cap) break
             val used = countByTopic[hit.topicId] ?: 0
             if (used < perTopicCap) {
@@ -229,19 +256,26 @@ object HybridSearchRanker {
      * Merge lexical/linked `(table N)` graphic IDs ahead of semantic `768-d` table hits.
      *
      * Locked M3 finding: M1 linked tables (e.g., `52349` for constipation in pregnancy) MUST
-     * precede pure semantic candidates in the prefetch slot.
+     * precede pure semantic candidates in the prefetch slot. When [m1TableScores] is supplied,
+     * M1 tables whose known `768-d` cosine falls below `config.m1TableMinSemanticScore` are
+     * filtered out so generic multi-token matches cannot crowd out relevant tables. Unindexed
+     * M1 table IDs fail open.
      */
     fun selectPrefetchTables(
         m1MatchedTableIds: List<String>,
         semanticTables: List<VectorHit>,
         needsTableData: Boolean,
-        config: HybridFusionConfig = HybridFusionConfig()
+        config: HybridFusionConfig = HybridFusionConfig(),
+        m1TableScores: Map<String, Float>? = null
     ): List<String> {
         val cap = if (needsTableData) config.prefetchTableMaxK else config.prefetchTableK
         if (cap <= 0) return emptyList()
         val out = LinkedHashSet<String>(cap)
         m1MatchedTableIds.forEach { gid ->
-            if (gid.isNotBlank() && out.size < cap) out.add(gid)
+            if (gid.isBlank() || out.size >= cap) return@forEach
+            val score = m1TableScores?.get(gid)
+            if (score != null && score < config.m1TableMinSemanticScore) return@forEach
+            out.add(gid)
         }
         semanticTables.forEach { hit ->
             if (hit.id.isNotBlank() && out.size < cap) out.add(hit.id)
