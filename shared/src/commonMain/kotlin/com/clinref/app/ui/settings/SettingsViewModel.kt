@@ -12,9 +12,12 @@ import com.clinref.app.domain.embeddings.EmbeddingPackStatus
 import com.clinref.shared.secure.SecurePreferences
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class SettingsViewModel(
@@ -27,8 +30,20 @@ class SettingsViewModel(
     private val _configuration = MutableStateFlow(AiConfiguration())
     val configuration: StateFlow<AiConfiguration> = _configuration.asStateFlow()
 
+    private val _savedConfig = MutableStateFlow(AiConfiguration())
+    private val _savedApiKey = MutableStateFlow("")
+
     private val _apiKey = MutableStateFlow("")
     val apiKey: StateFlow<String> = _apiKey.asStateFlow()
+
+    val hasUnsavedChanges: StateFlow<Boolean> = combine(
+        _configuration,
+        _savedConfig,
+        _apiKey,
+        _savedApiKey
+    ) { current, saved, key, savedKey ->
+        current != saved || key != savedKey
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _availableModels = MutableStateFlow<List<String>>(emptyList())
     val availableModels: StateFlow<List<String>> = _availableModels.asStateFlow()
@@ -53,14 +68,19 @@ class SettingsViewModel(
         reloadJob?.cancel()
         loadModelsJob?.cancel()
         reloadJob = viewModelScope.launch {
-            _configuration.value = securePreferences.configuration.first()
-            val config = _configuration.value
-            _apiKey.value = securePreferences.getApiKey(config.provider)
+            val loaded = securePreferences.configuration.first()
+            val loadedKey = securePreferences.getApiKey(loaded.provider)
+            _savedConfig.value = loaded
+            _savedApiKey.value = loadedKey
+            _configuration.value = loaded
+            _apiKey.value = loadedKey
             refreshEmbeddingPackStatus()
-            loadModels(config.provider, config.baseUrl)
+            loadModels(loaded.provider, loaded.baseUrl)
             _testResult.value = null
         }
     }
+
+    fun discard() = reload()
 
     fun refreshEmbeddingPackStatus() {
         val dao = embeddingDao ?: return
@@ -88,7 +108,9 @@ class SettingsViewModel(
         reloadJob?.cancel()
         loadModelsJob?.cancel()
         loadModelsJob = viewModelScope.launch {
-            _apiKey.value = securePreferences.getApiKey(provider)
+            val storedKey = securePreferences.getApiKey(provider)
+            _savedApiKey.value = storedKey
+            _apiKey.value = storedKey
             loadModels(provider, "")
         }
     }
@@ -165,6 +187,9 @@ class SettingsViewModel(
                 val config = _configuration.value.copy(isConfigured = true)
                 securePreferences.saveApiKey(config.provider, _apiKey.value)
                 securePreferences.saveConfiguration(config)
+                _configuration.value = config
+                _savedConfig.value = config
+                _savedApiKey.value = _apiKey.value
                 _testResult.value = null
                 onSaved()
             } finally {

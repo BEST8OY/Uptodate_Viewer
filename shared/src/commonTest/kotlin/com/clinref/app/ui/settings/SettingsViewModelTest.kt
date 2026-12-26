@@ -196,6 +196,42 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `hasUnsavedChanges tracks edits, save, and discard cleanly`() = runTest {
+        val securePreferences = FakeSecurePreferences(
+            AiConfiguration(provider = AiProvider.GOOGLE, model = "gemini-2.5-flash", isConfigured = true)
+        )
+        securePreferences.saveApiKey(AiProvider.GOOGLE, "key-1")
+        val koogAgentFactory = mockk<KoogAgentFactory>(relaxed = true)
+        coEvery { koogAgentFactory.getAvailableModels(any(), any()) } returns listOf("gemini-2.5-flash")
+
+        val viewModel = SettingsViewModel(
+            securePreferences = securePreferences,
+            koogAgentFactory = koogAgentFactory,
+            reliabilityManager = ReliabilityManager()
+        )
+        advanceUntilIdle()
+        assertEquals(false, viewModel.hasUnsavedChanges.value)
+
+        viewModel.updateTemperature(0.8f)
+        advanceUntilIdle()
+        assertEquals(true, viewModel.hasUnsavedChanges.value)
+
+        viewModel.discard()
+        advanceUntilIdle()
+        assertEquals(false, viewModel.hasUnsavedChanges.value)
+        assertEquals(0.5f, viewModel.configuration.value.temperature)
+
+        viewModel.updateApiKey("key-2")
+        advanceUntilIdle()
+        assertEquals(true, viewModel.hasUnsavedChanges.value)
+
+        viewModel.save()
+        advanceUntilIdle()
+        assertEquals(false, viewModel.hasUnsavedChanges.value)
+        assertEquals("key-2", securePreferences.getApiKey(AiProvider.GOOGLE))
+    }
+
+    @Test
     fun `reload discards uncommitted in-memory changes and restores persisted state`() = runTest {
         val initialConfig = AiConfiguration(
             provider = AiProvider.GOOGLE,
