@@ -256,7 +256,6 @@ def create_clinical_agent(
             "intent": plan.intent,
             "facets": list(plan.facets),
             "queries": [{"q": q.q, "scope": q.scope, "want_tables": q.want_tables} for q in plan.queries],
-            "need_drug_monographs": plan.need_drug_monographs,
             "need_calculator": plan.need_calculator,
         }
         return {"telemetry": telemetry}

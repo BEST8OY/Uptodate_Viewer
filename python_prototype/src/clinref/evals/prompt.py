@@ -25,7 +25,6 @@ from clinref.agent.agy_model import call_gemini_via_agy
 from clinref.core.models import extract_quantities
 from clinref.agent.prompts import (
     CANONICAL_ABSTENTION,
-    SYNTHESIS_CONTRACT,
     SYNTHESIS_SYSTEM_PROMPT,
     build_system_prompt,
     extract_patient_context,

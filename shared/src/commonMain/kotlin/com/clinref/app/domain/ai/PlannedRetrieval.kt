@@ -140,7 +140,7 @@ Rules:
    - Single-entity disease, drug, or score question: 1 focused query.
    - Drug-drug interaction or multi-drug question: 1 query per drug with scope="drug".
    - Broad DDx, multi-system, or complex management vignette: 3-5 distinct queries covering the primary presentation, key organ/etiologic buckets, relevant population context, and classic must-not-miss mimics or urgent exclusions.
-3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for Lexidrug dosing, renal/hepatic adjustments, boxed warnings, contraindications, and interactions. Use scope="both" when unsure.
+3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for standalone drug-monograph lookups and drug-drug interactions (boxed warnings, contraindications, renal/hepatic monograph dosing). Use scope="both" when a drug is paired with a disease/condition or when unsure.
 4. Set need_calculator=true only when the inquiry asks for a clinical scoring tool, risk calculator, or severity score.
 5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
 6. Output valid JSON only."""
@@ -158,7 +158,7 @@ Schema:
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, dosing/adjustments, and `PRACTICE CHANGING UPDATE` / `WHAT'S NEW` items. Drop off-topic or duplicate noise ruthlessly.
+1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, and dosing/adjustments. Drop off-topic or duplicate noise ruthlessly.
 2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
 3. Cover ALL clinical facets, including life-stage constraints, key differential categories (when DDx), and critical/must-not-miss exclusions implied by the presentation.
 4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
