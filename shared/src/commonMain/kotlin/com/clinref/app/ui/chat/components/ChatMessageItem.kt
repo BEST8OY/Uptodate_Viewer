@@ -110,9 +110,12 @@ fun ChatMessageItem(
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    val errorTextDirection = remember(message.content) {
+                                        detectStrongTextDirection(message.content).toComposeTextDirection()
+                                    }
                                     Text(
                                         text = message.content,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = errorTextDirection),
                                         color = MaterialTheme.colorScheme.onErrorContainer
                                     )
                                 }
@@ -122,9 +125,12 @@ fun ChatMessageItem(
 
                     isCancelled -> {
                         SelectionContainer {
+                            val cancelledTextDirection = remember(message.content) {
+                                detectStrongTextDirection(message.content).toComposeTextDirection()
+                            }
                             Text(
                                 text = message.content,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodyMedium.copy(textDirection = cancelledTextDirection),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -230,9 +236,12 @@ private fun UserMessageBubble(
             Column(
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
             ) {
+                val messageTextDirection = remember(message.content) {
+                    detectStrongTextDirection(message.content).toComposeTextDirection()
+                }
                 Text(
                     text = message.content,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyLarge.copy(textDirection = messageTextDirection),
                     color = bubbleTextColor,
                     maxLines = if (isExpanded) Int.MAX_VALUE else 5,
                     overflow = TextOverflow.Ellipsis,

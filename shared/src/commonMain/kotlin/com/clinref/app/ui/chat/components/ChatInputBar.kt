@@ -64,6 +64,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -315,12 +316,19 @@ fun ChatInputBar(
                             .padding(vertical = TEXT_BOX_VERTICAL_PADDING),
                         contentAlignment = Alignment.CenterStart
                     ) {
+                        val inputTextDirection = if (textCharSequence.isEmpty()) {
+                            // Keep the empty-field cursor aligned with the English placeholder.
+                            TextDirection.Content
+                        } else {
+                            detectStrongTextDirection(textCharSequence).toComposeTextDirection()
+                        }
                         BasicTextField(
                             state = state,
                             inputTransformation = InputTransformation.maxLengthTrim(MAX_CHARS),
                             lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = maxInputLines),
                             textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textDirection = inputTextDirection
                             ),
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                             keyboardOptions = KeyboardOptions(
