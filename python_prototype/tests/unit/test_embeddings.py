@@ -573,37 +573,7 @@ class TestEvalHarness:
 
 
 class TestHybridRetrieval:
-    def test_select_diverse_sections_caps_per_topic_and_backfills(self):
-        import clinref.embeddings.hybrid as hr
-        hits = [
-            hr.VectorHit(id="t1#s1", score=0.95, topic_id="t1", section_id="s1"),
-            hr.VectorHit(id="t1#s2", score=0.94, topic_id="t1", section_id="s2"),
-            hr.VectorHit(id="t1#s3", score=0.93, topic_id="t1", section_id="s3"),
-            hr.VectorHit(id="t1#s4", score=0.92, topic_id="t1", section_id="s4"),
-            hr.VectorHit(id="t2#s1", score=0.90, topic_id="t2", section_id="s1"),
-            hr.VectorHit(id="t2#s2", score=0.89, topic_id="t2", section_id="s2"),
-            hr.VectorHit(id="t1#s5", score=0.88, topic_id="t1", section_id="s5"),
-        ]
-        selected = hr.select_diverse_sections(hits)
-        assert [h.id for h in selected] == [
-            "t1#s1", "t1#s2", "t1#s3", "t2#s1", "t2#s2", "t1#s4",
-        ]
-
-    def test_select_prefetch_tables_prioritizes_m1_linked_tables(self):
-        import clinref.embeddings.hybrid as hr
-        sem_tables = [
-            hr.VectorHit(id="tbl_sem1", score=0.91, kind=hr.KIND_TABLE),
-            hr.VectorHit(id="52349", score=0.89, kind=hr.KIND_TABLE),
-            hr.VectorHit(id="tbl_sem2", score=0.88, kind=hr.KIND_TABLE),
-            hr.VectorHit(id="tbl_sem3", score=0.87, kind=hr.KIND_TABLE),
-            hr.VectorHit(id="tbl_sem4", score=0.86, kind=hr.KIND_TABLE),
-        ]
-        picked = hr.select_prefetch_tables(["52349"], sem_tables)
-        assert picked[0] == "52349"
-        assert len(picked) == 4
-        assert len(set(picked)) == 4
-
-    def test_extract_section_excerpts_and_manifest_preserve_each_section(self):
+    def test_extract_section_excerpts_preserves_each_section(self):
         import clinref.embeddings.hybrid as hr
         md = (
             "=== Section: H1 ===\n"
@@ -614,35 +584,10 @@ class TestHybridRetrieval:
         assert "Long first section" in excerpts["H1"]
         assert "25 to 30 g/day" in excerpts["H2"]
 
-        triage = hr.LocalRetrievalTriage(
-            is_low_confidence=False,
-            needs_drug_monograph=False,
-            needs_table_data=False,
-            max_topic_sim=0.86,
-        )
-        manifest = hr.build_local_prefetch_manifest(
-            candidate_topics=[{"id": "112420", "title": "Constipation in pregnancy"}],
-            prefetched_sections=[
-                hr.PrefetchedSectionEntry("112420", "Constipation in pregnancy", "H1", "Overview", excerpts["H1"]),
-                hr.PrefetchedSectionEntry("112420", "Constipation in pregnancy", "H2", "Fiber", excerpts["H2"]),
-            ],
-            prefetched_tables=[
-                hr.PrefetchedTableEntry("52349", "Amount of fiber in foods", "Food | Fiber (g)"),
-            ],
-            triage=triage,
-            excerpt_chars=120,
-        )
-        assert "<local_prefetch_manifest>" in manifest
-        assert "sectionId=H1" in manifest
-        assert "sectionId=H2" in manifest
-        assert "25 to 30 g/day" in manifest
-        assert "graphicId=52349" in manifest
-
     def test_retriever_fails_open_when_db_missing_or_stale(self, tmp_path: Path):
         import clinref.embeddings.hybrid as hr
         missing = hr.LocalHybridRetriever(tmp_path / "nope.db", embedder=_FakeEmbedder())
         assert not missing.is_ready
-        assert missing.prefetch("constipation") is None
 
         stale_db = tmp_path / "stale.db"
         conn = sqlite3.connect(str(stale_db))
@@ -685,10 +630,6 @@ class TestHybridRetrieval:
             "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (4, "999999", "", 0, "graphic_algorithm", "SECRET UI ALGORITHM", "", "h4", 256, s256, q256),
         )
-        conn.execute(
-            "INSERT INTO intent_prototypes VALUES (?, ?, ?, ?, ?, ?)",
-            ("pregnancy_lactation", "Pregnancy", "pregnant", 768, s768, q768),
-        )
         conn.commit()
         conn.close()
 
@@ -706,79 +647,6 @@ class TestHybridRetrieval:
         assert all(h.id != "999999" for h in outcome.top_sections)
         assert all(h.id != "999999" for h in outcome.top_tables)
         retriever.close()
-
-    def test_agent_local_prefetch_seeds_turn_context_and_isolates_manifest(self):
-        from langchain_core.messages import AIMessage
-        import clinref.agent.orchestrator as ag
-        import clinref.embeddings.hybrid as hr
-        captured_stage1_msgs = []
-        captured_stage2_msgs = []
-
-        class _Stage1LLM:
-            def invoke(self, messages, config=None):
-                captured_stage1_msgs.extend(messages)
-                return AIMessage(content="Evidence retrieved.")
-
-        class _Stage2LLM:
-            def invoke(self, messages, config=None):
-                captured_stage2_msgs.extend(messages)
-                return AIMessage(content="**Fiber intake of 25 to 30 g/day is suggested.**")
-
-        class _FakeRetriever:
-            is_ready = True
-
-            def prefetch(self, question):
-                triage = hr.LocalRetrievalTriage(
-                    is_low_confidence=False,
-                    needs_drug_monograph=False,
-                    needs_table_data=False,
-                    max_topic_sim=0.88,
-                )
-                return hr.PreRunLocalPrefetchResult(
-                    manifest="<local_prefetch_manifest>\ntopicId=100 sectionId=H1\n</local_prefetch_manifest>",
-                    deferred_calls=[
-                        (
-                            "get_topic_sections_text",
-                            {"topic_id": "100", "section_ids": ["H1"]},
-                            {
-                                "topicId": "100",
-                                "topicTitle": "Constipation in pregnancy",
-                                "sectionTitles": {"H1": "Fiber"},
-                                "markdown": "=== Section: H1 ===\nFiber intake 25 to 30 g/day.",
-                            },
-                            json.dumps({
-                                "topicId": "100",
-                                "topicTitle": "Constipation in pregnancy",
-                                "sectionTitles": {"H1": "Fiber"},
-                                "markdown": "=== Section: H1 ===\nFiber intake 25 to 30 g/day.",
-                            }),
-                            True,
-                        )
-                    ],
-                    inspected_topic_ids=["100"],
-                    prefetched_sections=[],
-                    prefetched_tables=[],
-                    triage=triage,
-                    search_result_json=json.dumps({
-                        "results": [{"id": "100", "title": "Constipation in pregnancy"}],
-                        "matchedTables": [],
-                    }),
-                    telemetry={"total_ms": 12.0, "max_topic_sim": 0.88},
-                )
-
-        graph = ag.create_clinical_agent(
-            tools=[],
-            llm_with_tools=_Stage1LLM(),
-            llm_tool_free=_Stage2LLM(),
-            hybrid_retriever=_FakeRetriever(),
-        )
-        state = ag.create_initial_state("fiber in pregnancy?", "SYS")
-        out = graph.invoke(state)
-
-        assert any("<local_prefetch_manifest>" in str(m.content) for m in captured_stage1_msgs)
-        assert all("<local_prefetch_manifest>" not in str(m.content) for m in captured_stage2_msgs)
-        assert out["turn_context"]["fetched_sections"][0]["topic_id"] == "100"
-        assert "25 to 30 g/day" in out["messages"][-1].content
 
     def test_collapse_subsumed_candidates_drops_children_of_selected_ancestor(self):
         import clinref.embeddings.hybrid as hr
@@ -812,83 +680,5 @@ class TestHybridRetrieval:
                 heading="Prenatal care > Constipation",
             ),
         ]
-        selected = hr.select_diverse_sections(hits)
-        assert [h.id for h in selected] == ["2636#H808981831", "112420#H3652078498"]
-
-    def test_select_prefetch_tables_filters_low_semantic_m1_tables_and_fails_open(self):
-        import clinref.embeddings.hybrid as hr
-        sem_tables = [
-            hr.VectorHit(id="59746", score=0.784, kind=hr.KIND_TABLE),
-            hr.VectorHit(id="62957", score=0.765, kind=hr.KIND_TABLE),
-            hr.VectorHit(id="103146", score=0.764, kind=hr.KIND_TABLE),
-        ]
-        m1_scores = {
-            "52349": 0.746,
-            "59746": 0.784,
-            "90186": 0.671,
-            "91103": 0.548,
-        }
-        picked = hr.select_prefetch_tables(
-            ["52349", "59746", "90186", "91103", "unindexed_new"],
-            sem_tables,
-            m1_table_scores=m1_scores,
-        )
-        assert picked == ["52349", "59746", "unindexed_new", "62957"]
-
-    def test_prefetch_gates_sections_and_tables_on_low_confidence(self, tmp_path: Path):
-        import clinref.embeddings.hybrid as hr
-        db_path = tmp_path / "lowconf.db"
-        conn = sqlite3.connect(str(db_path))
-        embeddings.init_index_schema(conn)
-        embeddings.write_meta(conn, {"schema_version": 1})
-
-        # Orthogonal query vs topic -> cosine ~0.0 (< 0.76 lowConf threshold).
-        vec256 = np.zeros(256, dtype=np.float32)
-        vec256[1] = 1.0
-        q256, s256 = embeddings.quantize_int8(vec256)
-        vec768 = np.zeros(768, dtype=np.float32)
-        vec768[1] = 1.0
-        q768, s768 = embeddings.quantize_int8(vec768)
-        conn.execute(
-            "INSERT INTO topic_embeddings VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("100", "medical_review", "Unrelated topic", "h1", 256, s256, q256),
-        )
-        conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (1, "100", "H1", 0, "medical_review", "", "Body", "h2", 256, s256, q256),
-        )
-        conn.execute(
-            "INSERT INTO doc_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (2, "52349", "", 0, "graphic_table", "Table", "", "h3", 768, s768, q768),
-        )
-        conn.commit()
-        conn.close()
-
-        class _ZeroDimEmbedder:
-            def embed_texts(self, texts, *, batch_size=1):
-                arr = np.zeros((len(texts), 768), dtype=np.float32)
-                arr[:, 0] = 1.0
-                return arr
-
-            def close(self):
-                pass
-
-        class _FakeDb:
-            def search_topics_detailed(self, query, limit=50):
-                return {
-                    "results": [{"id": "100", "title": "Unrelated topic"}],
-                    "match_type": "anchor_fallback",
-                    "matched_sections": [],
-                    "matched_tables": [{"graphicId": "52349", "title": "Table"}],
-                }
-
-        retriever = hr.LocalHybridRetriever(db_path, embedder=_ZeroDimEmbedder())
-        res = retriever.prefetch("paxlovid simvastatin", db=_FakeDb())
-        assert res is not None
-        assert res.triage.is_low_confidence is True
-        assert res.telemetry["skipped_prefetch_low_conf"] is True
-        assert res.deferred_calls == []
-        assert res.prefetched_sections == []
-        assert res.prefetched_tables == []
-        assert "lowConfidence=true" in res.manifest
-        retriever.close()
+        collapsed = hr._collapse_subsumed_candidates(hits)
+        assert [h.id for h in collapsed] == ["2636#H808981831", "112420#H3652078498"]

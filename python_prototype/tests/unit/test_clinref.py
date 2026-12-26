@@ -27,9 +27,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from clinref.agent.prompts import (
     CANONICAL_ABSTENTION,
-    RETRIEVAL_SYSTEM_PROMPT,
     SYNTHESIS_SYSTEM_PROMPT,
-    build_evidence_gate_pause_prompt,
     build_system_prompt,
     evidence_summary_from,
     extract_patient_context,
@@ -974,30 +972,29 @@ class TestGetGraphicContent:
 
 
 class TestAgentGraph:
-    """Tests for agent graph creation."""
+    """Tests for planned agent graph creation."""
 
     def test_create_agent_returns_compiled_graph(self):
         from clinref.agent.orchestrator import create_clinical_agent
-        from langchain_core.tools import tool
-
-        @tool
-        def dummy_tool(query: str) -> str:
-            """Dummy tool."""
-            return "ok"
 
         mock_llm = MagicMock()
         graph = create_clinical_agent(
             llm=mock_llm,
-            tools=[dummy_tool],
+            tools=[],
             system_prompt="You are a clinical assistant.",
         )
         assert graph is not None
         assert "small_talk_reply" in graph.nodes
-        assert "node_evidence_gathering" in graph.nodes
+        assert "node_plan_retrieval" in graph.nodes
+        assert "node_fanout_retrieve" in graph.nodes
+        assert "node_select_evidence" in graph.nodes
+        assert "node_gap_fill_retrieve" in graph.nodes
         assert "node_clinical_synthesis" in graph.nodes
-        assert "execute_tools" in graph.nodes
-        assert "intercept_premature" in graph.nodes
-        assert "validate_evidence" in graph.nodes
+        # Legacy exploratory-loop and gate nodes are retired.
+        assert "node_evidence_gathering" not in graph.nodes
+        assert "execute_tools" not in graph.nodes
+        assert "intercept_premature" not in graph.nodes
+        assert "validate_evidence" not in graph.nodes
         assert "validate_safety" not in graph.nodes
         assert "safety_block" not in graph.nodes
 
@@ -1005,28 +1002,19 @@ class TestAgentGraph:
         from clinref.agent.orchestrator import create_initial_state
         state = create_initial_state("What is aspirin?", "System prompt")
         assert state["user_question"] == "What is aspirin?"
-        assert state["gate1_retries"] == 0
-        assert state["gate2_revisions"] == 0
         assert state["validation_result"] is None
+        assert state["telemetry"] == {}
         assert len(state["messages"]) == 2  # System + Human
 
-    def test_max_tool_retries_default(self):
+    def test_create_agent_defaults(self):
         from clinref.agent.orchestrator import create_clinical_agent
-        from langchain_core.tools import tool
 
-        @tool
-        def dummy_tool(query: str) -> str:
-            """Dummy."""
-            return "ok"
-
-        # Just verify it doesn't crash with default params and creates subgraphs
         graph = create_clinical_agent(
             llm=MagicMock(),
-            tools=[dummy_tool],
             system_prompt="test",
         )
         assert graph is not None
-        assert "node_evidence_gathering" in graph.nodes
+        assert "node_plan_retrieval" in graph.nodes
         assert "node_clinical_synthesis" in graph.nodes
 
 
@@ -1094,7 +1082,7 @@ class TestAutoPopulateRefs:
                 ),
             ],
         )
-        _auto_populate_refs(ctx, "{}")
+        _auto_populate_refs(ctx)
         assert len(ctx.structured_topic_refs) == 1
         assert ctx.structured_topic_refs[0].label == "ASPIRIN"
         assert ctx.structured_topic_refs[0].section_id == "H4"
@@ -1120,7 +1108,7 @@ class TestAutoPopulateRefs:
                 ),
             ],
         )
-        _auto_populate_refs(ctx, "{}")
+        _auto_populate_refs(ctx)
         assert len(ctx.structured_topic_refs) == 2
         assert ctx.structured_topic_refs[0].label == "Antiplatelet Agents"
         assert ctx.structured_topic_refs[1].label == "Special Considerations"
@@ -1141,7 +1129,7 @@ class TestAutoPopulateRefs:
             ],
             outline_sections={"7891": {"sec_1": "Serum TSH Tests"}},
         )
-        _auto_populate_refs(ctx, "{}")
+        _auto_populate_refs(ctx)
         assert len(ctx.structured_topic_refs) == 1
         assert ctx.structured_topic_refs[0].label == "Serum TSH Tests"
         assert ctx.structured_topic_refs[0].topic_title == "Laboratory assessment of thyroid function"
@@ -1157,7 +1145,7 @@ class TestAutoPopulateRefs:
             graphic_to_topic={"67935": "7891"},
             topic_titles={"7891": "Laboratory assessment of thyroid function"},
         )
-        _auto_populate_refs(ctx, "{}")
+        _auto_populate_refs(ctx)
         assert len(ctx.structured_topic_refs) == 1
         assert ctx.structured_topic_refs[0].topic_id == "7891"
         assert ctx.structured_topic_refs[0].topic_title == "Laboratory assessment of thyroid function"
@@ -1177,7 +1165,7 @@ class TestAutoPopulateRefs:
             graphic_to_topic={"67935": "7891", "graphic-67935": "7891"},
             topic_titles={"7891": "Laboratory assessment of thyroid function"},
         )
-        _auto_populate_refs(ctx, "{}")
+        _auto_populate_refs(ctx)
         assert len(ctx.structured_graphic_refs) == 1
         assert ctx.structured_graphic_refs[0].graphic_id == "67935"
         assert ctx.structured_graphic_refs[0].topic_id == "7891"
@@ -1209,35 +1197,24 @@ class TestSchemaParityAndSafetyBlock:
         assert data.graphics[0].isTable is True
         assert [t.id for t in data.relatedTopics] == ["999"]
 
-    def test_synthesis_emits_canonical_abstention_when_evidence_empty(self):
-        from langchain_core.messages import AIMessage, HumanMessage
-        from clinref.agent.orchestrator import create_clinical_agent
-        from clinref.core.models import TurnContext
+    def test_synthesis_emits_canonical_abstention_when_evidence_empty(self, monkeypatch):
+        import clinref.data.tools as tools_mod
+        from langchain_core.messages import AIMessage
+        from clinref.agent.orchestrator import create_clinical_agent, create_initial_state
         from clinref.agent.prompts import CANONICAL_ABSTENTION
 
+        monkeypatch.setattr(tools_mod, "_db", None)
+
         class DummyLLM:
-            def bind_tools(self, tools):
-                return self
             def invoke(self, messages, config=None):
                 return AIMessage(content="The recommended dose is 50 mg twice daily.")
 
-        dummy_llm = DummyLLM()
         agent = create_clinical_agent(
-            llm=dummy_llm,
+            llm=DummyLLM(),
             tools=[],
             system_prompt="Test",
-            max_safety_retries=0,  # 0 retries to exhaust immediately
         )
-        initial_state = {
-            "messages": [HumanMessage(content="What is the dose?")],
-            "system_prompt": "Test",
-            "turn_context": TurnContext(answer="").model_dump(),
-            "user_question": "What is the dose?",
-            "retry_count": 0,
-            "validation_result": None,
-            "tool_rounds": 0,
-        }
-        final_state = agent.invoke(initial_state)
+        final_state = agent.invoke(create_initial_state("What is the dose?", "Test"))
         last_msg = final_state["messages"][-1]
         assert isinstance(last_msg, AIMessage)
         assert last_msg.content == CANONICAL_ABSTENTION
@@ -1285,14 +1262,15 @@ class TestSchemaParityAndSafetyBlock:
         assert calc_articles[0].topic_id == "148929"
         assert len(calc_articles[0].sections) == 0
 
-    def test_direct_text_answer_auto_populates_refs(self):
-        from clinref.agent.orchestrator import create_clinical_agent
+    def test_direct_text_answer_auto_populates_refs(self, monkeypatch):
+        import clinref.data.tools as tools_mod
+        from clinref.agent.orchestrator import create_clinical_agent, create_initial_state
         from clinref.core.models import TurnContext, FetchedSection, ToolCallRecord
-        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.messages import AIMessage
+
+        monkeypatch.setattr(tools_mod, "_db", None)
 
         class DirectTextLLM:
-            def bind_tools(self, tools):
-                return self
             def invoke(self, messages, config=None):
                 return AIMessage(content="According to the database, normal saline is indicated.")
 
@@ -1319,15 +1297,8 @@ class TestSchemaParityAndSafetyBlock:
         tc.topic_titles["123"] = "Fluids"
         tc.outline_sections["123"] = {"sec1": "Indications"}
 
-        state = {
-            "messages": [HumanMessage(content="What fluid?")],
-            "system_prompt": "Test",
-            "turn_context": tc.model_dump(),
-            "user_question": "What fluid?",
-            "retry_count": 0,
-            "validation_result": None,
-            "tool_rounds": 0,
-        }
+        state = create_initial_state("What fluid?", "Test")
+        state["turn_context"] = tc.model_dump()
         res = agent.invoke(state)
         final_tc = TurnContext(**res["turn_context"])
         assert len(final_tc.structured_topic_refs) == 1
@@ -1661,15 +1632,8 @@ class TestSystemPromptArchitecture:
         assert "Allergies: sulfa, penicillin" in ctx
         assert "Notes: Renal transplant recipient" in ctx
 
-    def test_evidence_gate_pause_prompt_exact_shape(self):
-        prompt = build_evidence_gate_pause_prompt("")
-        assert "SYSTEM NOTICE — EVIDENCE GATE PAUSE:" in prompt
-        assert "Nothing has been retrieved yet." in prompt
-        assert "MANDATORY NEXT STEP (tool calls only, no text):" in prompt
-        assert "getTopicSectionsText(" in prompt
-        assert "getGraphicContent(" in prompt
-        assert "searchTopics(" in prompt
-        assert "getTopicOverview(" in prompt
+    def test_synthesis_system_prompt_contains_canonical_abstention(self):
+        assert CANONICAL_ABSTENTION in SYNTHESIS_SYSTEM_PROMPT
 
 
 # ═══════════════════════════════════════════════════════════════════════

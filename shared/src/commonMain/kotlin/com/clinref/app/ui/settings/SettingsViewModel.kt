@@ -5,7 +5,6 @@ import androidx.lifecycle.viewModelScope
 import com.clinref.app.data.EmbeddingDao
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.AiProvider
-import com.clinref.app.domain.ai.DecisionMode
 import com.clinref.app.domain.ai.KoogAgentFactory
 import com.clinref.app.domain.ai.ReliabilityManager
 import com.clinref.app.domain.ai.defaultSettingsForProvider
@@ -30,9 +29,6 @@ class SettingsViewModel(
 
     private val _apiKey = MutableStateFlow("")
     val apiKey: StateFlow<String> = _apiKey.asStateFlow()
-
-    private val _decisionApiKey = MutableStateFlow("")
-    val decisionApiKey: StateFlow<String> = _decisionApiKey.asStateFlow()
 
     private val _availableModels = MutableStateFlow<List<String>>(emptyList())
     val availableModels: StateFlow<List<String>> = _availableModels.asStateFlow()
@@ -60,7 +56,6 @@ class SettingsViewModel(
             _configuration.value = securePreferences.configuration.first()
             val config = _configuration.value
             _apiKey.value = securePreferences.getApiKey(config.provider)
-            _decisionApiKey.value = securePreferences.getApiKey(AiProvider.GOOGLE)
             refreshEmbeddingPackStatus()
             loadModels(config.provider, config.baseUrl)
             _testResult.value = null
@@ -100,23 +95,6 @@ class SettingsViewModel(
 
     fun updateApiKey(key: String) {
         _apiKey.value = key
-        if (_configuration.value.provider == AiProvider.GOOGLE) {
-            _decisionApiKey.value = key
-        }
-    }
-
-    fun updateDecisionMode(mode: DecisionMode) {
-        val current = _configuration.value
-        _configuration.value = current.copy(
-            decisionSettings = current.decisionSettings.copy(mode = mode)
-        )
-    }
-
-    fun updateDecisionApiKey(key: String) {
-        _decisionApiKey.value = key
-        if (_configuration.value.provider == AiProvider.GOOGLE) {
-            _apiKey.value = key
-        }
     }
 
     fun updateBaseUrl(url: String) {
@@ -125,6 +103,10 @@ class SettingsViewModel(
 
     fun updateModel(model: String) {
         _configuration.value = _configuration.value.copy(model = model)
+    }
+
+    fun updatePlannerModel(model: String) {
+        _configuration.value = _configuration.value.copy(plannerModel = model.trim())
     }
 
     private fun updateCommonParams(temperature: Float? = null, maxTokens: Int? = null) {
@@ -177,14 +159,7 @@ class SettingsViewModel(
             try {
                 val config = _configuration.value.copy(isConfigured = true)
                 securePreferences.saveApiKey(config.provider, _apiKey.value)
-                if (config.provider != AiProvider.GOOGLE) {
-                    val trimmedDecisionKey = _decisionApiKey.value.trim()
-                    if (trimmedDecisionKey.isNotEmpty() || securePreferences.getApiKey(AiProvider.GOOGLE).isNotEmpty()) {
-                        securePreferences.saveApiKey(AiProvider.GOOGLE, _decisionApiKey.value)
-                    }
-                }
                 securePreferences.saveConfiguration(config)
-                koogAgentFactory.clearDecisionClients()
                 _testResult.value = null
                 onSaved()
             } finally {

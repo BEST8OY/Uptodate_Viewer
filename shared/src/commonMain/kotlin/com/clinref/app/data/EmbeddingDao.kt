@@ -2,7 +2,6 @@ package com.clinref.app.data
 
 import androidx.sqlite.SQLiteConnection
 import com.clinref.app.domain.embeddings.EmbeddingPackStatus
-import com.clinref.app.domain.embeddings.IntentScores
 import com.clinref.app.domain.embeddings.VectorHit
 import com.clinref.app.domain.embeddings.VectorMath
 import com.clinref.shared.db.useQuery
@@ -76,28 +75,33 @@ class EmbeddingDao(
         uiMedia = null
     }
 
-    /** Compute cosine similarity against the precomputed `task: classification` intent prototypes. */
-    fun scoreIntents(queryVec768: FloatArray): IntentScores {
-        val index = ensureTier1Loaded() ?: return IntentScores.EMPTY
-        val protos = index.intents
-        if (protos.ids.isEmpty() || queryVec768.size < protos.dim) return IntentScores.EMPTY
-        val q = if (queryVec768.size == protos.dim) queryVec768 else VectorMath.truncateMrl(queryVec768, protos.dim)
-        val out = LinkedHashMap<String, Float>(protos.ids.size)
-        for (i in protos.ids.indices) {
-            val score = VectorMath.cosineInt8(q, protos.vectors, i * protos.dim, protos.dim, protos.scales[i])
-            out[protos.ids[i]] = score
-        }
-        return IntentScores(out)
-    }
+    /** Look up DB-grounded `topic_subtype` for a topic ID without SQL I/O. */
+    fun getTopicSubtype(topicId: String): String =
+        ensureTier1Loaded()?.topics?.subtypesById?.get(topicId).orEmpty()
 
     /** Rank Tier 1 topic summaries (`256-d` by default). */
-    fun searchTopics(queryVec: FloatArray, limit: Int = 50): List<VectorHit> {
+    fun searchTopics(
+        queryVec: FloatArray,
+        limit: Int = 50,
+        subtypeFilter: ((String) -> Boolean)? = null,
+        boostDrug: Boolean = false
+    ): List<VectorHit> {
         if (limit <= 0) return emptyList()
         val index = ensureTier1Loaded() ?: return emptyList()
         val topics = index.topics
         if (topics.count == 0 || queryVec.size < topics.dim) return emptyList()
         val q = if (queryVec.size == topics.dim) queryVec else VectorMath.truncateMrl(queryVec, topics.dim)
-        val topIndices = topKIndices(q, topics.vectors, topics.scales, topics.count, topics.dim, limit)
+        val topIndices = topKIndices(
+            query = q,
+            vectors = topics.vectors,
+            scales = topics.scales,
+            count = topics.count,
+            dim = topics.dim,
+            limit = limit,
+            subtypes = topics.subtypes,
+            subtypeFilter = subtypeFilter,
+            boostDrug = boostDrug
+        )
         return topIndices.map { (i, score) ->
             VectorHit(
                 id = topics.ids[i],
@@ -114,10 +118,14 @@ class EmbeddingDao(
     }
 
     /** Rank Tier 1 `kind = 2` graphic tables (`768-d`), max-pooled across `chunk_idx`. */
-    fun searchTables(queryVec: FloatArray, limit: Int = 24): List<VectorHit> {
+    fun searchTables(
+        queryVec: FloatArray,
+        limit: Int = 24,
+        subtypeFilter: ((String) -> Boolean)? = null
+    ): List<VectorHit> {
         if (limit <= 0) return emptyList()
         val index = ensureTier1Loaded() ?: return emptyList()
-        return searchPackedMaxPool(index.tables, queryVec, limit)
+        return searchPackedMaxPool(index.tables, queryVec, limit, subtypeFilter = subtypeFilter)
     }
 
     /** Compute max-pooled `768-d` cosine similarity for specific graphic table IDs (no SQL I/O). */
@@ -143,10 +151,14 @@ class EmbeddingDao(
     }
 
     /** Rank Tier 1 `kind = 3` calculators/narratives (`768-d`), max-pooled across `chunk_idx`. */
-    fun searchCalculators(queryVec: FloatArray, limit: Int = 12): List<VectorHit> {
+    fun searchCalculators(
+        queryVec: FloatArray,
+        limit: Int = 12,
+        subtypeFilter: ((String) -> Boolean)? = null
+    ): List<VectorHit> {
         if (limit <= 0) return emptyList()
         val index = ensureTier1Loaded() ?: return emptyList()
-        return searchPackedMaxPool(index.calcs, queryVec, limit)
+        return searchPackedMaxPool(index.calcs, queryVec, limit, subtypeFilter = subtypeFilter)
     }
 
     /**
@@ -156,7 +168,8 @@ class EmbeddingDao(
     fun searchSectionsForTopics(
         topicIds: Collection<String>,
         queryVec: FloatArray,
-        limit: Int = 24
+        limit: Int = 24,
+        subtypeFilter: ((String) -> Boolean)? = null
     ): List<VectorHit> {
         if (limit <= 0 || topicIds.isEmpty()) return emptyList()
         val status = getStatus()
@@ -189,6 +202,7 @@ class EmbeddingDao(
                 if (sectionId.isNotEmpty()) {
                     val chunkIdx = stmt.getLong(2).toInt()
                     val subtype = stmt.getText(3)
+                    if (subtypeFilter != null && !subtypeFilter(subtype)) return@useQuery
                     val title = stmt.getText(4).ifBlank { topicTitlesById?.get(topicId).orEmpty() }
                     val heading = stmt.getText(5)
                     val dim = stmt.getLong(6).toInt()
@@ -263,10 +277,6 @@ class EmbeddingDao(
             ) { stmt ->
                 stmt.getLong(0).toInt() to stmt.getLong(1).toInt()
             }.toMap()
-            val intentCount = db.useQueryFirstOrNull("SELECT COUNT(*) FROM intent_prototypes") {
-                it.getLong(0).toInt()
-            } ?: 0
-
             val sectionCount = countsByKind[KIND_SECTION] ?: 0
             val tableCount = countsByKind[KIND_TABLE] ?: 0
             val calcCount = countsByKind[KIND_CALC] ?: 0
@@ -312,7 +322,6 @@ class EmbeddingDao(
                 sectionCount = sectionCount,
                 tableCount = tableCount,
                 calcCount = calcCount,
-                intentPrototypeCount = intentCount,
                 docPrefixMode = meta["doc_prefix_mode"].orEmpty(),
                 maxSeqLen = meta["max_seq_len"]?.toIntOrNull() ?: 0,
                 error = staleReason
@@ -352,9 +361,8 @@ class EmbeddingDao(
         val topics = loadTopics(db)
         val tables = loadDocsByKind(db, KIND_TABLE)
         val calcs = loadDocsByKind(db, KIND_CALC)
-        val intents = loadIntents(db)
 
-        return@synchronized Tier1Index(topics, tables, calcs, intents).also { tier1 = it }
+        return@synchronized Tier1Index(topics, tables, calcs).also { tier1 = it }
     }
 
     private fun ensureUiMediaLoaded(): PackedDocMatrix? = synchronized(lock) {
@@ -443,38 +451,18 @@ class EmbeddingDao(
         return PackedDocMatrix(kind, entityIds, sectionIds, chunkIndices, subtypes, titles, headings, scales, vectors, row, dim)
     }
 
-    private fun loadIntents(db: SQLiteConnection): PackedIntentMatrix {
-        val count = db.useQueryFirstOrNull("SELECT COUNT(*) FROM intent_prototypes") {
-            it.getLong(0).toInt()
-        } ?: 0
-        if (count == 0) return PackedIntentMatrix.EMPTY
-        val dim = db.useQueryFirstOrNull("SELECT dim FROM intent_prototypes LIMIT 1") {
-            it.getLong(0).toInt()
-        } ?: return PackedIntentMatrix.EMPTY
-
-        val ids = Array(count) { "" }
-        val scales = FloatArray(count)
-        val vectors = ByteArray(count * dim)
-        var row = 0
-        db.useQuery("SELECT intent_id, scale, vector FROM intent_prototypes ORDER BY intent_id") { stmt ->
-            if (row < count) {
-                ids[row] = stmt.getText(0)
-                scales[row] = stmt.getDouble(1).toFloat()
-                val blob = stmt.getBlob(2)
-                val copyLen = minOf(dim, blob.size)
-                blob.copyInto(vectors, destinationOffset = row * dim, startIndex = 0, endIndex = copyLen)
-                row++
-            }
-        }
-        return PackedIntentMatrix(ids, scales, vectors, dim)
-    }
-
-    private fun searchPackedMaxPool(matrix: PackedDocMatrix, queryVec: FloatArray, limit: Int): List<VectorHit> {
+    private fun searchPackedMaxPool(
+        matrix: PackedDocMatrix,
+        queryVec: FloatArray,
+        limit: Int,
+        subtypeFilter: ((String) -> Boolean)? = null
+    ): List<VectorHit> {
         if (matrix.count == 0 || queryVec.size < matrix.dim) return emptyList()
         val q = if (queryVec.size == matrix.dim) queryVec else VectorMath.truncateMrl(queryVec, matrix.dim)
         val bestByEntity = HashMap<String, Int>()
         val bestScores = HashMap<String, Float>()
         for (i in 0 until matrix.count) {
+            if (subtypeFilter != null && !subtypeFilter(matrix.subtypes[i])) continue
             val score = VectorMath.cosineInt8(q, matrix.vectors, i * matrix.dim, matrix.dim, matrix.scales[i])
             val eid = matrix.entityIds[i]
             val prev = bestScores[eid]
@@ -508,7 +496,10 @@ class EmbeddingDao(
         scales: FloatArray,
         count: Int,
         dim: Int,
-        limit: Int
+        limit: Int,
+        subtypes: Array<String>? = null,
+        subtypeFilter: ((String) -> Boolean)? = null,
+        boostDrug: Boolean = false
     ): List<Pair<Int, Float>> {
         val k = minOf(limit, count)
         val bestIdx = IntArray(k) { -1 }
@@ -516,7 +507,12 @@ class EmbeddingDao(
         var filled = 0
 
         for (i in 0 until count) {
-            val score = VectorMath.cosineInt8(query, vectors, i * dim, dim, scales[i])
+            val sub = if (subtypes != null && i < subtypes.size) subtypes[i] else ""
+            if (subtypeFilter != null && !subtypeFilter(sub)) continue
+            var score = VectorMath.cosineInt8(query, vectors, i * dim, dim, scales[i])
+            if (boostDrug && com.clinref.app.domain.embeddings.HybridSearchRanker.isNonPatientDrugSubtype(sub)) {
+                score += 0.05f
+            }
             if (filled < k) {
                 var pos = filled
                 while (pos > 0 && bestScore[pos - 1] < score) {
@@ -553,6 +549,9 @@ class EmbeddingDao(
         val titlesById: Map<String, String> = HashMap<String, String>(count).apply {
             for (i in 0 until count) put(ids[i], titles[i])
         }
+        val subtypesById: Map<String, String> = HashMap<String, String>(count).apply {
+            for (i in 0 until count) put(ids[i], subtypes[i])
+        }
 
         companion object {
             val EMPTY = PackedTopicMatrix(emptyArray(), emptyArray(), emptyArray(), FloatArray(0), ByteArray(0), 0, 0)
@@ -577,21 +576,9 @@ class EmbeddingDao(
         }
     }
 
-    private class PackedIntentMatrix(
-        val ids: Array<String>,
-        val scales: FloatArray,
-        val vectors: ByteArray,
-        val dim: Int
-    ) {
-        companion object {
-            val EMPTY = PackedIntentMatrix(emptyArray(), FloatArray(0), ByteArray(0), 0)
-        }
-    }
-
     private class Tier1Index(
         val topics: PackedTopicMatrix,
         val tables: PackedDocMatrix,
-        val calcs: PackedDocMatrix,
-        val intents: PackedIntentMatrix
+        val calcs: PackedDocMatrix
     )
 }

@@ -277,7 +277,6 @@ class TestPlannedOrchestratorMode:
             llm_planner=planner_llm,
             tools=[],
             hybrid_retriever=retriever,
-            retrieval_mode="planned",
         )
         out = agent.invoke(create_initial_state("ddx 49yo steroids vasculitis brain lung", "sys"))
         sec_ids = [s["topic_id"] for s in out["turn_context"]["fetched_sections"]]
@@ -287,7 +286,7 @@ class TestPlannedOrchestratorMode:
         assert out["turn_context"]["graphic_ids"] == ["67943"]
         assert len(planner_llm.calls) == 2  # plan + select
         assert len(synth_llm.calls) == 1  # synthesis only
-        assert out["decision_telemetry"]["budget"]["total_chars"] > 0
+        assert out["telemetry"]["budget"]["total_chars"] > 0
 
     def test_single_entity_exact_fast_path_skips_selector(self, monkeypatch):
         import clinref.data.tools as tools_mod
@@ -309,9 +308,8 @@ class TestPlannedOrchestratorMode:
             llm_planner=planner_llm,
             tools=[],
             hybrid_retriever=retriever,
-            retrieval_mode="planned",
         )
         out = agent.invoke(create_initial_state("apixaban dose", "sys"))
-        assert out["decision_telemetry"]["fast_path_skipped_selector"] is True
+        assert out["telemetry"]["fast_path_skipped_selector"] is True
         assert len(planner_llm.calls) == 1
         assert len(synth_llm.calls) == 1

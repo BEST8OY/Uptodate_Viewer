@@ -209,7 +209,6 @@ class EmbeddingDaoTest {
             assertEquals(3, status.tableCount)
             assertEquals(1, status.calcCount)
             assertEquals(1, status.mediaCount)
-            assertEquals(1, status.intentPrototypeCount)
 
             // Topic search truncates 8-d query automatically to 4-d.
             val q8 = floatArrayOf(1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
@@ -236,10 +235,6 @@ class EmbeddingDaoTest {
             val media = dao.searchUiMedia(floatArrayOf(0f, 0f, 0f, 1f), limit = 5)
             assertEquals("50114", media.first().id)
             assertEquals(4, media.first().kind)
-
-            // Intent prototype scoring.
-            val intents = dao.scoreIntents(floatArrayOf(0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f))
-            assertTrue(intents.scoreOf("pregnancy_lactation") > 0.99f)
 
             // Prefix override lookup.
             assertEquals("task: question answering | query: ", dao.getQueryPrefixOverride("question_answering"))

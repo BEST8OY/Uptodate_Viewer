@@ -41,3 +41,27 @@ Whenever `clinref_fts5.db` is updated, rebuild the optional offline vector index
    cd python_prototype
    uv run clinref-eval-embeddings full-eval --index ../clinref_embeddings.db --out-json artifacts/caches/m3_results.json
    ```
+
+---
+
+## Next Rebuild Checklist (`utdasset.sqlite` Upgrades `#1`–`#7` + Schema Cleanup)
+
+Fold these into the next `build_fts5.py` + Kaggle `clinref_embeddings.db` rebuild (single pass over `utdasset.sqlite`):
+
+- [ ] **#1 Inject `whatsNewInfo` / PCU cards before slicing (`329` topics, `12` PCUs)**
+  - In `python_prototype/src/clinref/indexing/build_fts5.py`, call `inject_whats_new_html(body_html, data.get("whatsNewInfo"))` before `parse_outline_with_breadcrumbs` / `slice_sections_linear` (and include `PCU0` / `WhatsNew0` anchors) so FTS5 and embeddings index Practice Changing Updates instead of serving stale guidance.
+- [ ] **#2 Persist `relatedTopics` edges (compact adjacency table, `247,898` edges)**
+  - Add a lightweight `topic_relations(src_topic_id, dst_topic_id, dst_type, dst_subtype)` table in `clinref_fts5.db` (filtering `hideInResults` and optionally excluding `drug_dxy_dosage_form` / patient-handout subtypes at query time) to support zero-extra-JSON-parse 1-hop graph boost/expansion.
+- [ ] **#3 Persist section → table links (`15,842` topics, `97.8%` overlap / `0` orphans via `graphic_table` + `graphicRef(\d+)`)**
+  - During `slice_sections_linear`, record `(topic_id, section_id, graphic_id)` in a `section_graphics` table filtered against `relatedGraphics` (`subtype == "graphic_table"`, excluding boilerplate `57469` / `116421`). Replaces topic-level table guessing on table-heavy topics (e.g., `112420` has 21 tables).
+- [ ] **#4 Index `topicInfo.internationalBrandNames` (`4,089` drug topics, `159,552` entries)**
+  - Add a `drug_brands(topic_id, brand_name, country_code)` lookup / FTS entry so non-US brand-name queries resolve straight to the generic monograph without wordlists.
+- [ ] **#5 Index `relatedCalculators` (`619` topics) + `RESOURCE/calcs.json` (`244` calculators)**
+  - Store `(topic_id, calc_topic_id)` edges alongside `topic_relations` (or a dedicated `topic_calculators` table) and verify all `244` calculators from `calcs.json` are present as `kind = 3`.
+- [ ] **#6 Store `topicInfo.specialtyId` + `RESOURCE/specialties.json` (`26` specialties)**
+  - Map `specialtyId` → `specialtyName` (`13` = Pediatrics, `19` = OB/GYN, `12` = Patient Education, `18` = Drugs) onto topic metadata (and optionally `topic_is_drug_landing_page` for the `274` thin `isDrugLandingPage` hubs + `graphic_asset.relatedTopicSubTypes` for table filtering).
+- [ ] **#7 Track `META/buildContentInfo` + `topicInfo.lastMajorUpdateMs`**
+  - Store `content_version` (`34.334.0`), `lit_review_date` (`Oct 2026`), and `expiration_date_ms` from `META/buildContentInfo` in both `clinref_fts5.db` and `clinref_embeddings.db` (`embedding_meta`) for automated staleness checks across UpToDate updates, plus `last_major_update_ms` per topic for freshness tie-breaking / provenance.
+- [ ] **Drop retired `intent_prototypes` table on rebuild**
+  - Runtime code no longer queries `intent_prototypes`; remove table emission + the optional post-download LiteRT re-embed step when packaging the next Kaggle rebuild.
+- [ ] **Ignore for retrieval:** `topicInfo.translatedTitles` (Japanese `ja` only), `contributors`, `drugDisclosureHtml`, UI flags, `RESOURCE/table_of_contents*.json` (already in `utdtoc.db`), and binary media (`base64Image`, `movieUrl`, `imageSource`).

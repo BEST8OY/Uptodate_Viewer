@@ -231,48 +231,32 @@ class TestAgyChatModel:
         db = ClinRefDatabase(db_dir=DB_DIR)
         try:
             tools = init_tools(db)
-            overview_tool = next(t for t in tools if t.name == "getTopicOverview")
-            hits = db.search_topics("apixaban")
-            topic_id = str(hits[0]["id"])
-            overview = overview_tool.invoke({"topic_id": topic_id}).model_dump()
-            sec_id = str(overview["sections"][0]["id"])
-            title = overview.get("title", "Apixaban")
-
             step = 0
 
             def scripted_runner(cmd, *, cwd, timeout):
                 nonlocal step
                 step += 1
-                is_phase1 = any(arg.startswith("--json-schema=") for arg in cmd)
-                if is_phase1:
-                    if step == 1:
-                        out = {
-                            "tool_calls": [
-                                {"name": "getTopicSectionsText", "args_json": json.dumps({"topic_id": topic_id, "section_ids": [sec_id]})}
-                            ],
-                            "content": "",
-                        }
-                    else:
-                        out = {"tool_calls": [], "content": "Evidence retrieved."}
-                    return _proc(
-                        json.dumps(
-                            {
-                                "status": "SUCCESS",
-                                "structured_output": out,
-                                "response": json.dumps(out),
-                                "usage": {"input_tokens": 500, "output_tokens": 25, "total_tokens": 525},
-                            }
-                        )
-                    )
-                return _proc(
-                    json.dumps(
-                        {
-                            "status": "SUCCESS",
-                            "response": f"**Consult retrieved {title} monograph sections before prescribing.**",
-                            "usage": {"input_tokens": 700, "output_tokens": 20, "total_tokens": 720},
-                        }
-                    )
-                )
+                assert not any(arg.startswith("--json-schema=") for arg in cmd)
+                if step == 1:
+                    payload = json.dumps({
+                        "intent": "treatment",
+                        "facets": ["apixaban"],
+                        "queries": [{"q": "apixaban", "scope": "both", "want_tables": True}],
+                        "need_drug_monographs": True,
+                        "need_calculator": False,
+                    })
+                    usage = {"input_tokens": 500, "output_tokens": 25, "total_tokens": 525}
+                elif step == 2:
+                    payload = json.dumps({
+                        "keep_sections": ["S1"],
+                        "keep_tables": [],
+                        "gap_queries": [],
+                    })
+                    usage = {"input_tokens": 500, "output_tokens": 25, "total_tokens": 525}
+                else:
+                    payload = "**Consult retrieved apixaban monograph sections before prescribing.**"
+                    usage = {"input_tokens": 700, "output_tokens": 20, "total_tokens": 720}
+                return _proc(json.dumps({"status": "SUCCESS", "response": payload, "usage": usage}))
 
             tracker = TokenTracker()
             llm = AgyChatModel(model_name="gemini-3.8-flash-medium", runner=scripted_runner)
@@ -281,7 +265,6 @@ class TestAgyChatModel:
                 tools=tools,
                 system_prompt="Clinical instructions",
                 callbacks=[tracker],
-                llm_with_tools=llm.bind_tools(tools),
                 llm_tool_free=llm,
             )
 
@@ -290,7 +273,8 @@ class TestAgyChatModel:
                 config={"callbacks": [tracker]},
             )
             assert final["validation_result"]["passed"] is True
-            assert title in final["messages"][-1].content
+            assert "apixaban" in final["messages"][-1].content.lower()
+            assert len(final["turn_context"]["structured_topic_refs"]) == 1
             assert step == 3
             summary = tracker.get_summary()
             assert summary["llm_calls"] == 3

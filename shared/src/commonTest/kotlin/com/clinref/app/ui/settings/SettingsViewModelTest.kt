@@ -2,8 +2,6 @@ package com.clinref.app.ui.settings
 
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.AiProvider
-import com.clinref.app.domain.ai.DecisionMode
-import com.clinref.app.domain.ai.DecisionSettings
 import com.clinref.app.domain.ai.KoogAgentFactory
 import com.clinref.app.domain.ai.ReliabilityManager
 import com.clinref.app.domain.ai.providers.AnthropicProvider
@@ -166,7 +164,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `Decisions settings update mode autoPrefetch and save separate Google key when using OpenAI`() = runTest {
+    fun `updatePlannerModel trims and persists fast retrieval model override`() = runTest {
         val securePreferences = FakeSecurePreferences(
             AiConfiguration(provider = AiProvider.OPENAI, model = "gpt-4o", isConfigured = true)
         )
@@ -181,46 +179,13 @@ class SettingsViewModelTest {
         )
         advanceUntilIdle()
 
-        viewModel.updateDecisionMode(DecisionMode.RERANK)
-        viewModel.updateDecisionApiKey("AIza-gemini-decisions-key")
+        viewModel.updatePlannerModel("  gpt-4o-mini  ")
         viewModel.save()
         advanceUntilIdle()
 
         val saved = securePreferences.loadConfiguration()
-        assertEquals(DecisionMode.RERANK, saved.decisionSettings.mode)
+        assertEquals("gpt-4o-mini", saved.plannerModel)
         assertEquals("sk-openai-key", securePreferences.getApiKey(AiProvider.OPENAI))
-        assertEquals("AIza-gemini-decisions-key", securePreferences.getApiKey(AiProvider.GOOGLE))
-    }
-
-    @Test
-    fun `KoogAgentFactory resolveDecisionClient respects mode and Google API key presence`() {
-        val securePreferences = FakeSecurePreferences(
-            AiConfiguration(
-                provider = AiProvider.ANTHROPIC,
-                decisionSettings = DecisionSettings(mode = DecisionMode.RERANK)
-            )
-        )
-        val factory = KoogAgentFactory(securePreferences = securePreferences)
-
-        // Missing Google key -> returns null gracefully (fail-open)
-        assertEquals(null, factory.resolveDecisionClient(securePreferences.loadConfiguration()))
-
-        // Mode OFF even with Google key -> returns null
-        securePreferences.saveApiKey(AiProvider.GOOGLE, "AIza-test-key")
-        assertEquals(
-            null,
-            factory.resolveDecisionClient(
-                AiConfiguration(
-                    provider = AiProvider.ANTHROPIC,
-                    decisionSettings = DecisionSettings(mode = DecisionMode.OFF)
-                )
-            )
-        )
-
-        // Mode RERANK + Google key -> returns DecisionClient
-        val client = factory.resolveDecisionClient(securePreferences.loadConfiguration())
-        assertTrue(client != null)
-        client?.close()
     }
 
     @Test

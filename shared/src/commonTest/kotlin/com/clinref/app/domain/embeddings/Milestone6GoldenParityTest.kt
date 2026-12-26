@@ -15,12 +15,11 @@ class Milestone6GoldenParityTest {
         VectorHit(id, score, kind, topicId, sectionId, 0, "medical_review", "Title $id", "Heading $id")
 
     @Test
-    fun pregnancyConstipationPrefetchPrioritizesLinkedTable52349OverSemanticTables() {
-        val selected = HybridSearchRanker.selectPrefetchTables(
-            m1MatchedTableIds = listOf("52349"),
-            semanticTables = listOf(vec("59746", 0.90f, kind = 2), vec("60001", 0.85f, kind = 2))
-        )
-        assertEquals(listOf("52349", "59746", "60001"), selected)
+    fun pregnancyConstipationRoundRobinTablesPrioritizesLinkedTable52349OverSemanticTables() {
+        val m1 = listOf(Triple("constipation pregnancy", vec("52349", 0.75f, kind = 2), true))
+        val sem = listOf(listOf(Triple("constipation pregnancy", vec("59746", 0.90f, kind = 2), false), Triple("constipation pregnancy", vec("60001", 0.85f, kind = 2), false)))
+        val selected = HybridSearchRanker.roundRobinTables(m1, sem, maxTotal = 4)
+        assertEquals(listOf("52349", "59746", "60001"), selected.map { it.second.id })
     }
 
     @Test
@@ -55,8 +54,6 @@ class Milestone6GoldenParityTest {
         assertTrue(cfg.pinExact)
         assertEquals(2, cfg.pinCount)
         assertEquals(30, cfg.tier2ShortlistSize)
-        assertEquals(6, cfg.prefetchSectionK)
-        assertEquals(3, cfg.maxPrefetchSectionsPerTopic)
-        assertEquals(4, cfg.prefetchTableK)
+        assertEquals(0.76f, cfg.lowConfidenceThreshold)
     }
 }

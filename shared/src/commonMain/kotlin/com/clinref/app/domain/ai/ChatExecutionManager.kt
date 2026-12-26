@@ -174,21 +174,12 @@ class ChatExecutionManager(
                     reliabilityManager.runWithTimeout(timeoutMs = timeoutMs) {
                         val runtime = koogAgentFactory.resolveRuntime(config)
                             ?: throw IllegalStateException("Failed to bind agent model. Verify API keys and network interfaces.")
+                        val plannerRuntime = koogAgentFactory.resolvePlannerRuntime(config)
                         val history = conversationRepository.getMessagesPage(
                             conversationId,
                             ClinicalOrchestrator.MAX_CHAT_HISTORY_TURNS,
                             0
                         ).filterNot { it.id == userMessageId }
-                        val decisionClient = if (config.decisionSettings.mode != DecisionMode.OFF) {
-                            koogAgentFactory.resolveDecisionClient(config)
-                        } else {
-                            null
-                        }
-                        val decisionConfig = if (decisionClient != null) {
-                            config.decisionSettings.toDecisionConfig()
-                        } else {
-                            null
-                        }
                         clinicalOrchestrator.runTurn(
                             question = trimmed,
                             patientProfile = patientProfile,
@@ -198,9 +189,10 @@ class ChatExecutionManager(
                             providerParams = runtime.third,
                             streamingManager = streamingManager,
                             isAnthropic = config.provider == AiProvider.ANTHROPIC,
-                            decisionClient = decisionClient,
-                            decisionConfig = decisionConfig,
-                            turnId = pendingAssistantId
+                            turnId = pendingAssistantId,
+                            plannerExecutor = plannerRuntime?.first,
+                            plannerModel = plannerRuntime?.second,
+                            plannerParams = plannerRuntime?.third
                         )
                     }
                 }

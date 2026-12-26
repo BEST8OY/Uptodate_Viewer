@@ -1,6 +1,7 @@
 package com.clinref.app.domain.embeddings
 
 import com.clinref.app.data.SearchDao
+import com.clinref.app.domain.ai.QueryScope
 
 /**
  * Calibrated fusion weights and thresholds locked by the Milestone 3 full-corpus
@@ -15,16 +16,7 @@ data class HybridFusionConfig(
     val lexicalPool: Int = 50,
     val tier2ShortlistSize: Int = 30,
     val tier2BlendWeight: Float = 0.25f,
-    val prefetchSectionK: Int = 6,
-    val maxPrefetchSectionsPerTopic: Int = 3,
-    val prefetchTableK: Int = 4,
-    val lowConfidenceThreshold: Float = 0.76f,
-    val m1TableMinSemanticScore: Float = 0.70f,
-    val previewExcerptCharsPerItem: Int = 250,
-    // Active advisory intent thresholds (calibrated for cached EmbeddingTask.SEARCH 768-d vector
-    // against LiteRT-LM-embedded intent_prototypes under LiteRT-LM 0.21.0; see M3 decision memo §3).
-    val drugMonographThreshold: Float = 0.67f,
-    val tableCriteriaThreshold: Float = 0.68f
+    val lowConfidenceThreshold: Float = 0.76f
 )
 
 /** Candidate topic entry passed to [HybridSearchRanker.fuseTopics]. */
@@ -42,17 +34,6 @@ data class HybridTopicRanking(
 )
 
 /**
- * Language-agnostic vector & structural triage signals computed with zero hardcoded
- * prose word lists. Stage 1 LLM always runs as the gap-filler/verifier.
- */
-data class LocalRetrievalTriage(
-    val isLowConfidence: Boolean,
-    val needsDrugMonograph: Boolean,
-    val needsTableData: Boolean,
-    val maxTopicSim: Float
-)
-
-/**
  * Pure Kotlin, deterministic hybrid search ranker combining lexical rankings with
  * EmbeddingGemma 2 mixed-dim vector hits (`256-d` topics/sections, `768-d` tables/calcs).
  */
@@ -61,6 +42,109 @@ object HybridSearchRanker {
         SearchDao.SearchMatchType.EXACT,
         SearchDao.SearchMatchType.NORMALIZED
     )
+
+    // Pure UpToDate DB metadata constants (zero English user-query wordlists).
+    val PATIENT_HANDOUT_SUBTYPES: Set<String> = setOf(
+        "medical_basics",
+        "medical_patient",
+        "drug_patient",
+        "calc_patient"
+    )
+    val DRUG_SUBTYPES: Set<String> = setOf(
+        "drug_general",
+        "drug_pediatric",
+        "drug_international",
+        "drug_patient"
+    )
+
+    fun isSubtypeAllowed(subtype: String, scope: QueryScope, allowHandouts: Boolean = false): Boolean {
+        val sub = subtype.trim().lowercase()
+        if (!allowHandouts && sub in PATIENT_HANDOUT_SUBTYPES) return false
+        if (scope == QueryScope.MEDICAL && sub in DRUG_SUBTYPES) return false
+        return true
+    }
+
+    fun isNonPatientDrugSubtype(subtype: String): Boolean {
+        val sub = subtype.trim().lowercase()
+        return sub in DRUG_SUBTYPES && sub !in PATIENT_HANDOUT_SUBTYPES
+    }
+
+    fun collapseSubsumedPublic(sectionHits: List<VectorHit>): List<VectorHit> =
+        collapseSubsumedCandidates(sectionHits)
+
+    fun roundRobinSections(
+        priorityHits: List<Pair<String, VectorHit>>,
+        perQueryHits: List<List<Pair<String, VectorHit>>>,
+        maxTotal: Int,
+        maxPerTopic: Int
+    ): List<Pair<String, VectorHit>> {
+        val selected = ArrayList<Pair<String, VectorHit>>(maxTotal)
+        val seenKeys = HashSet<Pair<String, String>>()
+        val countByTopic = HashMap<String, Int>()
+        val deferred = ArrayList<Pair<String, VectorHit>>()
+        val capPerTopic = maxPerTopic.coerceAtLeast(1)
+
+        fun tryAdd(qOrigin: String, hit: VectorHit) {
+            if (selected.size >= maxTotal) return
+            val sid = hit.sectionId?.trim().orEmpty()
+            if (hit.topicId.isBlank() || sid.isEmpty()) return
+            val key = hit.topicId to sid
+            if (key in seenKeys) return
+            val used = countByTopic[hit.topicId] ?: 0
+            if (used < capPerTopic) {
+                selected.add(qOrigin to hit)
+                seenKeys.add(key)
+                countByTopic[hit.topicId] = used + 1
+            } else {
+                deferred.add(qOrigin to hit)
+            }
+        }
+
+        priorityHits.forEach { (q, h) -> tryAdd(q, h) }
+        val maxLen = perQueryHits.maxOfOrNull { it.size } ?: 0
+        for (depth in 0 until maxLen) {
+            if (selected.size >= maxTotal) break
+            for (lst in perQueryHits) {
+                if (selected.size >= maxTotal) break
+                if (depth < lst.size) tryAdd(lst[depth].first, lst[depth].second)
+            }
+        }
+        for ((q, h) in deferred) {
+            if (selected.size >= maxTotal) break
+            val key = h.topicId to h.sectionId?.trim().orEmpty()
+            if (seenKeys.add(key)) selected.add(q to h)
+        }
+        return selected
+    }
+
+    fun roundRobinTables(
+        priorityM1: List<Triple<String, VectorHit, Boolean>>,
+        perQueryTables: List<List<Triple<String, VectorHit, Boolean>>>,
+        maxTotal: Int
+    ): List<Triple<String, VectorHit, Boolean>> {
+        val selected = ArrayList<Triple<String, VectorHit, Boolean>>(maxTotal)
+        val seen = HashSet<String>()
+
+        fun tryAdd(item: Triple<String, VectorHit, Boolean>) {
+            val gid = item.second.id.trim()
+            if (gid.isEmpty() || gid in seen || selected.size >= maxTotal) return
+            seen.add(gid)
+            selected.add(item)
+        }
+
+        val m1Cap = (maxTotal / 2).coerceAtLeast(1)
+        priorityM1.take(m1Cap).forEach(::tryAdd)
+        val maxLen = perQueryTables.maxOfOrNull { it.size } ?: 0
+        for (depth in 0 until maxLen) {
+            if (selected.size >= maxTotal) break
+            for (lst in perQueryTables) {
+                if (selected.size >= maxTotal) break
+                if (depth < lst.size) tryAdd(lst[depth])
+            }
+        }
+        priorityM1.drop(m1Cap).forEach(::tryAdd)
+        return selected
+    }
 
     /**
      * Calibrated linear+rank fusion locked in Milestone 3:
@@ -203,83 +287,4 @@ object HybridSearchRanker {
             }
         }
     }
-
-    /**
-     * Select up to `config.prefetchSectionK` (default `6`) highest-scoring non-subsumed Tier 2
-     * sections with a per-topic diversity cap (`config.maxPrefetchSectionsPerTopic`, default `3`)
-     * so a single long review never crowds out a complementary drug monograph or guideline topic.
-     * Backfills from deferred hits if fewer than `prefetchSectionK` diverse sections exist.
-     */
-    fun selectDiverseSections(
-        sectionHits: List<VectorHit>,
-        config: HybridFusionConfig = HybridFusionConfig()
-    ): List<VectorHit> {
-        val cap = config.prefetchSectionK
-        if (cap <= 0 || sectionHits.isEmpty()) return emptyList()
-        val dedupedHits = collapseSubsumedCandidates(sectionHits)
-        val perTopicCap = config.maxPrefetchSectionsPerTopic.coerceAtLeast(1)
-        val countByTopic = HashMap<String, Int>()
-        val selected = ArrayList<VectorHit>(minOf(cap, dedupedHits.size))
-        val deferred = ArrayList<VectorHit>()
-
-        for (hit in dedupedHits) {
-            if (selected.size >= cap) break
-            val used = countByTopic[hit.topicId] ?: 0
-            if (used < perTopicCap) {
-                selected.add(hit)
-                countByTopic[hit.topicId] = used + 1
-            } else {
-                deferred.add(hit)
-            }
-        }
-        if (selected.size < cap && deferred.isNotEmpty()) {
-            for (hit in deferred) {
-                if (selected.size >= cap) break
-                selected.add(hit)
-            }
-        }
-        return selected
-    }
-
-    /**
-     * Merge lexical/linked `(table N)` graphic IDs ahead of semantic `768-d` table hits.
-     *
-     * Locked M3 finding: M1 linked tables (e.g., `52349` for constipation in pregnancy) MUST
-     * precede pure semantic candidates in the prefetch slot. When [m1TableScores] is supplied,
-     * M1 tables whose known `768-d` cosine falls below `config.m1TableMinSemanticScore` are
-     * filtered out so generic multi-token matches cannot crowd out relevant tables. Unindexed
-     * M1 table IDs fail open.
-     */
-    fun selectPrefetchTables(
-        m1MatchedTableIds: List<String>,
-        semanticTables: List<VectorHit>,
-        config: HybridFusionConfig = HybridFusionConfig(),
-        m1TableScores: Map<String, Float>? = null
-    ): List<String> {
-        val cap = config.prefetchTableK
-        if (cap <= 0) return emptyList()
-        val out = LinkedHashSet<String>(cap)
-        m1MatchedTableIds.forEach { gid ->
-            if (gid.isBlank() || out.size >= cap) return@forEach
-            val score = m1TableScores?.get(gid)
-            if (score != null && score < config.m1TableMinSemanticScore) return@forEach
-            out.add(gid)
-        }
-        semanticTables.forEach { hit ->
-            if (hit.id.isNotBlank() && out.size < cap) out.add(hit.id)
-        }
-        return out.toList()
-    }
-
-    /** Compute language-agnostic advisory triage signals from vector scores and active intent prototypes. */
-    fun triage(
-        topicRanking: HybridTopicRanking,
-        intents: IntentScores,
-        config: HybridFusionConfig = HybridFusionConfig()
-    ): LocalRetrievalTriage = LocalRetrievalTriage(
-        isLowConfidence = topicRanking.isLowConfidence,
-        needsDrugMonograph = intents.scoreOf("drug_monograph") >= config.drugMonographThreshold,
-        needsTableData = intents.scoreOf("table_criteria") >= config.tableCriteriaThreshold,
-        maxTopicSim = topicRanking.maxSemanticSim
-    )
 }

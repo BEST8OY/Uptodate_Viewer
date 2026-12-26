@@ -24,7 +24,6 @@ class KoogAgentFactory(
 
     private val httpClientFactory: ai.koog.http.client.KoogHttpClient.Factory = SafeKoogHttpClientFactory()
     private val executorCache = ConcurrentHashMap<String, PromptExecutor>()
-    private val decisionClientCache = ConcurrentHashMap<Int, DecisionClient>()
 
     private val providers: Map<AiProvider, AiProviderFactory> by lazy {
         mapOf(
@@ -56,36 +55,27 @@ class KoogAgentFactory(
     }
 
     /**
-     * Resolves an optional [DecisionClient] when retrieval reranking is enabled and a
-     * Google AI Studio API key is configured. Returns `null` when disabled or unconfigured
-     * so primary clinical retrieval proceeds unimpeded (fail-open).
+     * Resolves an optional lightweight runtime for Planner & Selector steps (Osler-style).
+     * Uses [AiConfiguration.plannerModel] when set; otherwise reuses the primary model with
+     * `temperature = 0.0`, `maxTokens = 2048`, and `thinkingLevel = "low"` for Google Gemini.
      */
-    fun resolveDecisionClient(config: AiConfiguration): DecisionClient? {
-        if (config.decisionSettings.mode == DecisionMode.OFF) return null
-        val googleKey = securePreferences.getApiKey(AiProvider.GOOGLE).trim()
-        if (googleKey.isEmpty()) {
-            secureLogger?.log(
-                SecureLogger.Level.WARN,
-                "KoogAgentFactory",
-                "Decisions reranking enabled but no Google Gemini API key is configured; running without Decisions API"
+    suspend fun resolvePlannerRuntime(config: AiConfiguration): Triple<PromptExecutor, LLModel, LLMParams?>? {
+        val plannerConfig = if (config.plannerModel.isNotBlank()) {
+            config.copy(model = config.plannerModel.trim())
+        } else {
+            config
+        }
+        val tunedSettings = when (val ps = plannerConfig.providerSettings) {
+            is ProviderSettings.Google -> ps.copy(
+                temperature = 0f,
+                maxTokens = 2048,
+                includeThoughts = true,
+                thinkingBudget = null,
+                thinkingLevel = "low"
             )
-            return null
+            else -> ps.withCommonParams(temperature = 0f, maxTokens = 2048)
         }
-        val keyHash = googleKey.hashCode()
-        return decisionClientCache.getOrPut(keyHash) {
-            DecisionClient(
-                apiKey = googleKey,
-                httpClientFactory = httpClientFactory,
-                failOpen = true
-            )
-        }
-    }
-
-    fun clearDecisionClients() {
-        decisionClientCache.values.forEach { client ->
-            try { client.close() } catch (_: Exception) {}
-        }
-        decisionClientCache.clear()
+        return resolveRuntime(plannerConfig.copy(providerSettings = tunedSettings))
     }
 
     fun clearExecutors() {

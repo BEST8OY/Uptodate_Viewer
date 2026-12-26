@@ -187,7 +187,7 @@ class SearchViewModel(
                     matchType = SearchDao.SearchMatchType.EMPTY,
                     queryVec768 = qVec
                 )
-                if (!hybrid.triage.isLowConfidence) {
+                if (!hybrid.isLowConfidence) {
                     hybrid.rankedTopicIds.take(15).forEach { tid ->
                         if (seenTopics.add(tid)) {
                             hybrid.topicHitsById[tid]?.let { hit ->
@@ -225,7 +225,7 @@ class SearchViewModel(
                     matchType = outcome.matchType,
                     queryVec768 = qVec
                 )
-                if (outcome.results.isNotEmpty() || !hybrid.triage.isLowConfidence) {
+                if (outcome.results.isNotEmpty() || !hybrid.isLowConfidence) {
                     val byId = outcome.results.filterIsInstance<SearchResult.Topic>().associateBy { it.topicId }
                     val fused = hybrid.rankedTopicIds.take(30).mapNotNull { tid ->
                         byId[tid] ?: hybrid.topicHitsById[tid]?.let { hit ->

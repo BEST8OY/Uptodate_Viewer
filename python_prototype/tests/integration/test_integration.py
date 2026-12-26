@@ -463,50 +463,6 @@ class TestCalculatorSupport:
         titles = [r["title"].lower() for r in results]
         assert any("asthma" in t for t in titles)
 
-    def test_premature_interception_node_in_agent_workflow(self, db):
-        """Verify that LLM text output before tool execution on clinical query routes to intercept_premature."""
-        from langchain_core.messages import AIMessage, HumanMessage
-        from clinref.agent.orchestrator import create_clinical_agent
-        from clinref.core.models import TurnContext
-
-        class ScriptedSequenceLLM:
-            def __init__(self, responses):
-                self.responses = list(responses)
-                self.call_count = 0
-            def bind_tools(self, tools):
-                return self
-            def invoke(self, messages, config=None):
-                if self.call_count < len(self.responses):
-                    resp = self.responses[self.call_count]
-                    self.call_count += 1
-                    return resp
-                return AIMessage(content="Final safe text without dosage.")
-
-        # Turn 1: Premature assertion with dosage
-        resp1 = AIMessage(content="Recommended dosage is 10 mg daily.")
-        # Turn 2: Safe response after receiving interception prompt
-        resp2 = AIMessage(content="Consulting clinical guidance.")
-
-        llm = ScriptedSequenceLLM([resp1, resp2])
-        agent = create_clinical_agent(llm=llm, tools=[], system_prompt="Test", max_premature_retries=2)
-
-        initial_state = {
-            "messages": [HumanMessage(content="What is the apixaban dose?")],
-            "system_prompt": "Test",
-            "turn_context": TurnContext().model_dump(),
-            "user_question": "What is the apixaban dose?",
-            "retry_count": 0,
-            "validation_result": None,
-            "tool_rounds": 0,
-            "premature_retries": 0,
-        }
-        final_state = agent.invoke(initial_state)
-        # Verify intercept_premature ran and added interception prompt message
-        messages = final_state["messages"]
-        interception_msgs = [m for m in messages if isinstance(m, HumanMessage) and "SYSTEM NOTICE: PREMATURE RESPONSE INTERCEPTED" in m.content]
-        assert len(interception_msgs) >= 1
-        assert final_state["premature_retries"] >= 1
-
     def test_get_topic_sections_text_empty_section_ids_defaults(self, db):
         """Calling get_topic_sections_text with empty section_ids returns an in-band error (Change 4)."""
         from clinref.data.tools import init_tools, get_topic_sections_text

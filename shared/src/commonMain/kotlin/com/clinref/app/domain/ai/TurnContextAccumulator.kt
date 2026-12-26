@@ -153,7 +153,7 @@ class TurnContextAccumulator(
         return if (parts.isNotEmpty()) {
             parts.joinToString("\n")
         } else {
-            SystemPrompt.NOTHING_RETRIEVED_PLACEHOLDER
+            "Nothing has been retrieved yet."
         }
     }
 

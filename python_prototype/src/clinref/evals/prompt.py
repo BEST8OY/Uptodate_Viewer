@@ -25,8 +25,6 @@ from clinref.agent.agy_model import call_gemini_via_agy
 from clinref.core.models import extract_quantities
 from clinref.agent.prompts import (
     CANONICAL_ABSTENTION,
-    RETRIEVAL_SYSTEM_PROMPT,
-    STATIC_CLINICAL_GUIDANCE,
     SYNTHESIS_CONTRACT,
     SYNTHESIS_SYSTEM_PROMPT,
     build_system_prompt,
@@ -321,15 +319,10 @@ def run_agentic_live(
     model: Optional[str],
     cases: List[Dict[str, Any]],
     verbose: bool,
-    decision_agent_mode: str = "off",
-    decision_prefetch: bool = False,
-    agent_decision_client: Any = None,
 ) -> List[Dict[str, Any]]:
-    """Runs full multi-step retrieval agent loop over real SQLite databases."""
+    """Runs planned retrieval + closed-book synthesis over real SQLite databases."""
     from clinref.agent.orchestrator import create_clinical_agent, create_initial_state
     from clinref.data.database import ClinRefDatabase
-    from clinref.agent.decision_client import DecisionClient
-    from clinref.agent.decision_gates import DecisionConfig
     from clinref.cli import create_llm, resolve_api_key
     from clinref.agent.token_tracker import TokenTracker
     import clinref.data.tools as tools_module
@@ -342,12 +335,6 @@ def run_agentic_live(
     db = ClinRefDatabase()
     tool_list = tools_module.init_tools(db)
     llm = create_llm(llm_provider, model, api_key)
-
-    dec_cfg = DecisionConfig.from_mode(decision_agent_mode, auto_prefetch=decision_prefetch)
-    agent_dec_client = (
-        agent_decision_client
-        or (DecisionClient.from_env(fail_open=True) if dec_cfg is not None else None)
-    )
 
     rows = []
     print(f"\nRunning {len(cases)} cases in FULL AGENTIC mode over SQLite (Provider: {provider})...\n")
@@ -364,8 +351,6 @@ def run_agentic_live(
             llm=llm,
             tools=tool_list,
             system_prompt=system_prompt,
-            decision_client=agent_dec_client,
-            decision_config=dec_cfg,
         )
         state = create_initial_state(user_message=case["question"], system_prompt=system_prompt)
 
@@ -391,7 +376,7 @@ def run_agentic_live(
             section_count=len(turn_context.get("fetched_sections") or []),
         )
         row["usage"] = tracker.get_summary()
-        row["decision_telemetry"] = final.get("decision_telemetry") or {}
+        row["telemetry"] = final.get("telemetry") or {}
         row["answer_full"] = answer
         rows.append(row)
 
@@ -466,17 +451,6 @@ def main() -> int:
     parser.add_argument("--category", default=None, help="Filter to a specific clinical category.")
     parser.add_argument("--verbose", action="store_true", help="Print full answers and diagnostics.")
     parser.add_argument("--out", default="eval_report.json", help="Path to write JSON report.")
-    parser.add_argument(
-        "--decision-agent",
-        choices=["off", "rerank"],
-        default="off",
-        help="Enable gemini-decision-2 search & outline reranking during --mode agent.",
-    )
-    parser.add_argument(
-        "--decision-prefetch",
-        action="store_true",
-        help="When --decision-agent rerank is active, auto-prefetch top ranked sections/tables.",
-    )
     args = parser.parse_args()
 
     cases = load_cases()
@@ -488,16 +462,6 @@ def main() -> int:
     if not cases:
         print("No cases matched filter.", file=sys.stderr)
         return 1
-
-    agent_dec_client = None
-    if args.decision_agent != "off":
-        from clinref.agent.decision_client import DecisionClient
-        agent_dec_client = DecisionClient.from_env(fail_open=True)
-        if not agent_dec_client.is_configured():
-            print(
-                "Warning: GOOGLE_API_KEY/GEMINI_API_KEY not configured; Decision reranking will fail-open.",
-                file=sys.stderr,
-            )
 
     if args.mode == "synthesis":
         rows = run_synthesis_benchmark(
@@ -512,9 +476,6 @@ def main() -> int:
             args.model,
             cases,
             args.verbose,
-            decision_agent_mode=args.decision_agent,
-            decision_prefetch=args.decision_prefetch,
-            agent_decision_client=agent_dec_client,
         )
 
     if not rows:

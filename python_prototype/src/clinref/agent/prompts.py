@@ -13,37 +13,6 @@ from clinref.core.models import FetchedGraphic, FetchedSection, TurnContext
 
 CANONICAL_ABSTENTION = "Not specified in retrieved UpToDate sections."
 
-NOTHING_RETRIEVED_PLACEHOLDER = "Nothing has been retrieved yet."
-
-RETRIEVAL_SYSTEM_PROMPT = """You are ClinRef AI in Retrieval Mode. Gather UpToDate evidence using tools to answer the clinician's inquiry. Do not draft a clinical answer—once sufficient evidence is loaded, stop calling tools and reply "Evidence retrieved."
-
-### Retrieval Rules
-1. **Search (`searchTopics`)**: Query 1–3 plain clinical keywords naming one entity plus optional clinical intent (e.g., `asthma exacerbation`, `hypertension pregnancy`, `apixaban renal dosing`; translate clinical vignettes into canonical diagnoses; never combine unrelated drugs/conditions or pass demographics, vitals, or sentences). Use parallel calls for distinct drugs, conditions, or separate clinical sub-topics. Do not re-run `searchTopics` with only stopword or filler variations (e.g., `in`, `of`, `for`, `the`, `and`, `with`). If empty, partial (`anchor_fallback`), or overly broad, retry with `refine_with`. When `matchedTables` or `matchedSections` directly match the inquiry, call `getGraphicContent(graphicId)` or `getTopicSectionsText(topicId, sectionIds)` directly and skip `getTopicOverview(topicId)` unless `graphic_table` IDs from that topic are missing.
-2. **Inspect (`getTopicOverview`)**:
-   - Standard topics return section/table titles only (no clinical text)—never stop after `getTopicOverview` unless `topicType` is `"calc"` (which returns full calculator content automatically).
-   - Inspect at most 2–3 authoritative topics (prefer clinical reviews and reference tables; avoid duplicate `(The Basics)`/`(Beyond the Basics)` leaflets once core guidance, doses/values, and tables are loaded).
-   - Clinical topics and their tables (`isTable: true`) often include indication-specific dosing. Also inspect a `drug` (Lexidrug Monograph) when the inquiry is drug-specific or when the clinical topic lacks needed renal/hepatic cutoffs, contraindications, or drug interactions.
-3. **Fetch Content**:
-   - Call `getTopicSectionsText(topicId, sectionIds)` (batch up to 20 IDs; prefer the most specific matching leaf subsection when `descendantCount > 0` or `ftsMatch` targets a subsection—parent and ancestor lead-in prose and section framing are included automatically when fetching a subsection; include organ-adjustment or allergy-alternative sections if patient factors are present) and `getGraphicContent(graphicId)` for relevant tables (`isTable: true`).
-4. **Trust Local Auto-Prefetch**:
-   - When `<local_prefetch_manifest>` or `autoPrefetched: true` is present, those exact `sectionId`s and `graphicId`s are already loaded for Stage 2—never re-fetch them.
-   - If the pre-fetched sections/tables cover every part of the inquiry (including any distinct drugs, patient constraints/exclusions, dosing/adjustments, and reference tables), stop immediately and reply "Evidence retrieved." Otherwise fetch ONLY the missing gaps (prioritizing `recommendedSectionIds` on `getTopicOverview`)."""
-
-STATIC_CLINICAL_GUIDANCE = RETRIEVAL_SYSTEM_PROMPT
-
-RETRIEVAL_RERANK_SYSTEM_PROMPT = """You are ClinRef AI in Reranked Retrieval Mode. A clinical reranker scores search candidates, selects top sections/tables, and auto-prefetches them directly into Stage 2. Your job is to trigger search and fill ONLY genuine gaps—do not explore broadly. Once sufficient evidence is loaded, stop calling tools and reply "Evidence retrieved."
-
-### Retrieval Rules
-1. **Search (`searchTopics`)**: Query 1–3 plain clinical keywords naming one entity plus optional clinical intent (e.g., `asthma exacerbation`, `hypertension pregnancy`, `apixaban renal dosing`; translate clinical vignettes into canonical diagnoses; never combine unrelated drugs/conditions or pass demographics, vitals, or sentences). Use parallel calls for distinct drugs, conditions, or separate clinical sub-topics. If empty, partial (`anchor_fallback`), or overly broad, retry with `refine_with`. For unprefetched items in `matchedTables` or `matchedSections` that directly match a missing fact or table, you may call `getGraphicContent(graphicId)` or `getTopicSectionsText(topicId, sectionIds)` without calling `getTopicOverview` first.
-2. **Trust Auto-Prefetch & Previews**:
-   - When `decisionRerank.autoPrefetched` is `true`, top sections and tables are already loaded for Stage 2 and summarized in `prefetchedPreview`.
-   - Inspect `prefetchedPreview` and `decisionRerank` (`hint`, gap booleans): stop and reply "Evidence retrieved." ONLY when all parts of the inquiry (sub-questions, dosing/adjustments, and reference tables) are covered and no `decisionRerank` gap flags (`needsDrugMonograph`, `needsRelatedTopic`, `needsAdditionalSource`, `needsTableData`) remain `true`; otherwise fetch only the missing items immediately.
-   - NEVER call `getTopicSectionsText` or `getGraphicContent` for IDs already listed in `recommendedSectionIds` or `recommendedGraphicIds` when `autoPrefetched` is `true`.
-3. **Targeted Gap-Filling Only**:
-   - Do NOT open `recommendedRelatedTopics` unless `decisionRerank.needsRelatedTopic` is `true` or an essential patient-specific angle is clearly missing.
-   - Only search for or open a `drug` (Lexidrug Monograph) topic when `requiresDrugMonograph`/`needsDrugMonograph` is `true` and exact dosing/adjustments/interactions are not already in `prefetchedPreview`.
-   - When `autoPrefetched` is `false` on `getTopicOverview` (unless `topicType` is `"calc"`), fetch only the specific missing `sectionIds` and `graphicId`s (prioritizing `recommendedSectionIds` and `recommendedGraphicIds`)."""
-
 SYNTHESIS_SYSTEM_PROMPT = f"""You are ClinRef AI, a point-of-care clinical reference for physicians. Answer the inquiry using ONLY `<retrieved_evidence>`.
 
 ### 1. Clinical Rules
@@ -81,11 +50,6 @@ SYNTHESIS_CONTRACT = (
 )
 
 
-def static_clinical_guidance(*, rerank_active: bool = False) -> str:
-    """Invariant clinical guidance, eligible for provider-side prompt caching."""
-    return RETRIEVAL_RERANK_SYSTEM_PROMPT if rerank_active else STATIC_CLINICAL_GUIDANCE
-
-
 def patient_context_block(patient_context: Optional[str] = None) -> str:
     """Return the dynamic patient profile context block."""
     if not patient_context:
@@ -93,44 +57,12 @@ def patient_context_block(patient_context: Optional[str] = None) -> str:
     return _profile_block(patient_context)
 
 
-def build_system_prompt(patient_context: Optional[str] = None, *, rerank_active: bool = False) -> str:
-    """Join the invariant guidance with the active patient profile block."""
-    guidance = static_clinical_guidance(rerank_active=rerank_active)
+def build_system_prompt(patient_context: Optional[str] = None) -> str:
+    """Return the synthesis system prompt optionally joined with the active patient profile."""
     profile_block = patient_context_block(patient_context)
     if profile_block:
-        return f"{guidance}\n\n{profile_block}"
-    return guidance
-
-
-def build_evidence_gate_pause_prompt(evidence_summary: str = "") -> str:
-    """Stage 1 remediation: the turn ended without section text or table content.
-
-    Mirrors Kotlin SystemPrompt.buildEvidenceGatePausePrompt().
-    """
-    summary = (evidence_summary or "").strip() or NOTHING_RETRIEVED_PLACEHOLDER
-    return "\n".join([
-        "SYSTEM NOTICE — EVIDENCE GATE PAUSE:",
-        "Your previous turn ended without retrieving full clinical section text or table content.",
-        "",
-        "RETRIEVED SO FAR:",
-        summary,
-        "",
-        "MANDATORY NEXT STEP (tool calls only, no text):",
-        "1. If topics, section ids, or table graphics are listed above, do not search for those same topics again: if the question asks for a clinical table listed under graphics, call getGraphicContent(graphicId) first; if section ids are listed for the needed topic, call getTopicSectionsText(topicId, sectionIds) with ids copied exactly from the list; if a multi-drug question requires a second drug not yet listed above, either call getTopicSectionsText(topicId, sectionIds) on the listed topic or call searchTopics(query) with ONLY the single missing drug name.",
-        "2. If nothing relevant is listed, translate the clinical question or patient vignette into a 1-3 word condition or generic drug name (no age, sex, vitals like \"BP\", or symptom adjectives like \"tearing\") and call searchTopics(query), then getTopicOverview(topicId), then getTopicSectionsText(topicId, sectionIds).",
-        "3. Reply with text only after the section text is in context.",
-    ])
-
-
-def build_premature_interception_prompt() -> str:
-    """Phase-1 interception: text arrived before any evidence, so demand tool calls."""
-    return """SYSTEM NOTICE: PREMATURE RESPONSE INTERCEPTED.
-Your last message was text, but no UpToDate section text or table has been retrieved yet, so it cannot be used as an answer.
-Write no text. Respond ONLY with tool calls:
-1. searchTopics(query): one condition or drug per call, 1-3 words. Use parallel calls for several entities.
-2. getTopicOverview(topicId): use a topicId returned by searchTopics, copied exactly.
-3. getTopicSectionsText(topicId, sectionIds): use section ids copied exactly from the overview, or getGraphicContent(graphicId) for a table.
-You will write the answer after the section text is in context."""
+        return f"{SYNTHESIS_SYSTEM_PROMPT}\n\n{profile_block}"
+    return SYNTHESIS_SYSTEM_PROMPT
 
 
 _PARENT_CONTEXT_BLOCK_RE = re.compile(

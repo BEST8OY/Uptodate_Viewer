@@ -1,6 +1,7 @@
 package com.clinref.app.domain.embeddings
 
 import com.clinref.app.data.SearchDao
+import com.clinref.app.domain.ai.QueryScope
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -77,66 +78,12 @@ class HybridSearchRankerTest {
     }
 
     @Test
-    fun linkedTablesPrecedeSemanticTablesAndRespectTableCriteriaCap() {
-        val sem = listOf(
-            hit("59746", 0.88f, kind = 2),
-            hit("60000", 0.85f, kind = 2),
-            hit("60001", 0.82f, kind = 2),
-            hit("60002", 0.80f, kind = 2)
-        )
-        val normal = HybridSearchRanker.selectPrefetchTables(listOf("52349"), sem)
-        assertEquals(listOf("52349", "59746", "60000", "60001"), normal)
-    }
-
-    @Test
-    fun selectDiverseSectionsCapsPerTopicAndBackfillsRemainingSlots() {
-        val hits = listOf(
-            hit("A#1", 0.95f, topicId = "A", sectionId = "1"),
-            hit("A#2", 0.94f, topicId = "A", sectionId = "2"),
-            hit("A#3", 0.93f, topicId = "A", sectionId = "3"),
-            hit("A#4", 0.92f, topicId = "A", sectionId = "4"),
-            hit("B#1", 0.85f, topicId = "B", sectionId = "1"),
-            hit("B#2", 0.84f, topicId = "B", sectionId = "2"),
-            hit("C#1", 0.80f, topicId = "C", sectionId = "1")
-        )
-        val selected = HybridSearchRanker.selectDiverseSections(hits)
-        assertEquals(6, selected.size)
-        assertEquals(listOf("A#1", "A#2", "A#3", "B#1", "B#2", "C#1"), selected.map { it.id })
-
-        // Backfills from deferred A#4 when fewer than 6 diverse sections exist.
-        val singleTopic = hits.take(4)
-        assertEquals(4, HybridSearchRanker.selectDiverseSections(singleTopic).size)
-    }
-
-    @Test
-    fun triageUsesPureVectorAndIntentSignalsWithZeroWordLists() {
-        val high = HybridTopicRanking(listOf("1031", "1022"), mapOf("1031" to 0.95f), 0.88f, isLowConfidence = false)
-        val low = HybridTopicRanking(listOf("1031"), mapOf("1031" to 0.70f), 0.70f, isLowConfidence = true)
-        val intents = IntentScores(mapOf("drug_monograph" to 0.71f, "table_criteria" to 0.72f))
-
-        val highTriage = HybridSearchRanker.triage(high, intents)
-        assertFalse(highTriage.isLowConfidence)
-        assertTrue(highTriage.needsDrugMonograph)
-        assertTrue(highTriage.needsTableData)
-
-        val lowTriage = HybridSearchRanker.triage(low, IntentScores.EMPTY)
-        assertTrue(lowTriage.isLowConfidence)
-        assertFalse(lowTriage.needsDrugMonograph)
-        assertFalse(lowTriage.needsTableData)
-    }
-
-    @Test
-    fun selectDiverseSectionsCollapsesSubsumedChildrenUnderAncestor() {
+    fun collapseSubsumedPublicDropsChildrenUnderAncestor() {
         val hits = listOf(
             VectorHit(
                 id = "2636#H4220371780", score = 0.854f, kind = 1, topicId = "2636",
                 sectionId = "H4220371780", subtype = "medical_review", title = "Constipation",
                 heading = "INITIAL MEASURES > Optimizing fiber > Strategies > Fiber supplementation"
-            ),
-            VectorHit(
-                id = "2636#H3894129084", score = 0.847f, kind = 1, topicId = "2636",
-                sectionId = "H3894129084", subtype = "medical_review", title = "Constipation",
-                heading = "INITIAL MEASURES > Optimizing fiber > Strategies > High-fiber foods"
             ),
             VectorHit(
                 id = "2636#H808981831", score = 0.836f, kind = 1, topicId = "2636",
@@ -149,28 +96,24 @@ class HybridSearchRankerTest {
                 heading = "Prenatal care > Constipation"
             )
         )
-        val selected = HybridSearchRanker.selectDiverseSections(hits)
-        assertEquals(listOf("2636#H808981831", "112420#H3652078498"), selected.map { it.id })
+        val collapsed = HybridSearchRanker.collapseSubsumedPublic(hits)
+        assertEquals(listOf("2636#H808981831", "112420#H3652078498"), collapsed.map { it.id })
     }
 
     @Test
-    fun selectPrefetchTablesFiltersNoisyM1TablesAndFailsOpenWhenUnindexed() {
-        val sem = listOf(
-            hit("59746", 0.784f, kind = 2),
-            hit("62957", 0.765f, kind = 2),
-            hit("103146", 0.764f, kind = 2)
+    fun roundRobinSectionsBalancesSubqueriesAndCapsPerTopic() {
+        val q1 = listOf(
+            "q1" to hit("A#1", 0.95f, topicId = "A", sectionId = "1"),
+            "q1" to hit("A#2", 0.94f, topicId = "A", sectionId = "2"),
+            "q1" to hit("A#3", 0.93f, topicId = "A", sectionId = "3")
         )
-        val m1Scores = mapOf(
-            "52349" to 0.746f,
-            "59746" to 0.784f,
-            "90186" to 0.671f,
-            "91103" to 0.548f
+        val q2 = listOf(
+            "q2" to hit("B#1", 0.88f, topicId = "B", sectionId = "1"),
+            "q2" to hit("C#1", 0.85f, topicId = "C", sectionId = "1")
         )
-        val picked = HybridSearchRanker.selectPrefetchTables(
-            m1MatchedTableIds = listOf("52349", "59746", "90186", "91103", "unindexed_new"),
-            semanticTables = sem,
-            m1TableScores = m1Scores
-        )
-        assertEquals(listOf("52349", "59746", "unindexed_new", "62957"), picked)
+        val merged = HybridSearchRanker.roundRobinSections(emptyList(), listOf(q1, q2), maxTotal = 4, maxPerTopic = 2)
+        assertEquals(listOf("A#1", "B#1", "A#2", "C#1"), merged.map { it.second.id })
+        assertTrue(HybridSearchRanker.isSubtypeAllowed("medical_review", QueryScope.MEDICAL))
+        assertFalse(HybridSearchRanker.isSubtypeAllowed("drug_general", QueryScope.MEDICAL))
     }
 }

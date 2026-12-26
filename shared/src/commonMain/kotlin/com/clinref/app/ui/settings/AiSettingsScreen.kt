@@ -86,7 +86,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.AiProvider
-import com.clinref.app.domain.ai.DecisionMode
 import com.clinref.app.domain.embeddings.EmbeddingPackStatus
 import com.clinref.app.domain.ai.ProviderSettings
 import com.clinref.app.ui.adaptive.AdaptiveTokens
@@ -111,7 +110,6 @@ fun AiSettingsScreen(
 ) {
     val configuration by viewModel.configuration.collectAsStateWithLifecycle()
     val apiKey by viewModel.apiKey.collectAsStateWithLifecycle()
-    val decisionApiKey by viewModel.decisionApiKey.collectAsStateWithLifecycle()
     val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
     val testResult by viewModel.testResult.collectAsStateWithLifecycle()
     val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
@@ -133,9 +131,7 @@ fun AiSettingsScreen(
         onUpdateTemperature = { viewModel.updateTemperature(it) },
         onUpdateMaxTokens = { viewModel.updateMaxTokens(it) },
         onUpdateProviderSettings = { viewModel.updateProviderSettings(it) },
-        decisionApiKey = decisionApiKey,
-        onUpdateDecisionMode = { viewModel.updateDecisionMode(it) },
-        onUpdateDecisionApiKey = { viewModel.updateDecisionApiKey(it) },
+        onUpdatePlannerModel = { viewModel.updatePlannerModel(it) },
         embeddingPackStatus = embeddingPackStatus,
         onRefreshEmbeddingStatus = { viewModel.refreshEmbeddingPackStatus() },
         modifier = modifier
@@ -164,14 +160,11 @@ fun AiSettingsContent(
     onUpdateMaxTokens: (Int) -> Unit,
     onUpdateProviderSettings: (ProviderSettings) -> Unit,
     modifier: Modifier = Modifier,
-    decisionApiKey: String = "",
-    onUpdateDecisionMode: (DecisionMode) -> Unit = {},
-    onUpdateDecisionApiKey: (String) -> Unit = {},
+    onUpdatePlannerModel: (String) -> Unit = {},
     embeddingPackStatus: EmbeddingPackStatus = EmbeddingPackStatus.UNAVAILABLE,
     onRefreshEmbeddingStatus: () -> Unit = {}
 ) {
     var showApiKey by rememberSaveable { mutableStateOf(false) }
-    var showDecisionApiKey by rememberSaveable { mutableStateOf(false) }
     var showModelSheet by rememberSaveable { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
@@ -505,86 +498,28 @@ fun AiSettingsContent(
                     }
                 }
 
-                // PANEL 2B: RETRIEVAL INTELLIGENCE (GEMINI DECISIONS API)
+                // PANEL 2B: RETRIEVAL PLANNER (OPTIONAL FAST MODEL OVERRIDE)
                 SettingsGroupCard(
-                    title = "Retrieval Intelligence",
+                    title = "Retrieval Planner",
                     icon = ClinRefIcons.Filled.AutoAwesome
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .animateContentSize(
-                                animationSpec = nonBouncyExitSpring()
-                            )
-                    ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "Uses Gemini Decisions (gemini-decision-2) during search and topic overview " +
-                                "inspection to score candidate topics, sections, and clinical tables.",
+                            text = "Optional fast model override for query planning and evidence selection (uses your primary model with low thinking when blank).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        val modes = DecisionMode.entries
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            modes.forEachIndexed { index, mode ->
-                                SegmentedButton(
-                                    selected = configuration.decisionSettings.mode == mode,
-                                    onClick = { onUpdateDecisionMode(mode) },
-                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size),
-                                    label = {
-                                        Text(
-                                            text = when (mode) {
-                                                DecisionMode.OFF -> "Off"
-                                                DecisionMode.RERANK -> "Rerank"
-                                            }
-                                        )
-                                    }
-                                )
-                            }
-                        }
-
-                        AnimatedVisibility(
-                            visible = configuration.decisionSettings.mode != DecisionMode.OFF,
-                            enter = fadeIn(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()) +
-                                expandVertically(
-                                    expandFrom = Alignment.Top,
-                                    animationSpec = nonBouncyExitSpring()
-                                ),
-                            exit = fadeOut(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()) +
-                                shrinkVertically(
-                                    shrinkTowards = Alignment.Top,
-                                    animationSpec = nonBouncyExitSpring()
-                                )
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 16.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                if (configuration.provider != AiProvider.GOOGLE) {
-                                    ApiKeyField(
-                                        value = decisionApiKey,
-                                        onValueChange = onUpdateDecisionApiKey,
-                                        label = "Google Gemini API Key (Decisions API)",
-                                        visible = showDecisionApiKey,
-                                        onToggleVisibility = { showDecisionApiKey = !showDecisionApiKey }
-                                    )
-                                    Text(
-                                        text = "Saved locally as your Google Gemini credential so Decisions API works alongside ${configuration.provider.displayName}.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                } else {
-                                    Text(
-                                        text = "Uses your active Google Gemini API key configured above.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val plannerModelState = rememberSyncedTextFieldState(
+                            value = configuration.plannerModel,
+                            onValueChange = onUpdatePlannerModel
+                        )
+                        OutlinedTextField(
+                            state = plannerModelState,
+                            label = { Text("Fast Retrieval Model (optional)") },
+                            lineLimits = TextFieldLineLimits.SingleLine,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
 

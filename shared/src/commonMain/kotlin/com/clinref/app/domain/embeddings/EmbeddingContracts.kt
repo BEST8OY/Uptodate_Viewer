@@ -81,17 +81,6 @@ data class VectorHit(
     val heading: String
 )
 
-/** Cosine similarity scores against precomputed `task: classification` intent prototypes. */
-data class IntentScores(
-    val scores: Map<String, Float>
-) {
-    fun scoreOf(intentId: String): Float = scores[intentId] ?: 0f
-
-    companion object {
-        val EMPTY = IntentScores(emptyMap())
-    }
-}
-
 /** Health, schema, and vector-count summary for an installed embedding index. */
 data class EmbeddingPackStatus(
     val isAvailable: Boolean,
@@ -105,7 +94,6 @@ data class EmbeddingPackStatus(
     val sectionCount: Int = 0,
     val tableCount: Int = 0,
     val calcCount: Int = 0,
-    val intentPrototypeCount: Int = 0,
     val docPrefixMode: String = "",
     val maxSeqLen: Int = 0,
     val error: String? = null
