@@ -14,7 +14,6 @@ import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.params.LLMParams
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.ProviderSettings
-import kotlin.math.roundToInt
 
 class OpenAIProvider(
     private val httpClientFactory: KoogHttpClient.Factory
@@ -80,17 +79,13 @@ class OpenAIProvider(
 
     override fun createParams(config: AiConfiguration): LLMParams {
         val settings = config.providerSettings as? ProviderSettings.OpenAI
-        val isReasoning = isReasoningModel(config)
-        val defaultTemp = (config.temperature.toDouble() * 100).roundToInt() / 100.0
-        val temperature = if (isReasoning) null else defaultTemp
         val maxTokens = settings?.maxTokens ?: config.maxTokens
 
         if (settings == null) {
-            return LLMParams(temperature = temperature, maxTokens = maxTokens)
+            return LLMParams(maxTokens = maxTokens)
         }
 
         return OpenAIChatParams(
-            temperature = temperature,
             maxTokens = maxTokens,
             reasoningEffort = settings.reasoningEffort?.let {
                 when (it.lowercase()) {

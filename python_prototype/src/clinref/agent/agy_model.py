@@ -157,7 +157,6 @@ class AgyChatModel(BaseChatModel):
     """LangChain chat model backed by the local `agy` CLI (`--print`)."""
 
     model_name: Optional[str] = None
-    temperature: float = 0.15
     timeout: int = 180
     retries: int = 1
     effort: Optional[str] = None

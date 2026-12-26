@@ -15,7 +15,6 @@ import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.params.LLMParams
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.ProviderSettings
-import kotlin.math.roundToInt
 
 /**
  * Anthropic provider implementation.
@@ -81,8 +80,6 @@ class AnthropicProvider(
     override fun createParams(config: AiConfiguration): LLMParams {
         val settings = config.providerSettings as? ProviderSettings.Anthropic
         val isThinking = settings?.enableThinking == true
-        // Anthropic requires temperature to be 1.0 when extended thinking is enabled
-        val temperature = if (isThinking) 1.0 else (config.temperature.toDouble() * 100).roundToInt() / 100.0
 
         val requestedMax = settings?.maxTokens ?: config.maxTokens
         val (thinkingConfig, effectiveMaxTokens) = if (isThinking) {
@@ -94,7 +91,6 @@ class AnthropicProvider(
         }
 
         return AnthropicParams(
-            temperature = temperature,
             maxTokens = effectiveMaxTokens,
             thinking = thinkingConfig,
             cacheControl = AnthropicCacheControl.Default

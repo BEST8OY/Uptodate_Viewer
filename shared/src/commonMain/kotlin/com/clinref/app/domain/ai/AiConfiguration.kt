@@ -13,7 +13,6 @@ data class AiConfiguration(
     /** Optional thinking/reasoning level override for Planner & Selector ("low", "medium", "high", or null to inherit primary model). */
     val plannerThinkingLevel: String? = null
 ) {
-    // Convenience accessors for common settings
-    val temperature: Float get() = providerSettings.temperature
+    // Convenience accessor for common settings
     val maxTokens: Int get() = providerSettings.maxTokens
 }

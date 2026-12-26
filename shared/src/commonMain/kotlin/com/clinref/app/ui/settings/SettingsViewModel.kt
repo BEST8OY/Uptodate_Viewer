@@ -136,19 +136,12 @@ class SettingsViewModel(
         _configuration.value = _configuration.value.copy(plannerThinkingLevel = normalized)
     }
 
-    private fun updateCommonParams(temperature: Float? = null, maxTokens: Int? = null) {
+    fun updateMaxTokens(tokens: Int) {
         val current = _configuration.value
         _configuration.value = current.copy(
-            providerSettings = current.providerSettings.withCommonParams(
-                temperature = temperature,
-                maxTokens = maxTokens
-            )
+            providerSettings = current.providerSettings.withCommonParams(maxTokens = tokens)
         )
     }
-
-    fun updateTemperature(temp: Float) = updateCommonParams(temperature = temp)
-
-    fun updateMaxTokens(tokens: Int) = updateCommonParams(maxTokens = tokens)
 
     fun updateProviderSettings(settings: com.clinref.app.domain.ai.ProviderSettings) {
         _configuration.value = _configuration.value.copy(providerSettings = settings)

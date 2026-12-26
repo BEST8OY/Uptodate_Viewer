@@ -10,13 +10,11 @@ import kotlinx.serialization.Serializable
 @Serializable
 sealed class ProviderSettings {
     /** Common settings shared by all providers */
-    abstract val temperature: Float
     abstract val maxTokens: Int
 
     @Serializable
     @SerialName("Google")
     data class Google(
-        override val temperature: Float = 0.5f,
         override val maxTokens: Int = 16384,
         val includeThoughts: Boolean = false,
         val thinkingBudget: Int? = null,        // Gemini 2.0: token limit for reasoning
@@ -26,7 +24,6 @@ sealed class ProviderSettings {
     @Serializable
     @SerialName("OpenAI")
     data class OpenAI(
-        override val temperature: Float = 0.5f,
         override val maxTokens: Int = 16384,
         val reasoningEffort: String? = null,      // "low", "medium", "high"
         val store: Boolean? = null
@@ -35,7 +32,6 @@ sealed class ProviderSettings {
     @Serializable
     @SerialName("Anthropic")
     data class Anthropic(
-        override val temperature: Float = 0.5f,
         override val maxTokens: Int = 16384,
         val enableThinking: Boolean = false,
         val thinkingBudget: Int? = null
@@ -44,34 +40,30 @@ sealed class ProviderSettings {
     @Serializable
     @SerialName("MistralAI")
     data class MistralAI(
-        override val temperature: Float = 0.5f,
         override val maxTokens: Int = 16384
     ) : ProviderSettings()
 
     @Serializable
     @SerialName("OpenRouter")
     data class OpenRouter(
-        override val temperature: Float = 0.5f,
         override val maxTokens: Int = 16384
     ) : ProviderSettings()
 
     @Serializable
     @SerialName("Ollama")
     data class Ollama(
-        override val temperature: Float = 0.5f,
         override val maxTokens: Int = 4096
     ) : ProviderSettings()
 
     fun withCommonParams(
-        temperature: Float? = null,
         maxTokens: Int? = null
     ): ProviderSettings = when (this) {
-        is Google -> copy(temperature = temperature ?: this.temperature, maxTokens = maxTokens ?: this.maxTokens)
-        is OpenAI -> copy(temperature = temperature ?: this.temperature, maxTokens = maxTokens ?: this.maxTokens)
-        is Anthropic -> copy(temperature = temperature ?: this.temperature, maxTokens = maxTokens ?: this.maxTokens)
-        is MistralAI -> copy(temperature = temperature ?: this.temperature, maxTokens = maxTokens ?: this.maxTokens)
-        is OpenRouter -> copy(temperature = temperature ?: this.temperature, maxTokens = maxTokens ?: this.maxTokens)
-        is Ollama -> copy(temperature = temperature ?: this.temperature, maxTokens = maxTokens ?: this.maxTokens)
+        is Google -> copy(maxTokens = maxTokens ?: this.maxTokens)
+        is OpenAI -> copy(maxTokens = maxTokens ?: this.maxTokens)
+        is Anthropic -> copy(maxTokens = maxTokens ?: this.maxTokens)
+        is MistralAI -> copy(maxTokens = maxTokens ?: this.maxTokens)
+        is OpenRouter -> copy(maxTokens = maxTokens ?: this.maxTokens)
+        is Ollama -> copy(maxTokens = maxTokens ?: this.maxTokens)
     }
 }
 

@@ -58,14 +58,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -105,8 +103,6 @@ import com.clinref.app.ui.adaptive.TopAndHorizontalSafeInsets
 import com.clinref.app.ui.common.AdaptiveTopAppBar
 import com.clinref.app.ui.common.nonBouncyExitSpring
 import com.clinref.app.ui.icons.ClinRefIcons
-import kotlin.math.abs
-import kotlin.math.roundToInt
 import org.koin.compose.viewmodel.koinViewModel
 
 /**
@@ -141,7 +137,6 @@ fun AiSettingsScreen(
         onUpdateModel = { viewModel.updateModel(it) },
         onUpdateApiKey = { viewModel.updateApiKey(it) },
         onUpdateBaseUrl = { viewModel.updateBaseUrl(it) },
-        onUpdateTemperature = { viewModel.updateTemperature(it) },
         onUpdateMaxTokens = { viewModel.updateMaxTokens(it) },
         onUpdateProviderSettings = { viewModel.updateProviderSettings(it) },
         onUpdatePlannerModel = { viewModel.updatePlannerModel(it) },
@@ -175,7 +170,6 @@ fun AiSettingsContent(
     onUpdateModel: (String) -> Unit,
     onUpdateApiKey: (String) -> Unit,
     onUpdateBaseUrl: (String) -> Unit,
-    onUpdateTemperature: (Float) -> Unit,
     onUpdateMaxTokens: (Int) -> Unit,
     onUpdateProviderSettings: (ProviderSettings) -> Unit,
     modifier: Modifier = Modifier,
@@ -190,7 +184,6 @@ fun AiSettingsContent(
     var showModelSheet by rememberSaveable { mutableStateOf(false) }
     var isPlannerExpanded by rememberSaveable { mutableStateOf(false) }
     var isAdvancedExpanded by rememberSaveable { mutableStateOf(false) }
-    var showCustomTempSlider by rememberSaveable { mutableStateOf(false) }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
@@ -312,9 +305,6 @@ fun AiSettingsContent(
                         isTokensOutOfRange = isTokensOutOfRange,
                         expanded = isAdvancedExpanded,
                         onToggleExpand = { isAdvancedExpanded = !isAdvancedExpanded },
-                        showCustomTempSlider = showCustomTempSlider,
-                        onToggleCustomTempSlider = { showCustomTempSlider = !showCustomTempSlider },
-                        onUpdateTemperature = onUpdateTemperature,
                         onUpdateMaxTokens = onUpdateMaxTokens
                     )
                 }
@@ -1103,9 +1093,6 @@ private fun AdvancedTuningGroup(
     isTokensOutOfRange: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
-    showCustomTempSlider: Boolean,
-    onToggleCustomTempSlider: () -> Unit,
-    onUpdateTemperature: (Float) -> Unit,
     onUpdateMaxTokens: (Int) -> Unit
 ) {
     val chevronRotation by animateFloatAsState(
@@ -1113,19 +1100,10 @@ private fun AdvancedTuningGroup(
         animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
         label = "advanced_chevron"
     )
-    val tempLabel = when {
-        abs(configuration.temperature - 0.1f) < 0.06f -> "Precise"
-        abs(configuration.temperature - 0.5f) < 0.06f -> "Balanced"
-        abs(configuration.temperature - 0.8f) < 0.06f -> "Flexible"
-        else -> {
-            val hundredths = (configuration.temperature * 100).roundToInt()
-            "${hundredths / 100}.${(hundredths % 100).toString().padStart(2, '0')}"
-        }
-    }
     val tokenSummary = if (configuration.maxTokens % 1024 == 0) {
-        "${configuration.maxTokens / 1024}K tokens"
+        "${configuration.maxTokens / 1024}K max tokens"
     } else {
-        "${configuration.maxTokens} tokens"
+        "${configuration.maxTokens} max tokens"
     }
 
     SegmentedSettingsGroup(title = "Tuning") {
@@ -1164,7 +1142,7 @@ private fun AdvancedTuningGroup(
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "$tempLabel · $tokenSummary",
+                                text = tokenSummary,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1191,74 +1169,6 @@ private fun AdvancedTuningGroup(
                             .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        val tempPresets = listOf(0.1f, 0.5f, 0.8f)
-                        val selectedTempPreset = tempPresets.firstOrNull { abs(configuration.temperature - it) < 0.03f }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsChipGroup(
-                                title = "Response Style",
-                                options = tempPresets,
-                                selectedOption = selectedTempPreset,
-                                onOptionSelected = onUpdateTemperature,
-                                labelProvider = {
-                                    when (it) {
-                                        0.1f -> "Precise"
-                                        0.5f -> "Balanced"
-                                        else -> "Flexible"
-                                    }
-                                }
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                TextButton(onClick = onToggleCustomTempSlider) {
-                                    Text(if (showCustomTempSlider) "Hide slider" else "Fine-tune temperature")
-                                }
-                                val hundredths = (configuration.temperature * 100).roundToInt()
-                                val tempFormatted = "${hundredths / 100}.${(hundredths % 100).toString().padStart(2, '0')}"
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.secondaryContainer
-                                ) {
-                                    Text(
-                                        text = tempFormatted,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                            AnimatedVisibility(visible = showCustomTempSlider) {
-                                val sliderState = rememberSliderState(
-                                    value = configuration.temperature,
-                                    steps = 19,
-                                    trackRange = 0f..1f
-                                )
-                                LaunchedEffect(configuration.provider, configuration.temperature) {
-                                    if (abs(sliderState.value - configuration.temperature) > 0.001f) {
-                                        sliderState.value = configuration.temperature
-                                    }
-                                }
-                                Column {
-                                    Slider(
-                                        state = sliderState,
-                                        onValueChange = onUpdateTemperature,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text("0.0", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text("0.5", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text("1.0", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
-                        }
-
                         val tokenPresets = listOf(4096, 8192, 16384, 32768)
                         val selectedTokenPreset = tokenPresets.firstOrNull { it == configuration.maxTokens }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

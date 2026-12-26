@@ -96,7 +96,7 @@ class ClinicalOrchestrator(
             streamingManager.onLlmCallCompleted(p, c, p + c, turnId = turnId)
         }
 
-        // 1. Planner (LLM Call #1 — low thinking, temp=0, strict JSON)
+        // 1. Planner (LLM Call #1 — strict JSON)
         streamingManager.onPlannedStepStarting(
             stepId = "step_plan",
             title = "Plan Queries",

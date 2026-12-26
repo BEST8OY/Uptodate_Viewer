@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -44,7 +45,6 @@ class KoogAgentFactoryTest {
                 provider = AiProvider.GOOGLE,
                 model = "gemini-3.0-pro",
                 providerSettings = ProviderSettings.Google(
-                    temperature = 0.5f,
                     maxTokens = 16384,
                     includeThoughts = true,
                     thinkingLevel = "high"
@@ -52,7 +52,7 @@ class KoogAgentFactoryTest {
                 plannerThinkingLevel = null
             )
             val inherited = factory.resolvePlannerRuntime(baseGoogle)!!.third as GoogleParams
-            assertEquals(0.0, inherited.temperature!!, 1e-6)
+            assertNull(inherited.temperature)
             assertEquals(16384, inherited.maxTokens)
             assertEquals(GoogleThinkingLevel.HIGH, inherited.thinkingConfig?.thinkingLevel)
 

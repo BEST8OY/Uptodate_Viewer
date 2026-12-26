@@ -17,7 +17,6 @@ import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.ProviderSettings
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlin.math.roundToInt
 
 class GoogleProvider(
     private val httpClientFactory: KoogHttpClient.Factory
@@ -84,14 +83,10 @@ class GoogleProvider(
 
     override fun createParams(config: AiConfiguration): LLMParams {
         val settings = config.providerSettings as? ProviderSettings.Google
-            ?: return LLMParams(temperature = (config.temperature.toDouble() * 100).roundToInt() / 100.0, maxTokens = config.maxTokens)
-        val temperature = (config.temperature.toDouble() * 100).roundToInt() / 100.0
+            ?: return LLMParams(maxTokens = config.maxTokens)
 
         if (!settings.includeThoughts) {
-            return GoogleParams(
-                temperature = temperature,
-                maxTokens = settings.maxTokens
-            )
+            return GoogleParams(maxTokens = settings.maxTokens)
         }
 
         val level = settings.thinkingLevel?.lowercase()
@@ -104,7 +99,6 @@ class GoogleProvider(
                 put("thinkingLevel", JsonPrimitive("MEDIUM"))
             }
             GoogleParams(
-                temperature = temperature,
                 maxTokens = settings.maxTokens,
                 additionalProperties = mapOf("thinkingConfig" to thinkingConfigJson),
                 thinkingConfig = null
@@ -120,7 +114,6 @@ class GoogleProvider(
                 null
             }
             GoogleParams(
-                temperature = temperature,
                 maxTokens = settings.maxTokens,
                 thinkingConfig = GoogleThinkingConfig(
                     includeThoughts = true,

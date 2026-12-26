@@ -75,25 +75,23 @@ class KoogAgentFactory(
         val tunedSettings = when (val ps = plannerConfig.providerSettings) {
             is ProviderSettings.Google -> if (level != null) {
                 ps.copy(
-                    temperature = 0f,
                     maxTokens = plannerMaxTokens,
                     includeThoughts = true,
                     thinkingBudget = null,
                     thinkingLevel = level
                 )
             } else {
-                ps.copy(temperature = 0f, maxTokens = plannerMaxTokens)
+                ps.copy(maxTokens = plannerMaxTokens)
             }
             is ProviderSettings.OpenAI -> if (level != null) {
                 ps.copy(
-                    temperature = 0f,
                     maxTokens = plannerMaxTokens,
                     reasoningEffort = level
                 )
             } else {
-                ps.copy(temperature = 0f, maxTokens = plannerMaxTokens)
+                ps.copy(maxTokens = plannerMaxTokens)
             }
-            else -> ps.withCommonParams(temperature = 0f, maxTokens = 2048)
+            else -> ps.withCommonParams(maxTokens = 2048)
         }
         return resolveRuntime(plannerConfig.copy(providerSettings = tunedSettings))
     }

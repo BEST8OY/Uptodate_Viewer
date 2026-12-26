@@ -30,7 +30,6 @@ from clinref.data.tools import init_tools
 # ---------------------------------------------------------------------------
 # Standardized Clinical Constants (Milestone 6 Parity)
 # ---------------------------------------------------------------------------
-DEFAULT_TEMPERATURE = 0.15
 DEFAULT_MAX_OUTPUT_TOKENS_CLOUD = 16384
 DEFAULT_MAX_OUTPUT_TOKENS_OLLAMA = 4096
 
@@ -129,15 +128,14 @@ def create_llm(
     provider: str,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
-    temperature: float = DEFAULT_TEMPERATURE,
     max_tokens: Optional[int] = None,
     thinking_level: Optional[str] = None,
     timeout: Optional[float] = 180.0,
 ):
     """Create a LangChain chat model with standardized clinical defaults.
 
-    Applies temperature=0.15 and max_tokens=16384 (cloud) / 4096 (Ollama).
-    Onerous/unsupported top_p and top_k parameters are omitted.
+    Applies max_tokens=16384 (cloud) / 4096 (Ollama).
+    Sampling parameters (temperature, top_p, top_k) are omitted to use provider defaults.
     """
     if max_tokens is None:
         max_tokens = DEFAULT_MAX_OUTPUT_TOKENS_OLLAMA if provider == "ollama" else DEFAULT_MAX_OUTPUT_TOKENS_CLOUD
@@ -147,7 +145,6 @@ def create_llm(
         return ChatOpenAI(
             model=model or "gpt-4o",
             api_key=api_key,
-            temperature=temperature,
             max_tokens=max_tokens,
         )
     elif provider == "anthropic":
@@ -155,7 +152,6 @@ def create_llm(
         return ChatAnthropic(
             model=model or "claude-sonnet-4-20250514",
             api_key=api_key,
-            temperature=temperature,
             max_tokens=max_tokens,
         )
     elif provider == "mistral":
@@ -163,7 +159,6 @@ def create_llm(
         return ChatMistralAI(
             model=model or "mistral-large-latest",
             api_key=api_key,
-            temperature=temperature,
             max_tokens=max_tokens,
         )
     elif provider == "google":
@@ -171,7 +166,6 @@ def create_llm(
         kwargs: dict = {
             "model": model or "gemini-2.5-flash",
             "google_api_key": api_key,
-            "temperature": temperature,
             "max_output_tokens": max_tokens,
             "max_retries": 0,
             "timeout": timeout,
@@ -185,22 +179,17 @@ def create_llm(
             model=model or "nvidia/nemotron-3.5-super-vl:free",
             api_key=api_key or os.environ.get("OPENROUTER_API_KEY"),
             base_url=os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-            temperature=temperature,
             max_tokens=max_tokens,
         )
     elif provider == "agy":
         from clinref.agent.agy_model import AgyChatModel
-        return AgyChatModel(
-            model_name=model,
-            temperature=temperature,
-        )
+        return AgyChatModel(model_name=model)
     elif provider == "ollama":
         try:
             from langchain_community.chat_models import ChatOllama
             return ChatOllama(
                 model=model or "llama3.2",
                 base_url="http://localhost:11434",
-                temperature=temperature,
                 num_predict=max_tokens,
             )
         except ImportError:
@@ -209,7 +198,6 @@ def create_llm(
                 model=model or "llama3.2",
                 api_key="ollama",
                 base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-                temperature=temperature,
                 max_tokens=max_tokens,
             )
     else:
@@ -220,7 +208,6 @@ def create_llm(
             return ChatLiteLLM(
                 model=model_name,
                 api_key=api_key,
-                temperature=temperature,
                 max_tokens=max_tokens,
             )
         except ImportError:
@@ -228,7 +215,6 @@ def create_llm(
             return ChatOpenAI(
                 model=model or "gpt-4o",
                 api_key=api_key,
-                temperature=temperature,
                 max_tokens=max_tokens,
             )
 
@@ -405,14 +391,13 @@ def _create_runtime_session(
     tools = init_tools(db)
     api_key = resolve_api_key(provider)
     eff_thinking = thinking_level if thinking_level and thinking_level.lower() != "none" else None
-    llm = create_llm(provider, model, api_key, temperature=DEFAULT_TEMPERATURE, thinking_level=eff_thinking)
+    llm = create_llm(provider, model, api_key, thinking_level=eff_thinking)
     planner_thinking = eff_thinking or ("low" if provider == "google" else None)
     llm_planner = (
         create_llm(
             provider,
             model,
             api_key,
-            temperature=0.0,
             max_tokens=2048,
             thinking_level=planner_thinking,
             timeout=90.0,

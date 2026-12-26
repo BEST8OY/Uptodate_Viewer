@@ -12,7 +12,6 @@ import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.params.LLMParams
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.ProviderSettings
-import kotlin.math.roundToInt
 
 /**
  * Mistral AI provider implementation using OpenAI-compatible client.
@@ -70,16 +69,9 @@ class MistralAIProvider(
 
     override fun createParams(config: AiConfiguration): LLMParams {
         val settings = config.providerSettings as? ProviderSettings.MistralAI
-            ?: return LLMParams(
-                temperature = (config.temperature.toDouble() * 100).roundToInt() / 100.0,
-                maxTokens = config.maxTokens
-            )
-        val temperature = (config.temperature.toDouble() * 100).roundToInt() / 100.0
+            ?: return LLMParams(maxTokens = config.maxTokens)
 
-        return OpenAIChatParams(
-            temperature = temperature,
-            maxTokens = settings.maxTokens
-        )
+        return OpenAIChatParams(maxTokens = settings.maxTokens)
     }
 
     override fun getAvailableModels(): List<String> {

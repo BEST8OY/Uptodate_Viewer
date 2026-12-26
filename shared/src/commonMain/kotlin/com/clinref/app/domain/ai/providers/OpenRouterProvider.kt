@@ -13,7 +13,6 @@ import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.params.LLMParams
 import com.clinref.app.domain.ai.AiConfiguration
 import com.clinref.app.domain.ai.ProviderSettings
-import kotlin.math.roundToInt
 
 /**
  * OpenRouter provider implementation.
@@ -90,16 +89,9 @@ class OpenRouterProvider(
 
     override fun createParams(config: AiConfiguration): LLMParams {
         val settings = config.providerSettings as? ProviderSettings.OpenRouter
-            ?: return LLMParams(
-                temperature = (config.temperature.toDouble() * 100).roundToInt() / 100.0,
-                maxTokens = config.maxTokens
-            )
-        val temperature = (config.temperature.toDouble() * 100).roundToInt() / 100.0
+            ?: return LLMParams(maxTokens = config.maxTokens)
 
-        return OpenRouterParams(
-            temperature = temperature,
-            maxTokens = settings.maxTokens
-        )
+        return OpenRouterParams(maxTokens = settings.maxTokens)
     }
 
     override fun getAvailableModels(): List<String> {

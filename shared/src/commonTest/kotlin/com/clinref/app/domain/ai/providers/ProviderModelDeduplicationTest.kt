@@ -132,33 +132,29 @@ class ProviderModelDeduplicationTest {
     }
 
     @Test
-    fun openAIProviderEnforcesNullTemperatureForReasoningModelsEvenWithDefaultSettings() {
+    fun openAIProviderOmitsTemperatureForAllModels() {
         val provider = OpenAIProvider(httpClientFactory)
 
-        // o3-mini without explicit reasoningEffort settings must still null temperature
         val o3Config = AiConfiguration(
             provider = AiProvider.OPENAI,
             model = "o3-mini",
             providerSettings = com.clinref.app.domain.ai.ProviderSettings.OpenAI(
-                temperature = 0.7f,
                 maxTokens = 8192
             )
         )
         val o3Params = provider.createParams(o3Config)
-        assertNull("Temperature must be null for o3-mini reasoning model", o3Params.temperature)
+        assertNull("Temperature must be omitted for o3-mini", o3Params.temperature)
         assertEquals(8192, o3Params.maxTokens)
 
-        // Non-reasoning model (gpt-4o) must retain temperature
         val gpt4oConfig = AiConfiguration(
             provider = AiProvider.OPENAI,
             model = "gpt-4o",
             providerSettings = com.clinref.app.domain.ai.ProviderSettings.OpenAI(
-                temperature = 0.7f,
                 maxTokens = 4096
             )
         )
         val gpt4oParams = provider.createParams(gpt4oConfig)
-        assertEquals(0.7, gpt4oParams.temperature!!, 0.01)
+        assertNull("Temperature must be omitted for gpt-4o", gpt4oParams.temperature)
         assertEquals(4096, gpt4oParams.maxTokens)
     }
 
@@ -171,14 +167,13 @@ class ProviderModelDeduplicationTest {
             provider = AiProvider.ANTHROPIC,
             model = "claude-3-7-sonnet",
             providerSettings = com.clinref.app.domain.ai.ProviderSettings.Anthropic(
-                temperature = 0.5f,
                 maxTokens = 2048,
                 enableThinking = true,
                 thinkingBudget = 500 // Under 1024
             )
         )
         val params = provider.createParams(config) as AnthropicParams
-        assertEquals(1.0, params.temperature!!, 0.01)
+        assertNull("Temperature must be omitted for Anthropic extended thinking", params.temperature)
         assertTrue("Thinking must be enabled", params.thinking is AnthropicThinking.Enabled)
         val enabledThinking = params.thinking as AnthropicThinking.Enabled
         assertEquals("Budget must be coerced to at least 1024", 1024, enabledThinking.budgetTokens)
