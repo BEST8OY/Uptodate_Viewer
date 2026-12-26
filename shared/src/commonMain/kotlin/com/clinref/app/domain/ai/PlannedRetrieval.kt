@@ -71,11 +71,18 @@ data class EvidenceBudgetStats(
  */
 object PlannedRetrieval {
     const val DEFAULT_MAX_EVIDENCE_CHARS = 56_000
-    const val DDX_MAX_EVIDENCE_CHARS = 72_000
+    const val DRUG_MAX_EVIDENCE_CHARS = 72_000
+    const val DDX_MAX_EVIDENCE_CHARS = 96_000
     const val DEFAULT_MAX_SECTION_CHARS = 12_000
+    const val DRUG_MAX_SECTION_CHARS = 24_000
     const val DEFAULT_MAX_TABLE_CHARS = 10_000
     const val DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
+    const val COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
     const val DEFAULT_MAX_SYNTHESIS_TABLES = 6
+    const val COMPLEX_MAX_SYNTHESIS_TABLES = 8
+    const val DEFAULT_MAX_GAPS = 2
+    const val COMPLEX_MAX_GAPS = 3
+    private val DRUG_INTENTS = setOf("interaction", "dosing", "adverse_effect", "contraindication", "monitoring")
 
     private const val SUBSUMED_MARKER = "(Content included in section ["
     private val CODE_FENCE_REGEX = Regex("""(?is)```(?:json)?\s*([\s\S]*?)\s*```""")
@@ -152,20 +159,48 @@ Schema:
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (max 12; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
-2. Rank `keep_tables` most-relevant first (max 6; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
+1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
+2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
 3. Ensure diverse coverage across ALL clinical facets and major differential categories (infection, autoimmune/inflammatory, neoplastic, drug-induced, etc. when DDx).
-4. Emit `gap_queries` (0 to 2 items MAX) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
 5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
 
     private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    fun maxEvidenceCharsForIntent(intent: String, configuredMaxChars: Int = DEFAULT_MAX_EVIDENCE_CHARS): Int =
-        if (intent.equals("ddx", ignoreCase = true) && configuredMaxChars == DEFAULT_MAX_EVIDENCE_CHARS) {
-            DDX_MAX_EVIDENCE_CHARS
-        } else {
-            configuredMaxChars
+    fun isComplexQuery(intent: String, queryCount: Int = 1): Boolean =
+        intent.trim().equals("ddx", ignoreCase = true) || queryCount >= 4
+
+    fun maxEvidenceCharsForIntent(
+        intent: String,
+        configuredMaxChars: Int = DEFAULT_MAX_EVIDENCE_CHARS,
+        queryCount: Int = 1
+    ): Int {
+        if (configuredMaxChars != DEFAULT_MAX_EVIDENCE_CHARS) return configuredMaxChars
+        val low = intent.trim().lowercase()
+        return when {
+            isComplexQuery(low, queryCount) -> DDX_MAX_EVIDENCE_CHARS
+            low in DRUG_INTENTS -> DRUG_MAX_EVIDENCE_CHARS
+            else -> configuredMaxChars
         }
+    }
+
+    fun maxSectionCharsForIntent(intent: String): Int =
+        if (intent.trim().lowercase() in DRUG_INTENTS) DRUG_MAX_SECTION_CHARS else DEFAULT_MAX_SECTION_CHARS
+
+    /** Returns `(maxSections, maxTables, maxGaps)` scaled up for broad DDx or multi-query plans. */
+    fun synthesisCapsForPlan(
+        intent: String,
+        queryCount: Int = 1,
+        configuredMaxSections: Int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+        configuredMaxTables: Int = DEFAULT_MAX_SYNTHESIS_TABLES
+    ): Triple<Int, Int, Int> {
+        if (!isComplexQuery(intent, queryCount)) {
+            return Triple(configuredMaxSections, configuredMaxTables, DEFAULT_MAX_GAPS)
+        }
+        val secs = if (configuredMaxSections == DEFAULT_MAX_SYNTHESIS_SECTIONS) COMPLEX_MAX_SYNTHESIS_SECTIONS else configuredMaxSections
+        val tbls = if (configuredMaxTables == DEFAULT_MAX_SYNTHESIS_TABLES) COMPLEX_MAX_SYNTHESIS_TABLES else configuredMaxTables
+        return Triple(secs, tbls, COMPLEX_MAX_GAPS)
+    }
 
     fun parseJsonObject(raw: String): JsonObject? {
         val cleaned = ReasoningTokenSanitizer.stripReasoning(raw).trim()

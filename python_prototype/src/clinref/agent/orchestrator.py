@@ -29,9 +29,12 @@ from clinref.agent.planner import (
     format_recent_history,
     format_selector_user_prompt,
     invoke_llm_resilient,
+    max_evidence_chars_for_plan,
+    max_section_chars_for_intent,
     pack_evidence_budget,
     parse_retrieval_plan,
     parse_selection_decision,
+    synthesis_caps_for_plan,
 )
 from clinref.agent.prompts import (
     CANONICAL_ABSTENTION,
@@ -323,7 +326,12 @@ def create_clinical_agent(
             return {"turn_context": tc.model_dump(), "telemetry": telemetry}
 
         plan_dict = telemetry.get("plan") or {}
-        plan = RetrievalPlan(intent=str(plan_dict.get("intent") or "general"), facets=tuple(plan_dict.get("facets") or ()))
+        plan_intent = str(plan_dict.get("intent") or "general")
+        plan_q_count = len(plan_dict.get("queries") or [])
+        eff_max_secs, eff_max_tbls, eff_max_gaps = synthesis_caps_for_plan(
+            plan_intent, plan_q_count, max_synthesis_sections, max_synthesis_tables
+        )
+        plan = RetrievalPlan(intent=plan_intent, facets=tuple(plan_dict.get("facets") or ()))
         sec_entries = [
             (s.key, f"{s.topic_title} ({s.topic_subtype}) > {s.heading} [score={s.score:.3f}] | {s.excerpt}")
             for s in pool.sections
@@ -357,15 +365,15 @@ def create_clinical_agent(
             raw_content,
             sec_by_key.keys(),
             tbl_by_key.keys(),
-            max_sections=max_synthesis_sections,
-            max_tables=max_synthesis_tables,
-            max_gaps=2,
+            max_sections=eff_max_secs,
+            max_tables=eff_max_tbls,
+            max_gaps=eff_max_gaps,
         )
         used_fallback = False
         if not decision.raw_ok or (not decision.keep_sections and not decision.keep_tables and (pool.sections or pool.tables)):
             used_fallback = True
-            picked_secs = pool.sections[:max_synthesis_sections]
-            picked_tbls = pool.tables[:max_synthesis_tables]
+            picked_secs = pool.sections[:eff_max_secs]
+            picked_tbls = pool.tables[:eff_max_tbls]
         else:
             picked_secs = [sec_by_key[k] for k in decision.keep_sections]
             picked_tbls = [tbl_by_key[k] for k in decision.keep_tables]
@@ -394,20 +402,25 @@ def create_clinical_agent(
         telemetry = dict(state.get("telemetry") or {})
         sel = telemetry.get("selection") or {}
         plan_dict = telemetry.get("plan") or {}
+        plan_intent = str(plan_dict.get("intent") or "general")
+        plan_q_count = len(plan_dict.get("queries") or [])
+        eff_max_secs, eff_max_tbls, eff_max_gaps = synthesis_caps_for_plan(
+            plan_intent, plan_q_count, max_synthesis_sections, max_synthesis_tables
+        )
         gap_queries = [
             PlannedQuery(
                 q=str(g.get("q") or ""),
                 scope=str(g.get("scope") or "medical"),  # type: ignore[arg-type]
                 want_tables=bool(g.get("want_tables", True)),
             )
-            for g in (sel.get("gap_queries") or [])[:2]
+            for g in (sel.get("gap_queries") or [])[:eff_max_gaps]
             if str(g.get("q") or "").strip()
         ]
         if not gap_queries:
             return {"telemetry": telemetry}
         pool = _run_fanout_queries(
             gap_queries,
-            intent=str(plan_dict.get("intent") or "general"),
+            intent=plan_intent,
             need_calculator=bool(plan_dict.get("need_calculator", False)),
             max_secs=8,
             max_tbls=4,
@@ -416,7 +429,7 @@ def create_clinical_agent(
         added_tbls: list[str] = []
         if pool is not None:
             _record_pool_search_meta(pool, tc)
-            if len(tc.fetched_sections) >= max_synthesis_sections:
+            if len(tc.fetched_sections) >= eff_max_secs:
                 seen_topics: dict[str, int] = {}
                 for sec in tc.fetched_sections:
                     seen_topics[sec.topic_id] = seen_topics.get(sec.topic_id, 0) + 1
@@ -424,13 +437,13 @@ def create_clinical_agent(
                     idx for idx in range(len(tc.fetched_sections) - 1, -1, -1)
                     if seen_topics.get(tc.fetched_sections[idx].topic_id, 0) > 1
                 ]
-                for idx in removable_idxs[: min(2, len(pool.sections))]:
+                for idx in removable_idxs[: min(eff_max_gaps, len(pool.sections))]:
                     dropped_tid = tc.fetched_sections[idx].topic_id
                     if seen_topics.get(dropped_tid, 0) > 1:
                         tc.fetched_sections.pop(idx)
                         seen_topics[dropped_tid] -= 1
-            eff_rem_secs = max(0, max_synthesis_sections - len(tc.fetched_sections))
-            eff_rem_tbls = max(0, max_synthesis_tables - len(tc.fetched_graphics))
+            eff_rem_secs = max(0, eff_max_secs - len(tc.fetched_sections))
+            eff_rem_tbls = max(0, eff_max_tbls - len(tc.fetched_graphics))
             for s in pool.sections:
                 if len(added_secs) >= eff_rem_secs:
                     break
@@ -468,14 +481,21 @@ def create_clinical_agent(
             }
 
         telemetry = dict(state.get("telemetry") or {})
-        plan_intent = str((telemetry.get("plan") or {}).get("intent") or "general").lower()
-        eff_max_chars = 72_000 if (plan_intent == "ddx" and max_evidence_chars == 56_000) else max_evidence_chars
+        plan_dict = telemetry.get("plan") or {}
+        plan_intent = str(plan_dict.get("intent") or "general").lower()
+        plan_q_count = len(plan_dict.get("queries") or [])
+        eff_max_secs, eff_max_tbls, _ = synthesis_caps_for_plan(
+            plan_intent, plan_q_count, max_synthesis_sections, max_synthesis_tables
+        )
+        eff_max_chars = max_evidence_chars_for_plan(plan_intent, plan_q_count, max_evidence_chars)
+        eff_max_sec_chars = max_section_chars_for_intent(plan_intent)
         capped_secs, capped_tbls, budget_stats = pack_evidence_budget(
             tc.fetched_sections,
             tc.fetched_graphics,
             max_total_chars=eff_max_chars,
-            max_sections=max_synthesis_sections,
-            max_tables=max_synthesis_tables,
+            max_section_chars=eff_max_sec_chars,
+            max_sections=eff_max_secs,
+            max_tables=eff_max_tbls,
         )
         synth_tc = tc.model_copy(
             update={"fetched_sections": capped_secs, "fetched_graphics": capped_tbls}

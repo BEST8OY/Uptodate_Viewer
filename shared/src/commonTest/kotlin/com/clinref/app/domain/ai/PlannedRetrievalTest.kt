@@ -159,8 +159,15 @@ class PlannedRetrievalTest {
         assertTrue(outS.isNotEmpty())
         assertEquals(1, outT.size)
         assertTrue(outS[0].contentSnippet.endsWith("[... truncated for evidence budget ...]"))
-        assertEquals(72_000, PlannedRetrieval.maxEvidenceCharsForIntent("ddx", 56_000))
-        assertEquals(56_000, PlannedRetrieval.maxEvidenceCharsForIntent("dosing", 56_000))
+        assertEquals(96_000, PlannedRetrieval.maxEvidenceCharsForIntent("ddx", 56_000))
+        assertEquals(96_000, PlannedRetrieval.maxEvidenceCharsForIntent("treatment", 56_000, queryCount = 4))
+        assertEquals(72_000, PlannedRetrieval.maxEvidenceCharsForIntent("interaction", 56_000, queryCount = 2))
+        assertEquals(56_000, PlannedRetrieval.maxEvidenceCharsForIntent("diagnosis", 56_000, queryCount = 1))
+        assertEquals(24_000, PlannedRetrieval.maxSectionCharsForIntent("interaction"))
+        assertEquals(12_000, PlannedRetrieval.maxSectionCharsForIntent("diagnosis"))
+        assertEquals(Triple(16, 8, 3), PlannedRetrieval.synthesisCapsForPlan("ddx", queryCount = 2))
+        assertEquals(Triple(16, 8, 3), PlannedRetrieval.synthesisCapsForPlan("interaction", queryCount = 4))
+        assertEquals(Triple(12, 6, 2), PlannedRetrieval.synthesisCapsForPlan("dosing", queryCount = 2))
     }
 
     @Test

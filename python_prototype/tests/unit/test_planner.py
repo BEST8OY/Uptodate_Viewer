@@ -211,6 +211,24 @@ class TestEvidenceBudgetAndResilience:
         assert len(out_t) == 1
         assert out_s[0].content_snippet.endswith("[... truncated for evidence budget ...]")
 
+    def test_dynamic_caps_for_drug_and_complex_plans(self):
+        from clinref.agent.planner import (
+            max_evidence_chars_for_plan,
+            max_section_chars_for_intent,
+            synthesis_caps_for_plan,
+        )
+
+        assert max_evidence_chars_for_plan("ddx", 2) == 96_000
+        assert max_evidence_chars_for_plan("treatment", 4) == 96_000
+        assert max_evidence_chars_for_plan("interaction", 2) == 72_000
+        assert max_evidence_chars_for_plan("diagnosis", 1) == 56_000
+        assert max_evidence_chars_for_plan("ddx", 5, configured_max_chars=40_000) == 40_000
+        assert max_section_chars_for_intent("interaction") == 24_000
+        assert max_section_chars_for_intent("diagnosis") == 12_000
+        assert synthesis_caps_for_plan("ddx", 2) == (16, 8, 3)
+        assert synthesis_caps_for_plan("interaction", 4) == (16, 8, 3)
+        assert synthesis_caps_for_plan("dosing", 2) == (12, 6, 2)
+
     def test_invoke_llm_resilient_retries_transient_only(self):
         calls = {"n": 0}
 

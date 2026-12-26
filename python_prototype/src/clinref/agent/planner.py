@@ -39,6 +39,57 @@ VALID_INTENTS = frozenset({
 SUBSUMED_MARKER = "(Content included in section ["
 CODE_FENCE_RE = re.compile(r"(?is)```(?:json)?\s*([\s\S]*?)\s*```")
 
+DRUG_INTENTS = frozenset({"interaction", "dosing", "adverse_effect", "contraindication", "monitoring"})
+DEFAULT_MAX_EVIDENCE_CHARS = 56_000
+DRUG_MAX_EVIDENCE_CHARS = 72_000
+COMPLEX_MAX_EVIDENCE_CHARS = 96_000
+DEFAULT_MAX_SECTION_CHARS = 12_000
+DRUG_MAX_SECTION_CHARS = 24_000
+DEFAULT_MAX_TABLE_CHARS = 10_000
+DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
+COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
+DEFAULT_MAX_SYNTHESIS_TABLES = 6
+COMPLEX_MAX_SYNTHESIS_TABLES = 8
+DEFAULT_MAX_GAPS = 2
+COMPLEX_MAX_GAPS = 3
+
+
+def is_complex_query(intent: str, query_count: int) -> bool:
+    return (intent or "").strip().lower() == "ddx" or query_count >= 4
+
+
+def max_evidence_chars_for_plan(
+    intent: str,
+    query_count: int = 1,
+    configured_max_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
+) -> int:
+    if configured_max_chars != DEFAULT_MAX_EVIDENCE_CHARS:
+        return configured_max_chars
+    low = (intent or "").strip().lower()
+    if is_complex_query(low, query_count):
+        return COMPLEX_MAX_EVIDENCE_CHARS
+    if low in DRUG_INTENTS:
+        return DRUG_MAX_EVIDENCE_CHARS
+    return configured_max_chars
+
+
+def max_section_chars_for_intent(intent: str) -> int:
+    return DRUG_MAX_SECTION_CHARS if (intent or "").strip().lower() in DRUG_INTENTS else DEFAULT_MAX_SECTION_CHARS
+
+
+def synthesis_caps_for_plan(
+    intent: str,
+    query_count: int = 1,
+    configured_max_sections: int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+    configured_max_tables: int = DEFAULT_MAX_SYNTHESIS_TABLES,
+) -> tuple[int, int, int]:
+    """Return `(max_sections, max_tables, max_gaps)` scaled for complex DDx / multi-query plans."""
+    if is_complex_query(intent, query_count):
+        secs = COMPLEX_MAX_SYNTHESIS_SECTIONS if configured_max_sections == DEFAULT_MAX_SYNTHESIS_SECTIONS else configured_max_sections
+        tbls = COMPLEX_MAX_SYNTHESIS_TABLES if configured_max_tables == DEFAULT_MAX_SYNTHESIS_TABLES else configured_max_tables
+        return secs, tbls, COMPLEX_MAX_GAPS
+    return configured_max_sections, configured_max_tables, DEFAULT_MAX_GAPS
+
 
 @dataclass(frozen=True)
 class PlannedQuery:
@@ -116,10 +167,10 @@ Schema:
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (max 12; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
-2. Rank `keep_tables` most-relevant first (max 6; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
+1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
+2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
 3. Ensure diverse coverage across ALL clinical facets and major differential categories (infection, autoimmune/inflammatory, neoplastic, drug-induced, etc. when DDx).
-4. Emit `gap_queries` (0 to 2 items MAX) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
 5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
 
 

@@ -121,8 +121,14 @@ class ClinicalOrchestrator(
                 "filtered=(handouts:${pool.filteredHandouts}, drugs:${pool.filteredDrugs})"
         )
 
-        val pickedSections = ArrayList<PlannedCandidateSection>(maxSynthesisSections)
-        val pickedTables = ArrayList<PlannedCandidateTable>(maxSynthesisTables)
+        val (effMaxSections, effMaxTables, effMaxGaps) = PlannedRetrieval.synthesisCapsForPlan(
+            intent = plan.intent,
+            queryCount = plan.queries.size,
+            configuredMaxSections = maxSynthesisSections,
+            configuredMaxTables = maxSynthesisTables
+        )
+        val pickedSections = ArrayList<PlannedCandidateSection>(effMaxSections)
+        val pickedTables = ArrayList<PlannedCandidateTable>(effMaxTables)
         val seenSecPairs = HashSet<Pair<String, String>>()
         val seenGids = HashSet<String>()
 
@@ -150,8 +156,8 @@ class ClinicalOrchestrator(
             (pool.mode != "hybrid" || (pq0?.maxTopicSim ?: 0f) >= 0.80f)
 
         if (fastPath) {
-            pool.sections.take(minOf(8, maxSynthesisSections)).forEach(::addSection)
-            pool.tables.take(minOf(4, maxSynthesisTables)).forEach(::addTable)
+            pool.sections.take(minOf(8, effMaxSections)).forEach(::addSection)
+            pool.tables.take(minOf(4, effMaxTables)).forEach(::addTable)
             Log.i(TAG, "[planned] fast-path skipped selector -> ${pickedSections.size}s/${pickedTables.size}t")
         } else if (pool.sections.isNotEmpty() || pool.tables.isNotEmpty()) {
             // 3. Listwise Selector (opaque keys S1..Sn / T1..Tm)
@@ -184,13 +190,13 @@ class ClinicalOrchestrator(
                 raw = selReply.textContent(),
                 validSectionKeys = secByKey.keys,
                 validTableKeys = tblByKey.keys,
-                maxSections = maxSynthesisSections,
-                maxTables = maxSynthesisTables,
-                maxGaps = 2
+                maxSections = effMaxSections,
+                maxTables = effMaxTables,
+                maxGaps = effMaxGaps
             )
             if (!decision.rawOk || (decision.keepSections.isEmpty() && decision.keepTables.isEmpty())) {
-                pool.sections.take(maxSynthesisSections).forEach(::addSection)
-                pool.tables.take(maxSynthesisTables).forEach(::addTable)
+                pool.sections.take(effMaxSections).forEach(::addSection)
+                pool.tables.take(effMaxTables).forEach(::addTable)
                 Log.w(TAG, "[planned] selector fallback -> ${pickedSections.size}s/${pickedTables.size}t")
             } else {
                 decision.keepSections.mapNotNull { secByKey[it] }.forEach(::addSection)
@@ -204,11 +210,11 @@ class ClinicalOrchestrator(
                 val gapPool = runFanOut(decision.gapQueries, plan.intent, plan.needCalculator, maxSecs = 8, maxTbls = 4)
                 streamingManager.onToolCallCompleted("searchTopics", "", callId = "plan-gap", turnId = turnId)
 
-                if (pickedSections.size >= maxSynthesisSections && gapPool.sections.isNotEmpty()) {
+                if (pickedSections.size >= effMaxSections && gapPool.sections.isNotEmpty()) {
                     val counts = HashMap<String, Int>()
                     pickedSections.forEach { counts[it.topicId] = (counts[it.topicId] ?: 0) + 1 }
                     var replaced = 0
-                    val maxReplace = minOf(2, gapPool.sections.size)
+                    val maxReplace = minOf(effMaxGaps, gapPool.sections.size)
                     for (idx in pickedSections.lastIndex downTo 0) {
                         if (replaced >= maxReplace) break
                         val tid = pickedSections[idx].topicId
@@ -221,11 +227,11 @@ class ClinicalOrchestrator(
                     }
                 }
                 for (gs in gapPool.sections) {
-                    if (pickedSections.size >= maxSynthesisSections) break
+                    if (pickedSections.size >= effMaxSections) break
                     addSection(gs)
                 }
                 for (gt in gapPool.tables) {
-                    if (pickedTables.size >= maxSynthesisTables) break
+                    if (pickedTables.size >= effMaxTables) break
                     addTable(gt)
                 }
             }
@@ -239,20 +245,22 @@ class ClinicalOrchestrator(
             return ExecutionResult(abstention, emptyList(), emptyList(), usage)
         }
 
-        // 5. Hard Stage 2 Evidence Budget (56 KB default, 72 KB for ddx)
+        // 5. Hard Stage 2 Evidence Budget (56 KB default, 72 KB drug intents, 96 KB ddx / >=4 queries)
         val rawSections = pickedSections.map { s ->
             FetchedSection(s.topicId, s.sectionId, s.topicTitle, s.heading, s.fullMarkdown, s.score.toDouble())
         }
         val rawGraphics = pickedTables.map { t ->
             FetchedGraphic(AiJsonUtils.cleanGraphicId(t.graphicId), t.title, t.parentTopicId, "", t.fullMarkdown, t.score.toDouble())
         }
-        val effMaxChars = PlannedRetrieval.maxEvidenceCharsForIntent(plan.intent, maxEvidenceChars)
+        val effMaxChars = PlannedRetrieval.maxEvidenceCharsForIntent(plan.intent, maxEvidenceChars, plan.queries.size)
+        val effMaxSecChars = PlannedRetrieval.maxSectionCharsForIntent(plan.intent)
         val (cappedSecs, cappedTbls, budgetStats) = PlannedRetrieval.packEvidenceBudget(
             sections = rawSections,
             graphics = rawGraphics,
             maxTotalChars = effMaxChars,
-            maxSections = maxSynthesisSections,
-            maxTables = maxSynthesisTables
+            maxSectionChars = effMaxSecChars,
+            maxSections = effMaxSections,
+            maxTables = effMaxTables
         )
         Log.i(TAG, "[planned] budget ${budgetStats.sectionsOut}/${budgetStats.sectionsIn}s ${budgetStats.tablesOut}/${budgetStats.tablesIn}t ${budgetStats.totalChars} chars")
 
