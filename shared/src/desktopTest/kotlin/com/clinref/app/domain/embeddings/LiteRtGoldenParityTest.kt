@@ -90,39 +90,23 @@ class LiteRtGoldenParityTest {
                     "mean_cosine=${"%.5f".format(meanCosine)}"
             )
 
-            // Also verify direct parity against real Kaggle PyTorch float32 intent_prototypes inside clinref_embeddings.db
+            // Verify the rebuilt local index opens cleanly without the retired intent_prototypes table.
             val fullDb = findRepoFile("clinref_embeddings.db") ?: findRepoFile("clinref_embeddings_full.db")
             if (fullDb != null) {
                 val conn = androidx.sqlite.driver.bundled.BundledSQLiteDriver().open(fullDb.absolutePath)
                 try {
-                    val stmt = conn.prepare("SELECT intent_id, prompt_text, dim, scale, vector FROM intent_prototypes ORDER BY intent_id")
+                    val topicStmt = conn.prepare("SELECT COUNT(*) FROM topic_embeddings")
+                    val docStmt = conn.prepare("SELECT COUNT(*) FROM doc_embeddings")
                     try {
-                        var minProtoCos = 1f
-                        var sumProtoCos = 0f
-                        var protoCount = 0
-                        while (stmt.step()) {
-                            val id = stmt.getText(0)
-                            val promptText = stmt.getText(1)
-                            val dim = stmt.getLong(2).toInt()
-                            val scale = stmt.getDouble(3).toFloat()
-                            val blob = stmt.getBlob(4)
-                            val vec = assertNotNull(embedder.embedQuery(promptText, task = EmbeddingTask.CLASSIFICATION, outputDim = dim))
-                            val cos = VectorMath.cosineInt8(vec, blob, 0, dim, scale)
-                            if (cos < minProtoCos) minProtoCos = cos
-                            sumProtoCos += cos
-                            protoCount++
-                            println("[LiteRtGoldenParityTest] proto=$id cosine=${"%.5f".format(cos)} (vs PyTorch fp32 index)")
-                            // Verified quantized .litertlm vs PyTorch fp32 floor is 0.95790 ('management').
-                            assertTrue(cos >= 0.955f, "PyTorch index proto parity failure on '$id': cosine=$cos < 0.955")
-                        }
-                        val meanProtoCos = sumProtoCos / protoCount
-                        assertTrue(meanProtoCos >= 0.97f, "Mean PyTorch index proto parity below 0.97: $meanProtoCos")
+                        assertTrue(topicStmt.step() && topicStmt.getLong(0) > 0L, "Expected non-empty topic_embeddings")
+                        assertTrue(docStmt.step() && docStmt.getLong(0) > 0L, "Expected non-empty doc_embeddings")
                         println(
-                            "[LiteRtGoldenParityTest] PASS PyTorch index intent_prototypes " +
-                                "min_cosine=${"%.5f".format(minProtoCos)} mean_cosine=${"%.5f".format(meanProtoCos)}"
+                            "[LiteRtGoldenParityTest] PASS local index counts " +
+                                "topics=${topicStmt.getLong(0)} docs=${docStmt.getLong(0)}"
                         )
                     } finally {
-                        stmt.close()
+                        topicStmt.close()
+                        docStmt.close()
                     }
                 } finally {
                     conn.close()

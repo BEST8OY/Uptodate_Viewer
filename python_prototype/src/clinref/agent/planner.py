@@ -134,22 +134,21 @@ Do NOT answer the medical question. Return STRICT JSON ONLY (no prose, no markdo
 Schema:
 {
   "intent": "ddx|diagnosis|workup|treatment|dosing|interaction|adverse_effect|contraindication|monitoring|calculator|general",
-  "facets": ["2-6 concise clinical facets covering patient risk factors, exposures, organ findings, constraints, and exclusions"],
+  "facets": ["2-6 concise clinical facets covering key findings, risk factors, life stage, constraints, and must-not-miss exclusions"],
   "queries": [
     {"q": "2-5 canonical UpToDate English keywords", "scope": "medical|drug|both", "want_tables": true}
   ],
-  "need_drug_monographs": false,
   "need_calculator": false
 }
 
 Rules:
-1. Expand abbreviations, lay wording, non-English queries, and patient context into canonical English UpToDate medical keywords (strip ages, sex, filler words like "pt", "yo", "ddx", "what is", "please").
-2. Emit 1 to 5 targeted subqueries — NEVER combine unrelated entities or paste the whole vignette into one query:
-   - Single-entity drug/disease/score question: emit 1 focused query (e.g., {"q": "apixaban atrial fibrillation dosing", "scope": "both", "want_tables": true}).
-   - Drug-drug interaction or multi-drug question: emit one query per drug with scope="drug".
-   - DDx / multi-organ / immunocompromised vignette: emit 4-5 distinct queries covering the major etiologic & organ buckets (e.g., opportunistic infections for immunosuppressed hosts, organ-specific mass/nodule/lesion DDx, underlying primary condition/vasculitis, malignancy/mimics, specific classic high-risk pathogens when clearly implied).
-3. Use scope="medical" for DDx, diagnosis, workup, disease management, and guidelines so drug monographs never crowd out clinical topics. Use scope="drug" for Lexidrug dosing, renal/hepatic cutoffs, boxed warnings, and drug interactions. Use scope="both" when unsure.
-4. Set need_calculator=true only if the inquiry asks for a clinical scoring tool or calculator criteria.
+1. Normalize abbreviations, lay wording, typos, and non-English queries into canonical English UpToDate keywords. Strip filler words ("pt", "yo", "ddx", "please", "what is") and irrelevant exact ages/sex—KEEP qualifiers that change topics or guidelines (e.g., neonate, pediatric, adolescent, pregnant, postpartum, lactation, elderly, immunocompromised, renal/hepatic impairment).
+2. Emit 1 to 5 targeted subqueries—NEVER combine unrelated entities or paste a full vignette into one query:
+   - Single-entity disease, drug, or score question: 1 focused query.
+   - Drug-drug interaction or multi-drug question: 1 query per drug with scope="drug".
+   - Broad DDx, multi-system, or complex management vignette: 3-5 distinct queries covering the primary presentation, key organ/etiologic buckets, relevant population context, and classic must-not-miss mimics or urgent exclusions.
+3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for Lexidrug dosing, renal/hepatic adjustments, boxed warnings, contraindications, and interactions. Use scope="both" when unsure.
+4. Set need_calculator=true only when the inquiry asks for a clinical scoring tool, risk calculator, or severity score.
 5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
 6. Output valid JSON only."""
 
@@ -167,10 +166,10 @@ Schema:
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
-2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
-3. Ensure diverse coverage across ALL clinical facets and major differential categories (infection, autoimmune/inflammatory, neoplastic, drug-induced, etc. when DDx).
-4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, dosing/adjustments, and `PRACTICE CHANGING UPDATE` / `WHAT'S NEW` items. Drop off-topic or duplicate noise ruthlessly.
+2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
+3. Cover ALL clinical facets, including life-stage constraints, key differential categories (when DDx), and critical/must-not-miss exclusions implied by the presentation.
+4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
 5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
 
 
