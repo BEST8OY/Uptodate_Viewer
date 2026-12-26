@@ -28,9 +28,13 @@ Whenever `clinref_fts5.db` is updated, rebuild the optional offline vector index
    Confirm `index_check.ok == true`, `errors == []`, `golden_parity.min_cosine >= 0.97`, and matching SHA-256 against the Kaggle manifest.
    *(Note: if passing `--prev-index` from an older pre-cleanup DB that still has `doc_id`, `load_previous_index` reads only `(kind, entity_id, section_id, chunk_idx, content_hash, dim, scale, vector)` so it remains forward-compatible automatically!)*
 4. **Install locally / on device:**
-   - Place the verified file at **`clinref_embeddings.db`** in the app's database directory (alongside `clinref_fts5.db` and `unidex.en.sqlite`).
-   - Place the LiteRT-LM bundle at `models/embeddinggemma-2-text-270m.litertlm` (Desktop) or `<filesDir>/models/embeddinggemma-2-text-270m.litertlm` (Android).
-   - Open **AI Settings → Offline Semantic Index → Refresh** to verify status (`Full` / `Sections` / `Core`) and row counts.
+   - **Desktop:** place the verified file at **`clinref_embeddings.db`** in the app's database directory (alongside `clinref_fts5.db` and `unidex.en.sqlite`), and the LiteRT-LM bundle at `models/embeddinggemma-2-text-270m.litertlm`.
+   - **Android:** place everything in the app's database folder — defaults to **`/storage/emulated/0/UpToDateDB/`** (`/sdcard/UpToDateDB/`):
+     - `clinref_embeddings.db`
+     - `clinref_fts5.db` — must match the FTS baseline the embedding index was built from (current schema-v1 build: **500,933** `fts_docs` rows, 1,203,920,896 bytes). If it differs, `EmbeddingDao` reports `FTS doc count mismatch` and marks the pack stale, disabling semantic retrieval.
+     - `embeddinggemma-2-text-270m.litertlm` — either directly in `<dbDir>/` or `<dbDir>/models/`. (`<filesDir>/models/...` is also checked, but it is app-private and not accessible via normal file management; requires an APK built from `bfcbfaa` or later for the `<dbDir>` fallbacks.)
+   - **Force-stop and relaunch** after adding the `.litertlm` bundle; the Koin `QueryEmbedder` singleton is created on first use, and the Settings **Refresh** button only re-inspects `clinref_embeddings.db`.
+   - Open **AI Settings → Offline Semantic Index → Refresh** to verify status (`Full` / `Sections` / `Core`), row counts, and that no red stale/error line is shown.
    - Note: `EmbeddingDao` derives `effectiveTier` directly from actual row counts and fails open cleanly to Milestone 1 lexical search whenever missing or stale (`fts_doc_count` mismatch).
 5. **Re-run calibration if model or prefix changes:**
    ```bash

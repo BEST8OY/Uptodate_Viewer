@@ -1,7 +1,7 @@
 """Clinical reasoning token hygiene sanitizer — mirrors Kotlin ReasoningTokenSanitizer.kt."""
 
 import re
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 REASONING_TAG_PATTERN = re.compile(
     r"(?is)<(thought|think|reasoning|thinking)(?:\s+[^>]*)?>([\s\S]*?)(?:</\1>|$)"
@@ -36,6 +36,36 @@ def strip_reasoning(raw_text: str) -> str:
     if not raw_text:
         return ""
     return REASONING_TAG_PATTERN.sub("", raw_text).strip()
+
+
+def content_to_text(content: Any) -> str:
+    """Normalize LangChain message content (str or content blocks) to plain text.
+
+    Some providers (e.g. ChatGoogleGenerativeAI with Gemini 3+/4+) return a list of
+    content blocks such as ``{"type": "text", "text": "...", "extras": {...}}`` so
+    thought signatures can be preserved. Extract only human-visible text.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                if block.get("type") in ("thinking", "reasoning"):
+                    continue
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            else:
+                text = getattr(block, "text", None)
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    if content is None:
+        return ""
+    return str(content)
 
 
 def extract_reasoning(raw_text: str) -> str:

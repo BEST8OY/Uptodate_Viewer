@@ -36,6 +36,27 @@ KIND_TABLE = 2
 KIND_CALC = 3
 # KIND_UI_MEDIA = 4 is intentionally absent — strictly UI-only.
 
+# Pure UpToDate DB metadata constants (zero English user-query regexes).
+PATIENT_HANDOUT_SUBTYPES = frozenset({
+    "medical_basics",
+    "medical_patient",
+    "drug_patient",
+    "calc_patient",
+})
+DRUG_SUBTYPES = frozenset({
+    "drug_general",
+    "drug_pediatric",
+    "drug_international",
+    "drug_patient",
+})
+def _subtype_allowed(subtype: str, scope: str, *, allow_handouts: bool = False) -> bool:
+    sub = (subtype or "").strip().lower()
+    if not allow_handouts and sub in PATIENT_HANDOUT_SUBTYPES:
+        return False
+    if scope == "medical" and sub in DRUG_SUBTYPES:
+        return False
+    return True
+
 
 @dataclass(frozen=True)
 class HybridFusionConfig:
@@ -70,6 +91,49 @@ class VectorHit:
     title: str = ""
     heading: str = ""
     kind: int = 0
+    subtype: str = ""
+
+
+@dataclass
+class PlannedCandidateSection:
+    key: str
+    topic_id: str
+    topic_title: str
+    topic_subtype: str
+    section_id: str
+    heading: str
+    excerpt: str
+    score: float
+    query_origin: str
+    full_markdown: str = ""
+    raw_obj: Any = None
+    res_json: str = ""
+    ok: bool = False
+
+
+@dataclass
+class PlannedCandidateTable:
+    key: str
+    graphic_id: str
+    title: str
+    parent_topic_id: str
+    excerpt: str
+    score: float
+    query_origin: str
+    from_m1: bool = False
+    full_markdown: str = ""
+    raw_obj: Any = None
+    res_json: str = ""
+    ok: bool = False
+
+
+@dataclass
+class PlannedCandidatePool:
+    sections: list[PlannedCandidateSection]
+    tables: list[PlannedCandidateTable]
+    topics: list[dict[str, Any]]
+    search_records: list[tuple[str, dict[str, Any], str]]
+    telemetry: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -491,12 +555,14 @@ class _LoadedMatrix:
         titles: list[str],
         headings: list[str],
         dim: int,
+        subtypes: Optional[list[str]] = None,
     ) -> None:
         self.matrix = matrix
         self.ids = ids
         self.titles = titles
         self.headings = headings
         self.dim = dim
+        self.subtypes = subtypes if subtypes is not None else [""] * len(ids)
 
 
 def _dequantize_rows(rows: Sequence[tuple], vec_idx: int, scale_idx: int, dim_idx: int) -> tuple[np.ndarray, int]:
@@ -566,15 +632,15 @@ class LocalHybridRetriever:
                 return
 
             topic_rows = conn.execute(
-                "SELECT topic_id, title, dim, scale, vector FROM topic_embeddings"
+                "SELECT topic_id, topic_subtype, title, dim, scale, vector FROM topic_embeddings"
             ).fetchall()
             table_rows = conn.execute(
-                "SELECT entity_id, topic_title, heading, dim, scale, vector "
+                "SELECT entity_id, topic_subtype, topic_title, heading, dim, scale, vector "
                 "FROM doc_embeddings WHERE kind = ?",
                 (KIND_TABLE,),
             ).fetchall()
             calc_rows = conn.execute(
-                "SELECT entity_id, topic_title, heading, dim, scale, vector "
+                "SELECT entity_id, topic_subtype, topic_title, heading, dim, scale, vector "
                 "FROM doc_embeddings WHERE kind = ?",
                 (KIND_CALC,),
             ).fetchall()
@@ -589,38 +655,42 @@ class LocalHybridRetriever:
                     "SELECT COUNT(*) FROM doc_embeddings WHERE kind = 4"
                 ).fetchone()[0]
             )
-            intent_rows = conn.execute(
-                "SELECT intent_id, label, dim, scale, vector FROM intent_prototypes"
-            ).fetchall()
+            intent_rows: list[tuple] = []
 
-            t_mat, t_dim = _dequantize_rows(topic_rows, 4, 3, 2)
-            tbl_mat, tbl_dim = _dequantize_rows(table_rows, 5, 4, 3)
-            c_mat, _ = _dequantize_rows(calc_rows, 5, 4, 3)
-            i_mat, _ = _dequantize_rows(intent_rows, 4, 3, 2)
+            t_mat, t_dim = _dequantize_rows(topic_rows, 5, 4, 3)
+            tbl_mat, tbl_dim = _dequantize_rows(table_rows, 6, 5, 4)
+            c_mat, _ = _dequantize_rows(calc_rows, 6, 5, 4)
+            i_mat = np.zeros((0, 0), dtype=np.float32)
 
             self._topics = _LoadedMatrix(
                 matrix=t_mat,
                 ids=[str(r[0]) for r in topic_rows],
-                titles=[str(r[1]) for r in topic_rows],
+                titles=[str(r[2]) for r in topic_rows],
                 headings=["" for _ in topic_rows],
                 dim=t_dim,
+                subtypes=[str(r[1] or "") for r in topic_rows],
             )
             self._topic_title_by_id: dict[str, str] = {
-                str(r[0]): str(r[1]) for r in topic_rows
+                str(r[0]): str(r[2]) for r in topic_rows
+            }
+            self._topic_subtype_by_id: dict[str, str] = {
+                str(r[0]): str(r[1] or "") for r in topic_rows
             }
             self._tables = _LoadedMatrix(
                 matrix=tbl_mat,
                 ids=[str(r[0]) for r in table_rows],
-                titles=[str(r[1]) for r in table_rows],
-                headings=[str(r[2]) for r in table_rows],
+                titles=[str(r[2]) for r in table_rows],
+                headings=[str(r[3]) for r in table_rows],
                 dim=tbl_dim,
+                subtypes=[str(r[1] or "") for r in table_rows],
             )
             self._calcs = _LoadedMatrix(
                 matrix=c_mat,
                 ids=[str(r[0]) for r in calc_rows],
-                titles=[str(r[1]) for r in calc_rows],
-                headings=[str(r[2]) for r in calc_rows],
-                dim=int(calc_rows[0][3]) if calc_rows else 0,
+                titles=[str(r[2]) for r in calc_rows],
+                headings=[str(r[3]) for r in calc_rows],
+                dim=int(calc_rows[0][4]) if calc_rows else 0,
+                subtypes=[str(r[1] or "") for r in calc_rows],
             )
             self._intents = _LoadedMatrix(
                 matrix=i_mat,
@@ -685,6 +755,10 @@ class LocalHybridRetriever:
         query_vec: np.ndarray,
         limit: int,
         kind: int,
+        *,
+        scope: str = "both",
+        filter_subtypes: bool = False,
+        boost_drug: bool = False,
     ) -> list[VectorHit]:
         if loaded is None or loaded.matrix.shape[0] == 0:
             return []
@@ -694,8 +768,13 @@ class LocalHybridRetriever:
         sims = loaded.matrix @ q
         best: dict[str, tuple[float, int]] = {}
         for idx in range(sims.shape[0]):
+            sub = loaded.subtypes[idx] if idx < len(loaded.subtypes) else ""
+            if filter_subtypes and not _subtype_allowed(sub, scope):
+                continue
             eid = loaded.ids[idx]
             score = float(sims[idx])
+            if boost_drug and sub in DRUG_SUBTYPES and sub not in PATIENT_HANDOUT_SUBTYPES:
+                score += 0.05
             prev = best.get(eid)
             if prev is None or score > prev[0]:
                 best[eid] = (score, idx)
@@ -708,6 +787,7 @@ class LocalHybridRetriever:
                 title=loaded.titles[idx],
                 heading=loaded.headings[idx],
                 kind=kind,
+                subtype=loaded.subtypes[idx] if idx < len(loaded.subtypes) else "",
             )
             for eid, (score, idx) in top
         ]
@@ -717,6 +797,10 @@ class LocalHybridRetriever:
         topic_ids: Sequence[str],
         query_vec: np.ndarray,
         limit: int = 24,
+        *,
+        intent: str = "general",
+        scope: str = "both",
+        filter_subtypes: bool = False,
     ) -> list[VectorHit]:
         if not self._conn or not topic_ids:
             return []
@@ -725,24 +809,28 @@ class LocalHybridRetriever:
             return []
         placeholders = ",".join("?" for _ in clean_ids)
         rows = self._conn.execute(
-            f"SELECT entity_id, section_id, topic_title, heading, dim, scale, vector "
+            f"SELECT entity_id, section_id, topic_subtype, topic_title, heading, dim, scale, vector "
             f"FROM doc_embeddings WHERE kind = ? AND entity_id IN ({placeholders})",
             [KIND_SECTION, *clean_ids],
         ).fetchall()
         if not rows:
             return []
-        dim = int(rows[0][4])
+        dim = int(rows[0][5])
         q = embeddings.truncate_mrl(query_vec, dim)[0] if query_vec.shape[0] > dim else query_vec
         mat = np.empty((len(rows), dim), dtype=np.float32)
         for i, row in enumerate(rows):
-            mat[i] = embeddings.dequantize_int8(row[6], float(row[5]), dim)
+            mat[i] = embeddings.dequantize_int8(row[7], float(row[6]), dim)
         mat = embeddings.normalize_matrix(mat)
         sims = mat @ q
 
         best: dict[tuple[str, str], tuple[float, int]] = {}
         for idx in range(len(rows)):
+            sub = str(rows[idx][2] or "")
+            if filter_subtypes and not _subtype_allowed(sub, scope):
+                continue
             eid = str(rows[idx][0])
             sid = str(rows[idx][1] or "")
+            heading = str(rows[idx][4])
             key = (eid, sid)
             score = float(sims[idx])
             prev = best.get(key)
@@ -755,9 +843,10 @@ class LocalHybridRetriever:
                 score=score,
                 topic_id=eid,
                 section_id=sid or None,
-                title=str(rows[idx][2]) or self._topic_title_by_id.get(eid, ""),
-                heading=str(rows[idx][3]),
+                title=str(rows[idx][3]) or self._topic_title_by_id.get(eid, ""),
+                heading=str(rows[idx][4]),
                 kind=KIND_SECTION,
+                subtype=str(rows[idx][2] or ""),
             )
             for (eid, sid), (score, idx) in top
         ]
@@ -861,6 +950,335 @@ class LocalHybridRetriever:
             top_tables=sem_tables,
             intents=intents,
             triage=triage,
+        )
+
+    def search_hybrid_batch(
+        self,
+        queries: Sequence[Any],
+        db: Any = None,
+        *,
+        intent: str = "general",
+        need_calculator: bool = False,
+        max_candidate_sections: int = 36,
+        max_candidate_tables: int = 16,
+        max_sections_per_topic: int = 2,
+        excerpt_chars: int = 260,
+        tools_mod: Any = None,
+    ) -> PlannedCandidatePool:
+        """Execute decomposed subqueries via subtype-aware hybrid retrieval & facet-balanced merge.
+
+        Unlike single-vignette `prefetch()`, nothing enters `TurnContext.fetched_sections` or
+        `TurnContext.fetched_graphics` here — candidates are materialized with previews for the
+        listwise selector and only promoted when selected.
+        """
+        if not self.is_ready:
+            raise RuntimeError(self.disabled_reason or "LocalHybridRetriever is not ready")
+        if tools_mod is None:
+            import clinref.data.tools as tools_mod  # type: ignore[no-redef]
+        active_db = db or tools_mod._db
+        if active_db is None:
+            raise RuntimeError("ClinRefDatabase is required for search_hybrid_batch")
+
+        t_total = time.perf_counter()
+        normalized_queries = _normalize_planned_queries(queries)
+        if not normalized_queries:
+            return PlannedCandidatePool(sections=[], tables=[], topics=[], search_records=[], telemetry={"total_ms": 0.0})
+
+        embed_ms = 0.0
+        lex_ms = 0.0
+        rank_ms = 0.0
+        filtered_handouts = 0
+        filtered_drugs = 0
+
+        topic_dim = self._topics.dim if self._topics else 256
+        q_vecs: list[np.ndarray] = []
+        per_q_sections: list[list[tuple[str, VectorHit]]] = []
+        per_q_tables: list[list[tuple[str, VectorHit, bool]]] = []
+        m1_table_meta: dict[str, dict[str, Any]] = {}
+        topic_records: list[dict[str, Any]] = []
+        seen_topic_ids: set[str] = set()
+        search_records: list[tuple[str, dict[str, Any], str]] = []
+        per_query_telemetry: list[dict[str, Any]] = []
+        calc_candidates: list[tuple[str, VectorHit]] = []
+
+        for q_text, scope, want_tables in normalized_queries:
+            q_vec, e_ms = self.embed_search_vector_768(q_text)
+            embed_ms += e_ms
+            q_vecs.append(q_vec)
+            q_topic = embeddings.truncate_mrl(q_vec, topic_dim)[0] if q_vec.shape[0] > topic_dim else q_vec
+
+            # Lexical FTS5 / unidex pool (fast on clean 2-5 word subqueries)
+            t_l = time.perf_counter()
+            if hasattr(active_db, "search_topics_detailed"):
+                detailed = active_db.search_topics_detailed(q_text, limit=30)
+                raw_lex = list(detailed.get("results") or [])
+                match_type = str(detailed.get("match_type") or ("exact" if raw_lex else "empty"))
+                m1_sections = list(detailed.get("matched_sections") or [])
+                m1_tables = list(detailed.get("matched_tables") or [])
+            else:
+                raw_lex = list(active_db.search_topics(q_text, limit=30) or [])
+                match_type = "exact" if raw_lex else "empty"
+                m1_sections = []
+                m1_tables = []
+            lex_ms += (time.perf_counter() - t_l) * 1000.0
+
+            # Filter lexical results by DB-grounded topic_subtype.
+            lex_filtered: list[dict[str, Any]] = []
+            for item in raw_lex:
+                tid = str(item.get("id") or "").strip()
+                if not tid:
+                    continue
+                sub = self._topic_subtype_by_id.get(tid, "")
+                if sub in PATIENT_HANDOUT_SUBTYPES:
+                    filtered_handouts += 1
+                    continue
+                if scope == "medical" and sub in DRUG_SUBTYPES:
+                    filtered_drugs += 1
+                    continue
+                lex_filtered.append(item)
+
+            # Semantic recall with subtype gating (never lets patient handouts or unwanted drug monographs in).
+            t_r = time.perf_counter()
+            sem_topics = self._search_matrix_maxpool(
+                self._topics,
+                q_topic,
+                limit=60,
+                kind=0,
+                scope=scope,
+                filter_subtypes=True,
+                boost_drug=(scope == "drug"),
+            )
+            sem_calcs = (
+                self._search_matrix_maxpool(
+                    self._calcs,
+                    q_vec,
+                    limit=6,
+                    kind=KIND_CALC,
+                    scope=scope,
+                    filter_subtypes=True,
+                )
+                if (need_calculator or scope != "drug")
+                else []
+            )
+            sem_tables = (
+                self._search_matrix_maxpool(
+                    self._tables,
+                    q_vec,
+                    limit=12,
+                    kind=KIND_TABLE,
+                    scope=scope,
+                    filter_subtypes=True,
+                )
+                if (want_tables or intent == "ddx")
+                else []
+            )
+
+            tier1 = fuse_topics(
+                lexical=lex_filtered,
+                semantic_topics=sem_topics,
+                match_type=match_type,
+                semantic_calcs=sem_calcs if need_calculator else (),
+                config=self.config,
+            )
+            shortlist = tier1.ranked_ids[:20]
+            sec_hits = (
+                self._search_sections_for_topics(
+                    shortlist,
+                    q_topic,
+                    limit=24,
+                    intent=intent,
+                    scope=scope,
+                    filter_subtypes=True,
+                )
+                if self.status and self.status.has_tier2_sections and shortlist
+                else []
+            )
+            final_topic_ids = apply_tier2_section_boost(
+                tier1=tier1,
+                lexical=lex_filtered,
+                section_hits=sec_hits,
+                match_type=match_type,
+                config=self.config,
+            )
+            rank_ms += (time.perf_counter() - t_r) * 1000.0
+
+            # Merge direct M1 FTS5 matched sections (exact lexical hits outside top-20 shortlist).
+            merged_secs: list[VectorHit] = list(sec_hits)
+            seen_sec_keys = {(h.topic_id, h.section_id or "") for h in merged_secs}
+            for m_sec in m1_sections[:10]:
+                tid = str(m_sec.get("topicId") or m_sec.get("topic_id") or "").strip()
+                sid = str(m_sec.get("sectionId") or m_sec.get("section_id") or "").strip()
+                if not tid or not sid or (tid, sid) in seen_sec_keys:
+                    continue
+                sub = str(m_sec.get("topicSubtype") or self._topic_subtype_by_id.get(tid, ""))
+                if not _subtype_allowed(sub, scope):
+                    continue
+                heading = str(m_sec.get("heading") or "")
+                ttitle = str(m_sec.get("topicTitle") or m_sec.get("topic_title") or self._topic_title_by_id.get(tid, tid))
+                base_sc = tier1.scores_by_id.get(tid, 0.72)
+                merged_secs.append(
+                    VectorHit(
+                        id=f"{tid}#{sid}",
+                        score=min(0.95, base_sc),
+                        topic_id=tid,
+                        section_id=sid,
+                        title=ttitle,
+                        heading=heading,
+                        kind=KIND_SECTION,
+                        subtype=sub,
+                    )
+                )
+                seen_sec_keys.add((tid, sid))
+            merged_secs.sort(key=lambda h: (-h.score, h.id))
+            merged_secs = _collapse_subsumed_candidates(merged_secs)
+
+            # Optional calculator full-body candidate.
+            if need_calculator:
+                for chit in sem_calcs[:2]:
+                    if chit.score >= 0.76:
+                        calc_candidates.append((q_text, VectorHit(
+                            id=f"{chit.id}#FULL",
+                            score=chit.score + 0.05,
+                            topic_id=chit.id,
+                            section_id="FULL",
+                            title=chit.title,
+                            heading="Full Calculator",
+                            kind=KIND_CALC,
+                            subtype=chit.subtype,
+                        )))
+
+            # Collect M1 linked tables so we can score them against MAX across all subqueries.
+            q_tbl_hits: list[tuple[str, VectorHit, bool]] = []
+            for th in sem_tables:
+                q_tbl_hits.append((q_text, th, False))
+            if want_tables or intent == "ddx":
+                for mt in m1_tables[:8]:
+                    gid = str(mt.get("graphicId") or mt.get("graphic_id") or "").strip()
+                    if not gid:
+                        continue
+                    prev = m1_table_meta.get(gid)
+                    is_exact_tbl = match_type.lower() in _EXACT_MATCH_TYPES
+                    if prev is None:
+                        m1_table_meta[gid] = {
+                            "graphic_id": gid,
+                            "title": str(mt.get("title") or f"Table {gid}"),
+                            "parent_topic_id": str(mt.get("parentTopicId") or mt.get("parent_topic_id") or ""),
+                            "query_origin": q_text,
+                            "exact": is_exact_tbl,
+                        }
+                    elif is_exact_tbl:
+                        prev["exact"] = True
+
+            # Record compact search payload for TurnContext topic_titles/graphic_titles attribution.
+            top_items: list[dict[str, Any]] = []
+            lex_title_by_id = {str(r.get("id")): str(r.get("title") or "") for r in lex_filtered if r.get("id")}
+            for tid in final_topic_ids[:8]:
+                title = lex_title_by_id.get(tid) or self._topic_title_by_id.get(tid, "")
+                if not title and hasattr(active_db, "get_topic_title"):
+                    title = str(active_db.get_topic_title(tid) or "")
+                if title:
+                    rec = {"id": tid, "title": title, "type": tools_mod.infer_topic_type(title)}
+                    top_items.append(rec)
+                    if tid not in seen_topic_ids:
+                        seen_topic_ids.add(tid)
+                        topic_records.append(rec)
+            search_records.append((
+                q_text,
+                {
+                    "query": q_text,
+                    "results": top_items,
+                    "matchType": match_type,
+                    "matchedSections": m1_sections[:6],
+                    "matchedTables": m1_tables[:6],
+                },
+                json.dumps({"query": q_text, "results": top_items, "matchType": match_type}, ensure_ascii=False),
+            ))
+
+            per_q_sections.append([(q_text, h) for h in merged_secs])
+            per_q_tables.append(q_tbl_hits)
+            per_query_telemetry.append({
+                "q": q_text,
+                "scope": scope,
+                "match_type": match_type,
+                "embed_ms": round(e_ms, 1),
+                "max_topic_sim": round(tier1.max_semantic_sim, 4),
+                "top_topics": [f"{x['id']}:{x['title'][:45]}" for x in top_items[:3]],
+                "section_hits": len(merged_secs),
+                "m1_tables": len(m1_tables),
+            })
+
+        # Score every M1 table against MAX cosine across ALL decomposed subqueries!
+        m1_scores: dict[str, float] = {}
+        if m1_table_meta and q_vecs:
+            m1_ids = list(m1_table_meta.keys())
+            for q_vec in q_vecs:
+                sc_map = self.score_tables_by_id(m1_ids, q_vec)
+                for gid, sc in sc_map.items():
+                    if gid not in m1_scores or sc > m1_scores[gid]:
+                        m1_scores[gid] = sc
+        m1_tbl_candidates: list[tuple[str, VectorHit, bool]] = []
+        floor = 0.68
+        for gid, meta in m1_table_meta.items():
+            sc = m1_scores.get(gid, 0.0)
+            if meta["exact"] or sc >= floor:
+                m1_tbl_candidates.append((
+                    meta["query_origin"],
+                    VectorHit(
+                        id=gid,
+                        score=max(sc, 0.72 if meta["exact"] else sc),
+                        topic_id=meta["parent_topic_id"],
+                        title=meta["title"],
+                        heading=meta["title"],
+                        kind=KIND_TABLE,
+                    ),
+                    True,
+                ))
+        m1_tbl_candidates.sort(key=lambda item: (-item[1].score, item[1].id))
+
+        # Round-robin across subqueries for facet-balanced deduped section/table pools.
+        chosen_sec_hits = _round_robin_sections(
+            calc_candidates,
+            per_q_sections,
+            max_total=max_candidate_sections,
+            max_per_topic=max_sections_per_topic,
+        )
+        chosen_tbl_hits = _round_robin_tables(
+            m1_tbl_candidates,
+            per_q_tables,
+            max_total=max_candidate_tables,
+        )
+
+        t_f = time.perf_counter()
+        sections, tables = _materialize_candidates(
+            chosen_sec_hits,
+            chosen_tbl_hits,
+            tools_mod=tools_mod,
+            topic_title_by_id=self._topic_title_by_id,
+            topic_subtype_by_id=self._topic_subtype_by_id,
+            m1_parent_by_gid={gid: meta["parent_topic_id"] for gid, meta in m1_table_meta.items()},
+            excerpt_chars=excerpt_chars,
+        )
+        fetch_ms = (time.perf_counter() - t_f) * 1000.0
+        total_ms = (time.perf_counter() - t_total) * 1000.0
+
+        return PlannedCandidatePool(
+            sections=sections,
+            tables=tables,
+            topics=topic_records,
+            search_records=search_records,
+            telemetry={
+                "mode": "hybrid",
+                "embed_ms": round(embed_ms, 1),
+                "lex_ms": round(lex_ms, 1),
+                "rank_ms": round(rank_ms, 1),
+                "fetch_ms": round(fetch_ms, 1),
+                "total_ms": round(total_ms, 1),
+                "filtered_handouts": filtered_handouts,
+                "filtered_drugs": filtered_drugs,
+                "candidate_sections": len(sections),
+                "candidate_tables": len(tables),
+                "per_query": per_query_telemetry,
+            },
         )
 
     def prefetch(
@@ -1083,3 +1501,398 @@ class LocalHybridRetriever:
             except Exception:
                 pass
             self._embedder = None
+
+
+def _normalize_planned_queries(queries: Sequence[Any]) -> list[tuple[str, str, bool]]:
+    """Accept `PlannedQuery`, dict, or raw str; return `[(q, scope, want_tables)]`."""
+    out: list[tuple[str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in queries:
+        if isinstance(item, str):
+            q, scope, want_tables = item.strip(), "both", True
+        elif isinstance(item, Mapping):
+            q = str(item.get("q") or item.get("query") or "").strip()
+            scope = str(item.get("scope") or "both").strip().lower()
+            want_tables = bool(item.get("want_tables", item.get("wantTables", True)))
+        else:
+            q = str(getattr(item, "q", "") or "").strip()
+            scope = str(getattr(item, "scope", "both") or "both").strip().lower()
+            want_tables = bool(getattr(item, "want_tables", True))
+        if not q:
+            continue
+        if scope not in ("medical", "drug", "both"):
+            scope = "both"
+        key = (q.lower(), scope)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((q, scope, want_tables))
+    return out
+
+
+def _round_robin_sections(
+    priority_hits: Sequence[tuple[str, VectorHit]],
+    per_query_hits: Sequence[Sequence[tuple[str, VectorHit]]],
+    *,
+    max_total: int,
+    max_per_topic: int,
+) -> list[tuple[str, VectorHit]]:
+    """Merge section candidates round-robin across subqueries with per-topic cap & backfill."""
+    selected: list[tuple[str, VectorHit]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    count_by_topic: dict[str, int] = {}
+    deferred: list[tuple[str, VectorHit]] = []
+
+    def _try_add(q_origin: str, hit: VectorHit) -> bool:
+        if len(selected) >= max_total:
+            return False
+        sid = (hit.section_id or "").strip()
+        key = (hit.topic_id, sid)
+        if not hit.topic_id or not sid or key in seen_keys:
+            return False
+        used = count_by_topic.get(hit.topic_id, 0)
+        if used < max(1, max_per_topic):
+            selected.append((q_origin, hit))
+            seen_keys.add(key)
+            count_by_topic[hit.topic_id] = used + 1
+            return True
+        deferred.append((q_origin, hit))
+        return False
+
+    for q_origin, hit in priority_hits:
+        _try_add(q_origin, hit)
+
+    if per_query_hits:
+        max_len = max((len(lst) for lst in per_query_hits), default=0)
+        for depth in range(max_len):
+            if len(selected) >= max_total:
+                break
+            for lst in per_query_hits:
+                if len(selected) >= max_total:
+                    break
+                if depth < len(lst):
+                    _try_add(lst[depth][0], lst[depth][1])
+
+    if len(selected) < max_total and deferred:
+        for q_origin, hit in deferred:
+            if len(selected) >= max_total:
+                break
+            key = (hit.topic_id, (hit.section_id or "").strip())
+            if key not in seen_keys:
+                selected.append((q_origin, hit))
+                seen_keys.add(key)
+    return selected
+
+
+def _round_robin_tables(
+    priority_m1: Sequence[tuple[str, VectorHit, bool]],
+    per_query_tables: Sequence[Sequence[tuple[str, VectorHit, bool]]],
+    *,
+    max_total: int,
+) -> list[tuple[str, VectorHit, bool]]:
+    """Merge M1-verified tables ahead of round-robin semantic table hits."""
+    selected: list[tuple[str, VectorHit, bool]] = []
+    seen: set[str] = set()
+
+    def _try_add(q_origin: str, hit: VectorHit, from_m1: bool) -> None:
+        gid = hit.id.strip()
+        if not gid or gid in seen or len(selected) >= max_total:
+            return
+        seen.add(gid)
+        selected.append((q_origin, hit, from_m1))
+
+    # Reserve up to half the table pool for M1 exact/high-cosine tables, then interleave semantic hits.
+    m1_cap = max(1, max_total // 2)
+    for item in priority_m1[:m1_cap]:
+        _try_add(*item)
+
+    if per_query_tables:
+        max_len = max((len(lst) for lst in per_query_tables), default=0)
+        for depth in range(max_len):
+            if len(selected) >= max_total:
+                break
+            for lst in per_query_tables:
+                if len(selected) >= max_total:
+                    break
+                if depth < len(lst):
+                    _try_add(*lst[depth])
+
+    for item in priority_m1[m1_cap:]:
+        if len(selected) >= max_total:
+            break
+        _try_add(*item)
+    return selected
+
+
+def _compact_preview(text: str, limit: int) -> str:
+    clean = " ".join((text or "").split()).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _materialize_candidates(
+    chosen_secs: Sequence[tuple[str, VectorHit]],
+    chosen_tbls: Sequence[tuple[str, VectorHit, bool]],
+    *,
+    tools_mod: Any,
+    topic_title_by_id: Mapping[str, str],
+    topic_subtype_by_id: Mapping[str, str],
+    m1_parent_by_gid: Mapping[str, str],
+    excerpt_chars: int = 260,
+) -> tuple[list[PlannedCandidateSection], list[PlannedCandidateTable]]:
+    """Fetch section/table markdown once per unique entity, caching full payloads for promotion."""
+    # Batch section IDs by topic so each topic triggers a single SQLite read.
+    sids_by_topic: dict[str, list[str]] = {}
+    for _, hit in chosen_secs:
+        sid = (hit.section_id or "").strip()
+        if not hit.topic_id or not sid:
+            continue
+        lst = sids_by_topic.setdefault(hit.topic_id, [])
+        if sid not in lst:
+            lst.append(sid)
+
+    topic_payloads: dict[str, tuple[Any, dict[str, Any], str, str, bool]] = {}
+    for tid, sids in sids_by_topic.items():
+        if sids == ["FULL"]:
+            raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
+                tools_mod.get_topic_overview,
+                {"topic_id": tid},
+            )
+            topic_payloads[tid] = (raw, raw_dict, md, res_json, ok)
+        else:
+            raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
+                tools_mod.get_topic_sections_text,
+                {"topic_id": tid, "section_ids": sids},
+            )
+            topic_payloads[tid] = (raw, raw_dict, md, res_json, ok)
+
+    out_secs: list[PlannedCandidateSection] = []
+    idx_s = 1
+    for q_origin, hit in chosen_secs:
+        sid = (hit.section_id or "").strip()
+        payload = topic_payloads.get(hit.topic_id)
+        if not payload:
+            continue
+        raw, raw_dict, md, res_json, ok = payload
+        if not ok:
+            continue
+        if sid == "FULL":
+            excerpt = md
+        else:
+            excerpt = extract_section_excerpts(md, sids_by_topic.get(hit.topic_id, [sid])).get(sid, "")
+        if not excerpt.strip() or excerpt.strip().startswith(_SUBSUMED_MARKER):
+            continue
+        sec_titles = dict(raw_dict.get("sectionTitles") or raw_dict.get("section_titles") or {})
+        ttitle = str(
+            raw_dict.get("topicTitle")
+            or raw_dict.get("topic_title")
+            or raw_dict.get("title")
+            or hit.title
+            or topic_title_by_id.get(hit.topic_id, hit.topic_id)
+        )
+        heading = str(sec_titles.get(sid) or hit.heading or sid).lstrip("-–— ").strip()
+        sub = hit.subtype or topic_subtype_by_id.get(hit.topic_id, "")
+        out_secs.append(
+            PlannedCandidateSection(
+                key=f"S{idx_s}",
+                topic_id=hit.topic_id,
+                topic_title=ttitle,
+                topic_subtype=sub,
+                section_id=sid,
+                heading=heading,
+                excerpt=_compact_preview(excerpt, excerpt_chars),
+                score=hit.score,
+                query_origin=q_origin,
+                full_markdown=excerpt.strip(),
+                raw_obj=raw,
+                res_json=res_json,
+                ok=True,
+            )
+        )
+        idx_s += 1
+
+    out_tbls: list[PlannedCandidateTable] = []
+    idx_t = 1
+    for q_origin, hit, from_m1 in chosen_tbls:
+        gid = hit.id.strip()
+        raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
+            tools_mod.get_graphic_content,
+            {"graphic_id": gid},
+        )
+        if not ok:
+            continue
+        title = str(raw_dict.get("title") or hit.title or f"Table {gid}").strip()
+        parent_tid = str(m1_parent_by_gid.get(gid) or hit.topic_id or "")
+        out_tbls.append(
+            PlannedCandidateTable(
+                key=f"T{idx_t}",
+                graphic_id=gid,
+                title=title,
+                parent_topic_id=parent_tid,
+                excerpt=_compact_preview(md, excerpt_chars),
+                score=hit.score,
+                query_origin=q_origin,
+                from_m1=from_m1,
+                full_markdown=md.strip(),
+                raw_obj=raw,
+                res_json=res_json,
+                ok=True,
+            )
+        )
+        idx_t += 1
+
+    return out_secs, out_tbls
+
+
+def fanout_lexical_only(
+    queries: Sequence[Any],
+    db: Any,
+    *,
+    intent: str = "general",
+    max_candidate_sections: int = 36,
+    max_candidate_tables: int = 16,
+    max_sections_per_topic: int = 2,
+    excerpt_chars: int = 260,
+    tools_mod: Any = None,
+) -> PlannedCandidatePool:
+    """Fallback planned fan-out using FTS5/unidex alone when `clinref_embeddings.db` is absent."""
+    if tools_mod is None:
+        import clinref.data.tools as tools_mod  # type: ignore[no-redef]
+    t_total = time.perf_counter()
+    normalized = _normalize_planned_queries(queries)
+    if not normalized:
+        return PlannedCandidatePool(sections=[], tables=[], topics=[], search_records=[], telemetry={"mode": "lexical", "total_ms": 0.0})
+
+    per_q_secs: list[list[tuple[str, VectorHit]]] = []
+    per_q_tbls: list[list[tuple[str, VectorHit, bool]]] = []
+    topic_records: list[dict[str, Any]] = []
+    seen_tids: set[str] = set()
+    search_records: list[tuple[str, dict[str, Any], str]] = []
+    m1_parent_by_gid: dict[str, str] = {}
+    subtype_by_tid: dict[str, str] = {}
+    title_by_tid: dict[str, str] = {}
+
+    for q_text, scope, want_tables in normalized:
+        if hasattr(db, "search_topics_detailed"):
+            detailed = db.search_topics_detailed(q_text, limit=25)
+            raw_lex = list(detailed.get("results") or [])
+            match_type = str(detailed.get("match_type") or ("exact" if raw_lex else "empty"))
+            m1_sections = list(detailed.get("matched_sections") or [])
+            m1_tables = list(detailed.get("matched_tables") or [])
+        else:
+            raw_lex = list(db.search_topics(q_text, limit=25) or [])
+            match_type = "exact" if raw_lex else "empty"
+            m1_sections = []
+            m1_tables = []
+
+        q_secs: list[tuple[str, VectorHit]] = []
+        seen_s: set[tuple[str, str]] = set()
+        for m_sec in m1_sections[:12]:
+            tid = str(m_sec.get("topicId") or m_sec.get("topic_id") or "").strip()
+            sid = str(m_sec.get("sectionId") or m_sec.get("section_id") or "").strip()
+            sub = str(m_sec.get("topicSubtype") or "")
+            if not tid or not sid or (tid, sid) in seen_s or not _subtype_allowed(sub, scope):
+                continue
+            seen_s.add((tid, sid))
+            ttitle = str(m_sec.get("topicTitle") or m_sec.get("topic_title") or tid)
+            heading = str(m_sec.get("heading") or "")
+            subtype_by_tid[tid] = sub
+            title_by_tid[tid] = ttitle
+            q_secs.append((
+                q_text,
+                VectorHit(
+                    id=f"{tid}#{sid}",
+                    score=0.75,
+                    topic_id=tid,
+                    section_id=sid,
+                    title=ttitle,
+                    heading=heading,
+                    kind=KIND_SECTION,
+                    subtype=sub,
+                ),
+            ))
+
+        # Backfill top 2 lexical topics if FTS matched fewer than 4 sections.
+        for item in raw_lex[:5]:
+            tid = str(item.get("id") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not tid or not title:
+                continue
+            if tid not in seen_tids:
+                seen_tids.add(tid)
+                topic_records.append({"id": tid, "title": title, "type": tools_mod.infer_topic_type(title)})
+            if len(q_secs) < 4 and hasattr(db, "get_topic_outline"):
+                outline = db.get_topic_outline(tid)
+                if outline:
+                    from clinref.data.html_parser import extract_outline_sections
+                    for osec in extract_outline_sections(outline)[:2]:
+                        osid = str(osec.get("id") or "").strip()
+                        if osid and (tid, osid) not in seen_s:
+                            seen_s.add((tid, osid))
+                            q_secs.append((
+                                q_text,
+                                VectorHit(
+                                    id=f"{tid}#{osid}",
+                                    score=0.65,
+                                    topic_id=tid,
+                                    section_id=osid,
+                                    title=title,
+                                    heading=str(osec.get("title") or ""),
+                                    kind=KIND_SECTION,
+                                ),
+                            ))
+
+        q_tbls: list[tuple[str, VectorHit, bool]] = []
+        if want_tables or intent == "ddx":
+            for mt in m1_tables[:8]:
+                gid = str(mt.get("graphicId") or mt.get("graphic_id") or "").strip()
+                if not gid:
+                    continue
+                pid = str(mt.get("parentTopicId") or mt.get("parent_topic_id") or "")
+                m1_parent_by_gid.setdefault(gid, pid)
+                q_tbls.append((
+                    q_text,
+                    VectorHit(
+                        id=gid,
+                        score=0.72,
+                        topic_id=pid,
+                        title=str(mt.get("title") or f"Table {gid}"),
+                        heading=str(mt.get("title") or ""),
+                        kind=KIND_TABLE,
+                    ),
+                    True,
+                ))
+
+        top_items = [{"id": str(x.get("id")), "title": str(x.get("title"))} for x in raw_lex[:8] if x.get("id")]
+        search_records.append((
+            q_text,
+            {"query": q_text, "results": top_items, "matchType": match_type, "matchedSections": m1_sections[:6], "matchedTables": m1_tables[:6]},
+            json.dumps({"query": q_text, "results": top_items, "matchType": match_type}, ensure_ascii=False),
+        ))
+        per_q_secs.append(q_secs)
+        per_q_tbls.append(q_tbls)
+
+    chosen_secs = _round_robin_sections((), per_q_secs, max_total=max_candidate_sections, max_per_topic=max_sections_per_topic)
+    chosen_tbls = _round_robin_tables((), per_q_tbls, max_total=max_candidate_tables)
+    sections, tables = _materialize_candidates(
+        chosen_secs,
+        chosen_tbls,
+        tools_mod=tools_mod,
+        topic_title_by_id=title_by_tid,
+        topic_subtype_by_id=subtype_by_tid,
+        m1_parent_by_gid=m1_parent_by_gid,
+        excerpt_chars=excerpt_chars,
+    )
+    return PlannedCandidatePool(
+        sections=sections,
+        tables=tables,
+        topics=topic_records,
+        search_records=search_records,
+        telemetry={
+            "mode": "lexical",
+            "total_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
+            "candidate_sections": len(sections),
+            "candidate_tables": len(tables),
+        },
+    )

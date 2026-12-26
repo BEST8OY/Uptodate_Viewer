@@ -131,6 +131,8 @@ def create_llm(
     api_key: Optional[str] = None,
     temperature: float = DEFAULT_TEMPERATURE,
     max_tokens: Optional[int] = None,
+    thinking_level: Optional[str] = None,
+    timeout: Optional[float] = 180.0,
 ):
     """Create a LangChain chat model with standardized clinical defaults.
 
@@ -164,6 +166,19 @@ def create_llm(
             temperature=temperature,
             max_tokens=max_tokens,
         )
+    elif provider == "google":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        kwargs: dict = {
+            "model": model or "gemini-2.5-flash",
+            "google_api_key": api_key,
+            "temperature": temperature,
+            "max_output_tokens": max_tokens,
+            "max_retries": 0,
+            "timeout": timeout,
+        }
+        if thinking_level and thinking_level.lower() != "none":
+            kwargs["thinking_config"] = {"thinking_level": thinking_level.upper()}
+        return ChatGoogleGenerativeAI(**kwargs)
     elif provider == "openrouter":
         from langchain_openai import ChatOpenAI
         return ChatOpenAI(
@@ -419,6 +434,61 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
                     if hasattr(msg, "content") and msg.content:
                         answer = msg.content
 
+            elif node_name == "node_plan_retrieval":
+                plan = (node_output.get("decision_telemetry") or {}).get("plan") or {}
+                print(
+                    f"  [Plan | {dt:.2f}s] ok={plan.get('ok')} intent={plan.get('intent')} "
+                    f"queries={len(plan.get('queries') or [])} facets={len(plan.get('facets') or [])}"
+                )
+                if plan.get("facets"):
+                    print(f"    [Facets] {', '.join(plan['facets'])}")
+                for q in plan.get("queries") or []:
+                    print(f"    [Query] {q.get('q')!r} (scope={q.get('scope')}, tables={q.get('want_tables')})")
+
+            elif node_name == "node_fanout_retrieve":
+                tel = node_output.get("decision_telemetry") or {}
+                fo = tel.get("fanout") or {}
+                print(
+                    f"  [Fan-Out | {dt:.2f}s] mode={fo.get('mode')} "
+                    f"embed={fo.get('embed_ms', 0.0):.0f}ms lex={fo.get('lex_ms', 0.0):.0f}ms "
+                    f"rank={fo.get('rank_ms', 0.0):.0f}ms fetch={fo.get('fetch_ms', 0.0):.0f}ms | "
+                    f"cands={fo.get('candidate_sections', 0)}s/{fo.get('candidate_tables', 0)}t "
+                    f"filtered=(handouts:{fo.get('filtered_handouts', 0)}, drugs:{fo.get('filtered_drugs', 0)})"
+                )
+                for pq in fo.get("per_query") or []:
+                    print(
+                        f"    [SubQ] {pq.get('q')!r} [{pq.get('match_type')}, maxSim={pq.get('max_topic_sim', 0.0):.3f}] "
+                        f"-> {', '.join(pq.get('top_topics') or [])}"
+                    )
+                if tel.get("fast_path_skipped_selector"):
+                    print("    [Fast-Path] single-entity exact hit -> skipped selector (2 LLM calls total)")
+
+            elif node_name == "node_select_evidence":
+                sel = (node_output.get("decision_telemetry") or {}).get("selection") or {}
+                print(
+                    f"  [Select | {dt:.2f}s] ok={sel.get('ok')} fallback={sel.get('used_fallback')} | "
+                    f"kept={len(sel.get('kept_sections') or [])}s/{len(sel.get('kept_tables') or [])}t "
+                    f"gaps={len(sel.get('gap_queries') or [])}"
+                )
+                if sel.get("kept_sections"):
+                    print(f"    [Sections] {'; '.join(sel['kept_sections'])}")
+                if sel.get("kept_tables"):
+                    print(f"    [Tables] {'; '.join(sel['kept_tables'])}")
+                for g in sel.get("gap_queries") or []:
+                    print(f"    [GapQ] {g.get('q')!r} (scope={g.get('scope')})")
+
+            elif node_name == "node_gap_fill_retrieve":
+                gf = (node_output.get("decision_telemetry") or {}).get("gap_fill") or {}
+                print(
+                    f"  [Gap-Fill | {dt:.2f}s] mode={gf.get('mode')} "
+                    f"queries={gf.get('queries')} | "
+                    f"added={len(gf.get('added_sections') or [])}s/{len(gf.get('added_tables') or [])}t"
+                )
+                if gf.get("added_sections"):
+                    print(f"    [Added Sections] {'; '.join(gf['added_sections'])}")
+                if gf.get("added_tables"):
+                    print(f"    [Added Tables] {'; '.join(gf['added_tables'])}")
+
             elif node_name == "node_local_prefetch":
                 lp = (node_output.get("decision_telemetry") or {}).get("local_prefetch") or {}
                 if lp.get("ok"):
@@ -491,6 +561,16 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
 
             elif node_name == "node_clinical_synthesis":
                 phase2_round += 1
+                if node_output.get("validation_result"):
+                    validation_result = node_output["validation_result"]
+                b = (node_output.get("decision_telemetry") or {}).get("budget") or {}
+                if b:
+                    print(
+                        f"    [Budget] {b.get('sections_out')}/{b.get('sections_in')}s "
+                        f"(trim={b.get('sections_trimmed')}, stubs={b.get('dropped_stubs')}), "
+                        f"{b.get('tables_out')}/{b.get('tables_in')}t (trim={b.get('tables_trimmed')}), "
+                        f"{b.get('total_chars', 0):,} chars"
+                    )
                 for msg in messages:
                     if hasattr(msg, "content") and msg.content:
                         answer = msg.content
@@ -571,18 +651,39 @@ def _create_runtime_session(
     decision_client=None,
     disable_embeddings: bool = False,
     embed_runtime: str = "litert",
+    retrieval_mode: str = "planned",
+    thinking_level: Optional[str] = None,
+    min_call_interval: float = 0.0,
+    max_evidence_chars: int = 56_000,
 ):
     """Initialize DB tools, LLM, Decision API client, optional local embeddings, and agent graph."""
     db = ClinRefDatabase(db_dir=Path(db_path))
     tools = init_tools(db)
     api_key = resolve_api_key(provider)
-    llm = create_llm(provider, model, api_key, temperature=DEFAULT_TEMPERATURE)
-    llm_with_tools = llm.bind_tools(tools)
+    eff_thinking = thinking_level if thinking_level and thinking_level.lower() != "none" else None
+    llm = create_llm(provider, model, api_key, temperature=DEFAULT_TEMPERATURE, thinking_level=eff_thinking)
+    planner_thinking = eff_thinking or ("low" if provider == "google" else None)
+    llm_planner = (
+        create_llm(
+            provider,
+            model,
+            api_key,
+            temperature=0.0,
+            max_tokens=2048,
+            thinking_level=planner_thinking,
+            timeout=90.0,
+        )
+        if retrieval_mode == "planned" and provider == "google"
+        else llm
+    )
+    llm_with_tools = llm.bind_tools(tools) if retrieval_mode == "legacy" else llm
 
     from clinref.agent.orchestrator import create_clinical_agent
+    from clinref.agent.planner import RatePacer
     from clinref.agent.token_tracker import TokenTracker
 
     token_tracker = TokenTracker()
+    pacer = RatePacer(min_call_interval) if min_call_interval > 0 else None
     dec_client, dec_cfg = _resolve_decision_runtime(
         decision_mode, decision_prefetch, token_tracker, decision_client=decision_client
     )
@@ -599,6 +700,10 @@ def _create_runtime_session(
         decision_client=dec_client,
         decision_config=dec_cfg,
         hybrid_retriever=hybrid_retriever,
+        retrieval_mode=retrieval_mode,
+        llm_planner=llm_planner,
+        rate_pacer=pacer,
+        max_evidence_chars=max_evidence_chars,
     )
     return db, agent, token_tracker, dec_cfg, hybrid_retriever
 
@@ -612,6 +717,10 @@ def run_interactive(
     decision_client=None,
     disable_embeddings: bool = False,
     embed_runtime: str = "litert",
+    retrieval_mode: str = "planned",
+    thinking_level: Optional[str] = None,
+    min_call_interval: float = 0.0,
+    max_evidence_chars: int = 56_000,
 ):
     """Run interactive chat loop."""
     patient_profile = collect_patient_profile()
@@ -630,6 +739,10 @@ def run_interactive(
         decision_client=decision_client,
         disable_embeddings=disable_embeddings,
         embed_runtime=embed_runtime,
+        retrieval_mode=retrieval_mode,
+        thinking_level=thinking_level,
+        min_call_interval=min_call_interval,
+        max_evidence_chars=max_evidence_chars,
     )
 
     print(f"ClinRef Prototype — Provider: {provider}, Model: {model or 'default'}")
@@ -702,6 +815,10 @@ def run_single_query(
     decision_client=None,
     disable_embeddings: bool = False,
     embed_runtime: str = "litert",
+    retrieval_mode: str = "planned",
+    thinking_level: Optional[str] = None,
+    min_call_interval: float = 0.0,
+    max_evidence_chars: int = 56_000,
 ):
     """Run a single query and print the result with streaming flow."""
     if patient_profile is None and sys.stdin.isatty():
@@ -721,6 +838,10 @@ def run_single_query(
         decision_client=decision_client,
         disable_embeddings=disable_embeddings,
         embed_runtime=embed_runtime,
+        retrieval_mode=retrieval_mode,
+        thinking_level=thinking_level,
+        min_call_interval=min_call_interval,
+        max_evidence_chars=max_evidence_chars,
     )
 
     from clinref.agent.orchestrator import create_initial_state
@@ -729,6 +850,9 @@ def run_single_query(
     print(f"Query: {query}")
     print(
         f"Config: provider={provider} | model={model or 'default'} | "
+        f"retrieval={retrieval_mode} | "
+        f"thinking={thinking_level or 'default'} | "
+        f"min_interval={min_call_interval}s | "
         f"decision={decision_mode if dec_cfg is not None else 'off'} | "
         f"prefetch={bool(dec_cfg and dec_cfg.auto_prefetch)} | "
         f"embeddings={f'on({embed_runtime})' if hybrid_retriever is not None else 'off'}\n"
@@ -807,7 +931,7 @@ def run_tests(db_path: str):
 
 def main():
     parser = argparse.ArgumentParser(description="ClinRef Python Prototype")
-    parser.add_argument("--provider", default="openai", help="LLM provider (openai, anthropic, mistral, ollama, openrouter, agy)")
+    parser.add_argument("--provider", default="openai", help="LLM provider (openai, anthropic, google, mistral, ollama, openrouter, agy)")
     parser.add_argument("--model", default=None, help="Model name override")
     parser.add_argument("--query", default=None, help="Single query mode")
     parser.add_argument("--test", action="store_true", help="Run test suite")
@@ -836,6 +960,30 @@ def main():
         default="litert",
         help="Local query embedding runtime for clinref_embeddings.db (default: litert)",
     )
+    parser.add_argument(
+        "--retrieval-mode",
+        choices=["planned", "legacy"],
+        default="planned",
+        help="Retrieval pipeline: planned (Plan->FanOut->Select/GapFill->Budget) or legacy tool loop",
+    )
+    parser.add_argument(
+        "--thinking-level",
+        choices=["none", "minimal", "low", "medium", "high"],
+        default="none",
+        help="Optional Gemini thinking_level override (default: none/provider default; planner uses low on google)",
+    )
+    parser.add_argument(
+        "--min-call-interval",
+        type=float,
+        default=0.0,
+        help="Minimum seconds between LLM API calls (e.g. 13.0 to respect Google 5 RPM limit)",
+    )
+    parser.add_argument(
+        "--max-evidence-chars",
+        type=int,
+        default=56_000,
+        help="Hard character budget for Stage 2 <retrieved_evidence> in planned mode",
+    )
     args = parser.parse_args()
 
     if args.test:
@@ -850,6 +998,10 @@ def main():
             decision_prefetch=args.decision_prefetch,
             disable_embeddings=args.disable_embeddings,
             embed_runtime=args.embed_runtime,
+            retrieval_mode=args.retrieval_mode,
+            thinking_level=args.thinking_level,
+            min_call_interval=args.min_call_interval,
+            max_evidence_chars=args.max_evidence_chars,
         )
     else:
         run_interactive(
@@ -860,6 +1012,10 @@ def main():
             decision_prefetch=args.decision_prefetch,
             disable_embeddings=args.disable_embeddings,
             embed_runtime=args.embed_runtime,
+            retrieval_mode=args.retrieval_mode,
+            thinking_level=args.thinking_level,
+            min_call_interval=args.min_call_interval,
+            max_evidence_chars=args.max_evidence_chars,
         )
 
 

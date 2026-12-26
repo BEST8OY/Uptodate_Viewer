@@ -16,12 +16,28 @@ class TokenTracker(BaseCallbackHandler):
         self.decision_input_tokens = 0
 
     def on_llm_end(self, response: LLMResult, **kwargs) -> None:
-        """Extract token usage from LLM response."""
+        """Extract token usage from `llm_output` or LangChain message `usage_metadata`."""
         if response.llm_output and "token_usage" in response.llm_output:
             usage = response.llm_output["token_usage"]
-            self.total_input += usage.get("prompt_tokens", 0)
-            self.total_output += usage.get("completion_tokens", 0)
-            self.total_tokens += usage.get("total_tokens", 0)
+            self.total_input += int(usage.get("prompt_tokens", 0) or 0)
+            self.total_output += int(usage.get("completion_tokens", 0) or 0)
+            self.total_tokens += int(usage.get("total_tokens", 0) or 0)
+            self.call_count += 1
+            return
+        found = False
+        for gen_list in response.generations or []:
+            for gen in gen_list:
+                msg = getattr(gen, "message", None)
+                um = getattr(msg, "usage_metadata", None) if msg is not None else None
+                if isinstance(um, dict):
+                    inp = int(um.get("input_tokens", 0) or 0)
+                    out = int(um.get("output_tokens", 0) or 0)
+                    tot = int(um.get("total_tokens", inp + out) or (inp + out))
+                    self.total_input += inp
+                    self.total_output += out
+                    self.total_tokens += tot
+                    found = True
+        if found:
             self.call_count += 1
 
     def on_decision_end(self, input_tokens: int) -> None:

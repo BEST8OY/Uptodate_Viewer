@@ -1,0 +1,585 @@
+"""Structured Plan-Then-Retrieve helpers for ClinRef's clinical orchestrator.
+
+Provides:
+- Zero-regex, multilingual-safe clinical query planning (`RetrievalPlan`, `PlannedQuery`)
+- Opaque-key listwise candidate selection + 1-pass gap filling (`SelectionDecision`)
+- Deterministic Stage 2 evidence budget packing (`pack_evidence_budget`)
+- Rate-limit pacing & transient-disconnect retry helpers (`RatePacer`, `invoke_llm_resilient`)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Literal, Optional, Sequence
+
+from clinref.core.models import FetchedGraphic, FetchedSection
+from clinref.core.reasoning import content_to_text, strip_reasoning
+
+QueryScope = Literal["medical", "drug", "both"]
+
+VALID_SCOPES = frozenset({"medical", "drug", "both"})
+VALID_INTENTS = frozenset({
+    "ddx",
+    "diagnosis",
+    "workup",
+    "treatment",
+    "dosing",
+    "interaction",
+    "adverse_effect",
+    "contraindication",
+    "monitoring",
+    "calculator",
+    "general",
+})
+
+SUBSUMED_MARKER = "(Content included in section ["
+CODE_FENCE_RE = re.compile(r"(?is)```(?:json)?\s*([\s\S]*?)\s*```")
+
+
+@dataclass(frozen=True)
+class PlannedQuery:
+    q: str
+    scope: QueryScope = "both"
+    want_tables: bool = True
+
+
+@dataclass(frozen=True)
+class RetrievalPlan:
+    intent: str = "general"
+    facets: tuple[str, ...] = ()
+    queries: tuple[PlannedQuery, ...] = ()
+    need_drug_monographs: bool = False
+    need_calculator: bool = False
+    raw_ok: bool = True
+
+
+@dataclass(frozen=True)
+class SelectionDecision:
+    keep_sections: tuple[str, ...] = ()
+    keep_tables: tuple[str, ...] = ()
+    gap_queries: tuple[PlannedQuery, ...] = ()
+    raw_ok: bool = True
+
+
+@dataclass(frozen=True)
+class EvidenceBudgetStats:
+    sections_in: int
+    sections_out: int
+    sections_trimmed: int
+    tables_in: int
+    tables_out: int
+    tables_trimmed: int
+    total_chars: int
+    dropped_stubs: int
+
+
+PLANNER_SYSTEM_PROMPT = """You are ClinRef's clinical retrieval planner for an offline UpToDate database (~22k topics, 457k sections, 11k tables).
+Do NOT answer the medical question. Return STRICT JSON ONLY (no prose, no markdown outside JSON).
+
+Schema:
+{
+  "intent": "ddx|diagnosis|workup|treatment|dosing|interaction|adverse_effect|contraindication|monitoring|calculator|general",
+  "facets": ["2-6 concise clinical facets covering patient risk factors, exposures, organ findings, constraints, and exclusions"],
+  "queries": [
+    {"q": "2-5 canonical UpToDate English keywords", "scope": "medical|drug|both", "want_tables": true}
+  ],
+  "need_drug_monographs": false,
+  "need_calculator": false
+}
+
+Rules:
+1. Expand abbreviations, lay wording, non-English queries, and patient context into canonical English UpToDate medical keywords (strip ages, sex, filler words like "pt", "yo", "ddx", "what is", "please").
+2. Emit 1 to 5 targeted subqueries — NEVER combine unrelated entities or paste the whole vignette into one query:
+   - Single-entity drug/disease/score question: emit 1 focused query (e.g., {"q": "apixaban atrial fibrillation dosing", "scope": "both", "want_tables": true}).
+   - Drug-drug interaction or multi-drug question: emit one query per drug with scope="drug".
+   - DDx / multi-organ / immunocompromised vignette: emit 4-5 distinct queries covering the major etiologic & organ buckets (e.g., opportunistic infections for immunosuppressed hosts, organ-specific mass/nodule/lesion DDx, underlying primary condition/vasculitis, malignancy/mimics, specific classic high-risk pathogens when clearly implied).
+3. Use scope="medical" for DDx, diagnosis, workup, disease management, and guidelines so drug monographs never crowd out clinical topics. Use scope="drug" for Lexidrug dosing, renal/hepatic cutoffs, boxed warnings, and drug interactions. Use scope="both" when unsure.
+4. Set need_calculator=true only if the inquiry asks for a clinical scoring tool or calculator criteria.
+5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
+6. Output valid JSON only."""
+
+
+SELECTOR_SYSTEM_PROMPT = """You are ClinRef's clinical evidence selector. Given the clinician's inquiry, clinical facets, and candidate sections (S1..Sn) / tables (T1..Tm) retrieved from UpToDate, select the MOST relevant, non-redundant evidence bundle for synthesis.
+Do NOT answer the clinical question. Return STRICT JSON ONLY.
+
+Schema:
+{
+  "keep_sections": ["S1", "S4"],
+  "keep_tables": ["T1", "T2"],
+  "gap_queries": [
+    {"q": "2-5 canonical English keywords for a missing facet", "scope": "medical|drug|both", "want_tables": true}
+  ]
+}
+
+Rules:
+1. Rank `keep_sections` most-relevant first (max 12; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
+2. Rank `keep_tables` most-relevant first (max 6; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
+3. Ensure diverse coverage across ALL clinical facets and major differential categories (infection, autoimmune/inflammatory, neoplastic, drug-induced, etc. when DDx).
+4. Emit `gap_queries` (0 to 2 items MAX) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
+
+
+def _extract_balanced_json_object(text: str) -> Optional[str]:
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
+
+
+def parse_json_object(raw: Any) -> Optional[dict[str, Any]]:
+    """Parse a JSON object from raw LLM output, stripping thoughts and markdown fences."""
+    text = strip_reasoning(content_to_text(raw)).strip()
+    if not text:
+        return None
+    candidates = [text]
+    for match in CODE_FENCE_RE.finditer(text):
+        fenced = match.group(1).strip()
+        if fenced:
+            candidates.insert(0, fenced)
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        balanced = _extract_balanced_json_object(cand)
+        if balanced:
+            try:
+                obj = json.loads(balanced)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    return None
+
+
+def _clean_planned_queries(
+    raw_queries: Any,
+    *,
+    max_queries: int = 5,
+    default_scope: QueryScope = "both",
+) -> list[PlannedQuery]:
+    if not isinstance(raw_queries, list):
+        return []
+    out: list[PlannedQuery] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_queries:
+        if isinstance(item, str):
+            q_str = " ".join(item.split()).strip()
+            scope: QueryScope = default_scope
+            want_tables = True
+        elif isinstance(item, dict):
+            q_str = " ".join(str(item.get("q") or item.get("query") or "").split()).strip()
+            raw_scope = str(item.get("scope") or default_scope).strip().lower()
+            scope = raw_scope if raw_scope in VALID_SCOPES else default_scope  # type: ignore[assignment]
+            want_tables = bool(item.get("want_tables", item.get("wantTables", True)))
+        else:
+            continue
+        if not q_str:
+            continue
+        key = (q_str.lower(), scope)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(PlannedQuery(q=q_str, scope=scope, want_tables=want_tables))
+        if len(out) >= max_queries:
+            break
+    return out
+
+
+def parse_retrieval_plan(
+    raw: Any,
+    fallback_query: str,
+    *,
+    max_queries: int = 5,
+) -> RetrievalPlan:
+    """Parse planner JSON safely, falling back to the raw query if malformed."""
+    fallback = (fallback_query or "").strip()
+    obj = parse_json_object(raw)
+    if obj is None:
+        return RetrievalPlan(
+            intent="general",
+            facets=(fallback[:120],) if fallback else (),
+            queries=(PlannedQuery(q=fallback, scope="both", want_tables=True),) if fallback else (),
+            raw_ok=False,
+        )
+
+    raw_intent = str(obj.get("intent") or "general").strip().lower()
+    intent = raw_intent if raw_intent in VALID_INTENTS else "general"
+
+    facets_raw = obj.get("facets")
+    facets: list[str] = []
+    if isinstance(facets_raw, list):
+        for f in facets_raw:
+            fs = " ".join(str(f or "").split()).strip()
+            if fs and fs not in facets:
+                facets.append(fs)
+            if len(facets) >= 8:
+                break
+
+    default_scope: QueryScope = (
+        "medical" if intent in {"ddx", "diagnosis", "workup"} else
+        "drug" if intent in {"dosing", "interaction"} else
+        "both"
+    )
+    queries = _clean_planned_queries(
+        obj.get("queries"),
+        max_queries=max_queries,
+        default_scope=default_scope,
+    )
+    if not queries and fallback:
+        queries = [PlannedQuery(q=fallback, scope=default_scope, want_tables=True)]
+
+    return RetrievalPlan(
+        intent=intent,
+        facets=tuple(facets),
+        queries=tuple(queries),
+        need_drug_monographs=bool(obj.get("need_drug_monographs", obj.get("needDrugMonographs", False))),
+        need_calculator=bool(obj.get("need_calculator", obj.get("needCalculator", False))),
+        raw_ok=True,
+    )
+
+
+def parse_selection_decision(
+    raw: Any,
+    valid_section_keys: Iterable[str],
+    valid_table_keys: Iterable[str],
+    *,
+    max_sections: int = 12,
+    max_tables: int = 6,
+    max_gaps: int = 2,
+) -> SelectionDecision:
+    """Parse listwise selector JSON using opaque keys (`S1..Sn`, `T1..Tm`)."""
+    sec_set = set(valid_section_keys)
+    tbl_set = set(valid_table_keys)
+    obj = parse_json_object(raw)
+    if obj is None:
+        return SelectionDecision(raw_ok=False)
+
+    def _filter_keys(raw_list: Any, allowed: set[str], limit: int) -> tuple[str, ...]:
+        if not isinstance(raw_list, list):
+            return ()
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw_list:
+            k = str(item or "").strip()
+            if k in allowed and k not in seen:
+                seen.add(k)
+                out.append(k)
+                if len(out) >= limit:
+                    break
+        return tuple(out)
+
+    keep_sections = _filter_keys(
+        obj.get("keep_sections", obj.get("keepSections")),
+        sec_set,
+        max_sections,
+    )
+    keep_tables = _filter_keys(
+        obj.get("keep_tables", obj.get("keepTables")),
+        tbl_set,
+        max_tables,
+    )
+    gap_queries = _clean_planned_queries(
+        obj.get("gap_queries", obj.get("gapQueries")),
+        max_queries=max_gaps,
+        default_scope="medical",
+    )
+    return SelectionDecision(
+        keep_sections=keep_sections,
+        keep_tables=keep_tables,
+        gap_queries=tuple(gap_queries),
+        raw_ok=True,
+    )
+
+
+def format_recent_history(
+    messages: Sequence[Any],
+    *,
+    current_question: str = "",
+    max_turns: int = 4,
+    max_assistant_chars: int = 400,
+    max_user_chars: int = 300,
+) -> str:
+    """Format the last `max_turns` prior user/assistant turns for Planner/Selector context only.
+
+    Excludes system messages, tool messages, and the trailing current user question.
+    """
+    filtered: list[tuple[str, str]] = []
+    for msg in messages:
+        role = getattr(msg, "type", "") or ""
+        if role not in ("human", "ai"):
+            continue
+        text = " ".join(strip_reasoning(content_to_text(getattr(msg, "content", ""))).split()).strip()
+        if not text:
+            continue
+        filtered.append((role, text))
+
+    # Drop the trailing current user message so it isn't duplicated inside <recent_conversation>.
+    cur_norm = " ".join((current_question or "").split()).strip()
+    if filtered and filtered[-1][0] == "human" and (not cur_norm or filtered[-1][1] == cur_norm):
+        filtered.pop()
+
+    if not filtered:
+        return ""
+    # Keep at most max_turns user+assistant pairs (2 * max_turns messages).
+    window = filtered[-(max(1, max_turns) * 2) :]
+    lines: list[str] = []
+    for role, text in window:
+        cap = max_user_chars if role == "human" else max_assistant_chars
+        clipped = text if len(text) <= cap else text[: max(0, cap - 3)].rstrip() + "..."
+        label = "Clinician" if role == "human" else "Assistant"
+        lines.append(f"{label}: {clipped}")
+    return "\n".join(lines)
+
+
+def format_planner_user_prompt(question: str, patient_block: str = "", history_block: str = "") -> str:
+    parts: list[str] = []
+    if patient_block.strip():
+        parts.extend(["<active_patient_profile>", patient_block.strip(), "</active_patient_profile>", ""])
+    if history_block.strip():
+        parts.extend(["<recent_conversation>", history_block.strip(), "</recent_conversation>", ""])
+    parts.extend(["<clinical_inquiry>", (question or "").strip(), "</clinical_inquiry>"])
+    return "\n".join(parts)
+
+
+def format_selector_user_prompt(
+    question: str,
+    plan: RetrievalPlan,
+    section_entries: Sequence[tuple[str, str]],
+    table_entries: Sequence[tuple[str, str]],
+    patient_block: str = "",
+    history_block: str = "",
+) -> str:
+    """Format compact candidate manifest with opaque keys (`S1..Sn`, `T1..Tm`)."""
+    parts: list[str] = []
+    if patient_block.strip():
+        parts.extend(["<active_patient_profile>", patient_block.strip(), "</active_patient_profile>", ""])
+    if history_block.strip():
+        parts.extend(["<recent_conversation>", history_block.strip(), "</recent_conversation>", ""])
+    parts.extend([
+        "<clinical_inquiry>",
+        (question or "").strip(),
+        "</clinical_inquiry>",
+        "",
+        f"<intent>{plan.intent}</intent>",
+        "<facets>",
+        *(f"- {f}" for f in plan.facets),
+        "</facets>",
+        "",
+        "<candidate_evidence>",
+    ])
+    if section_entries:
+        parts.append("SECTIONS:")
+        for key, desc in section_entries:
+            parts.append(f"[{key}] {desc}")
+    if table_entries:
+        parts.append("TABLES:")
+        for key, desc in table_entries:
+            parts.append(f"[{key}] {desc}")
+    if not section_entries and not table_entries:
+        parts.append("(no candidates found)")
+    parts.append("</candidate_evidence>")
+    return "\n".join(parts)
+
+
+def _trim_at_boundary(text: str, limit: int) -> tuple[str, bool]:
+    """Trim markdown/plain text cleanly at newline or sentence boundary within `limit` chars."""
+    s = (text or "").strip()
+    if limit <= 0 or len(s) <= limit:
+        return s, False
+    nl_marker = "\n[... truncated for evidence budget ...]"
+    sp_marker = " [... truncated for evidence budget ...]"
+    inner_limit = max(1, limit - max(len(nl_marker), len(sp_marker)))
+    head = s[:inner_limit]
+    # Prefer a newline break in the last 30% of the window (keeps table rows & bullets intact).
+    min_cut = int(inner_limit * 0.70)
+    nl = head.rfind("\n", min_cut)
+    if nl != -1:
+        return head[:nl].rstrip() + nl_marker, True
+    sent = max(head.rfind(". ", min_cut), head.rfind("; ", min_cut))
+    if sent != -1:
+        return head[: sent + 1].rstrip() + sp_marker, True
+    ws = head.rfind(" ", min_cut)
+    cut = ws if ws != -1 else inner_limit
+    return head[:cut].rstrip() + sp_marker, True
+
+
+def pack_evidence_budget(
+    sections: Sequence[FetchedSection],
+    graphics: Sequence[FetchedGraphic],
+    *,
+    max_total_chars: int = 56_000,
+    max_section_chars: int = 12_000,
+    max_table_chars: int = 10_000,
+    max_sections: int = 12,
+    max_tables: int = 6,
+) -> tuple[list[FetchedSection], list[FetchedGraphic], EvidenceBudgetStats]:
+    """Cap Stage 2 evidence size while preserving priority order and facet diversity."""
+    has_real_sections = any(
+        not (s.content_snippet or "").strip().startswith(SUBSUMED_MARKER)
+        for s in sections
+    )
+    dropped_stubs = 0
+    candidate_secs: list[FetchedSection] = []
+    for s in sections:
+        if has_real_sections and (s.content_snippet or "").strip().startswith(SUBSUMED_MARKER):
+            dropped_stubs += 1
+            continue
+        candidate_secs.append(s)
+
+    # Interleave budget so tables always keep reserved headroom (~30% max or actual need).
+    picked_secs = candidate_secs[:max_sections]
+    picked_tbls = list(graphics)[:max_tables]
+
+    trimmed_secs = 0
+    trimmed_tbls = 0
+    out_secs: list[FetchedSection] = []
+    out_tbls: list[FetchedGraphic] = []
+
+    table_reserve = min(int(max_total_chars * 0.35), sum(min(len((g.markdown or "").strip()), max_table_chars) for g in picked_tbls))
+    sec_budget_total = max(0, max_total_chars - table_reserve)
+    used_chars = 0
+
+    for sec in picked_secs:
+        remaining = sec_budget_total - used_chars
+        if remaining < 400 and out_secs:
+            break
+        cap = min(max_section_chars, max(400, remaining))
+        snippet, was_trimmed = _trim_at_boundary(sec.content_snippet or "", cap)
+        if was_trimmed:
+            trimmed_secs += 1
+        out_secs.append(sec.model_copy(update={"content_snippet": snippet}))
+        used_chars += len(snippet)
+
+    for gfx in picked_tbls:
+        remaining = max_total_chars - used_chars
+        if remaining < 300 and out_tbls:
+            break
+        cap = min(max_table_chars, max(300, remaining))
+        md, was_trimmed = _trim_at_boundary(gfx.markdown or "", cap)
+        if was_trimmed:
+            trimmed_tbls += 1
+        out_tbls.append(gfx.model_copy(update={"markdown": md}))
+        used_chars += len(md)
+
+    stats = EvidenceBudgetStats(
+        sections_in=len(sections),
+        sections_out=len(out_secs),
+        sections_trimmed=trimmed_secs,
+        tables_in=len(graphics),
+        tables_out=len(out_tbls),
+        tables_trimmed=trimmed_tbls,
+        total_chars=used_chars,
+        dropped_stubs=dropped_stubs,
+    )
+    return out_secs, out_tbls, stats
+
+
+class RatePacer:
+    """Thread-safe minimum-interval call pacer for low-RPM APIs (e.g., Google 5 RPM)."""
+
+    def __init__(self, min_interval_s: float = 0.0) -> None:
+        self.min_interval_s = max(0.0, float(min_interval_s))
+        self._lock = threading.Lock()
+        self._last_call_ts: float = 0.0
+
+    def wait(self) -> float:
+        if self.min_interval_s <= 0.0:
+            return 0.0
+        slept = 0.0
+        with self._lock:
+            now = time.monotonic()
+            if self._last_call_ts > 0.0:
+                delta = now - self._last_call_ts
+                if delta < self.min_interval_s:
+                    slept = self.min_interval_s - delta
+                    time.sleep(slept)
+            self._last_call_ts = time.monotonic()
+        return slept
+
+
+_TRANSIENT_MARKERS = (
+    "server disconnected",
+    "remoteprotocolerror",
+    "connection reset",
+    "connection aborted",
+    "temporarily unavailable",
+    "service unavailable",
+    "resource_exhausted",
+    "rate limit",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "timed out",
+    "timeout",
+    "readerror",
+)
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    if any(k in name for k in ("timeout", "connection", "remoteprotocol", "readerror")):
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in _TRANSIENT_MARKERS)
+
+
+def invoke_llm_resilient(
+    llm: Any,
+    messages: list[Any],
+    *,
+    config: Optional[dict[str, Any]] = None,
+    pacer: Optional[RatePacer] = None,
+    max_retries: int = 2,
+    backoff_s: float = 4.0,
+    label: str = "LLM",
+    on_retry: Optional[Callable[[int, float, BaseException], None]] = None,
+) -> Any:
+    """Invoke a LangChain chat model with optional RPM pacing and transient-error retry."""
+    cfg = config or {}
+    attempts = max(1, max_retries + 1)
+    last_exc: Optional[BaseException] = None
+    for attempt in range(attempts):
+        if pacer is not None:
+            pacer.wait()
+        try:
+            return llm.invoke(messages, config=cfg)
+        except BaseException as exc:
+            last_exc = exc
+            if attempt + 1 >= attempts or not _is_transient_error(exc):
+                raise
+            delay = backoff_s * (2 ** attempt)
+            if on_retry is not None:
+                on_retry(attempt + 1, delay, exc)
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from typing import Annotated, Any, Callable, Optional, TypedDict, Union
 from typing_extensions import NotRequired
 
@@ -44,7 +45,20 @@ from clinref.core.models import (
     TurnContext,
     ValidationResult,
 )
-from clinref.core.reasoning import strip_reasoning
+from clinref.agent.planner import (
+    PLANNER_SYSTEM_PROMPT,
+    SELECTOR_SYSTEM_PROMPT,
+    PlannedQuery,
+    RetrievalPlan,
+    format_planner_user_prompt,
+    format_recent_history,
+    format_selector_user_prompt,
+    invoke_llm_resilient,
+    pack_evidence_budget,
+    parse_retrieval_plan,
+    parse_selection_decision,
+)
+from clinref.core.reasoning import content_to_text, strip_reasoning
 from clinref.core.router import (
     CANNED_SMALL_TALK_REPLY,
     small_talk,
@@ -155,6 +169,12 @@ def create_clinical_agent(
     decision_client: Any = None,
     decision_config: Optional[DecisionConfig] = None,
     hybrid_retriever: Any = None,
+    retrieval_mode: str = "legacy",
+    llm_planner: Any = None,
+    rate_pacer: Any = None,
+    max_evidence_chars: int = 56_000,
+    max_synthesis_sections: int = 12,
+    max_synthesis_tables: int = 6,
 ):
     """Create the procedural two-stage clinical retrieval agent graph.
 
@@ -170,7 +190,14 @@ def create_clinical_agent(
         llm_tool_free: LangChain chat model with zero tools bound (Stage 2: Clinical Synthesis)
         decision_client: Optional DecisionClient for `gemini-decision-2` retrieval reranking
         decision_config: Optional DecisionConfig controlling active Stage 1 reranking options
-        hybrid_retriever: Optional LocalHybridRetriever for EmbeddingGemma 2 pre-Stage-1 prefetch (OFF mode)
+        hybrid_retriever: Optional LocalHybridRetriever for EmbeddingGemma 2 hybrid retrieval
+        retrieval_mode: `"planned"` (Plan -> Fan-Out -> Select/1-Pass Gap-Fill -> Budgeted Synthesis)
+                        or `"legacy"` (existing Stage 1 tool loop, default for backwards compatibility)
+        llm_planner: Optional lightweight LLM for Planner & Selector steps in `"planned"` mode
+        rate_pacer: Optional RatePacer enforcing minimum interval between LLM calls (e.g. 5 RPM)
+        max_evidence_chars: Hard character budget for Stage 2 `<retrieved_evidence>` in `"planned"` mode
+        max_synthesis_sections: Max sections promoted to Stage 2 in `"planned"` mode
+        max_synthesis_tables: Max graphic tables promoted to Stage 2 in `"planned"` mode
     """
     dec_cfg = decision_config or DecisionConfig()
     if tools is None:
@@ -191,10 +218,14 @@ def create_clinical_agent(
     if llm_tool_free is None:
         llm_tool_free = llm if llm is not None else llm_with_tools
 
+    planner_llm = llm_planner if llm_planner is not None else llm_tool_free
+    planned_mode = (retrieval_mode or "legacy").strip().lower() == "planned"
+    ephemeral_pools: dict[str, Any] = {}
+
     tool_map = _build_tool_map(tools)
     effective_premature_retries = max_premature_retries
     rerank_active = decision_client is not None and dec_cfg.enable_retrieval_rerank
-    local_prefetch_active = hybrid_retriever is not None and not rerank_active and bool(
+    local_prefetch_active = (not planned_mode) and hybrid_retriever is not None and not rerank_active and bool(
         getattr(hybrid_retriever, "is_ready", False)
     )
     effective_max_tool_rounds = (
@@ -211,9 +242,353 @@ def create_clinical_agent(
         """Conditional entry point: route on the question at entry."""
         if small_talk(str(state.get("user_question", ""))):
             return "small_talk_reply"
+        if planned_mode and not rerank_active:
+            return "node_plan_retrieval"
         if local_prefetch_active:
             return "node_local_prefetch"
         return "node_evidence_gathering"
+
+    # ── Planned Retrieval Mode (Plan -> Fan-Out -> Select / 1 Gap-Fill) ─
+
+    def _patient_block_from_tc(tc: TurnContext) -> str:
+        return tc.patient_profile.to_system_block() if tc.patient_profile else ""
+
+    def _run_fanout_queries(queries: list[PlannedQuery], intent: str, need_calculator: bool, max_secs: int, max_tbls: int):
+        import clinref.data.tools as tools_mod
+        from clinref.embeddings.hybrid import fanout_lexical_only
+
+        active_db = tools_mod._db
+        if active_db is None:
+            return None
+        if hybrid_retriever is not None and bool(getattr(hybrid_retriever, "is_ready", False)):
+            return hybrid_retriever.search_hybrid_batch(
+                queries,
+                db=active_db,
+                intent=intent,
+                need_calculator=need_calculator,
+                max_candidate_sections=max_secs,
+                max_candidate_tables=max_tbls,
+                max_sections_per_topic=2 if len(queries) > 1 else 3,
+                tools_mod=tools_mod,
+            )
+        return fanout_lexical_only(
+            queries,
+            db=active_db,
+            intent=intent,
+            max_candidate_sections=max_secs,
+            max_candidate_tables=max_tbls,
+            max_sections_per_topic=2 if len(queries) > 1 else 3,
+            tools_mod=tools_mod,
+        )
+
+    def _record_pool_search_meta(pool: Any, tc: TurnContext) -> None:
+        if pool is None:
+            return
+        for q_text, raw_dict, res_json in pool.search_records:
+            _record_tool_outcome("searchTopics", {"query": q_text}, raw_dict, res_json, True, tc)
+
+    def _promote_section_candidate(sec: Any, tc: TurnContext) -> bool:
+        pair = (sec.topic_id, sec.section_id)
+        if any((s.topic_id, s.section_id) == pair for s in tc.fetched_sections):
+            return False
+        if sec.topic_title and not sec.topic_title.isdigit():
+            tc.topic_titles[sec.topic_id] = sec.topic_title
+        if sec.section_id != "FULL" and sec.heading:
+            tc.outline_sections.setdefault(sec.topic_id, {}).setdefault(sec.section_id, sec.heading)
+        tc.fetched_sections.append(
+            FetchedSection(
+                topic_id=sec.topic_id,
+                section_id=sec.section_id,
+                topic_title=sec.topic_title,
+                section_title=sec.heading,
+                content_snippet=sec.full_markdown,
+                relevance_score=float(sec.score),
+            )
+        )
+        tc.tool_calls.append(
+            ToolCallRecord(
+                tool_name="getTopicOverview" if sec.section_id == "FULL" else "getTopicSectionsText",
+                arguments={"topic_id": sec.topic_id} if sec.section_id == "FULL" else {"topic_id": sec.topic_id, "section_ids": [sec.section_id]},
+                result=sec.res_json,
+                success=bool(sec.ok),
+            )
+        )
+        return True
+
+    def _promote_table_candidate(tbl: Any, tc: TurnContext) -> bool:
+        clean_gid = _clean_graphic_id(tbl.graphic_id)
+        if clean_gid in {_clean_graphic_id(g) for g in tc.graphic_ids}:
+            return False
+        if tbl.title:
+            tc.graphic_titles[clean_gid] = tbl.title
+        if tbl.parent_topic_id:
+            tc.graphic_to_topic[clean_gid] = tbl.parent_topic_id
+        tc.graphic_ids.append(clean_gid)
+        tc.fetched_graphics.append(
+            FetchedGraphic(
+                graphic_id=clean_gid,
+                title=tbl.title,
+                topic_id=tbl.parent_topic_id or "",
+                topic_title=tc.topic_titles.get(tbl.parent_topic_id, "") if tbl.parent_topic_id else "",
+                markdown=tbl.full_markdown,
+                relevance_score=float(tbl.score),
+            )
+        )
+        tc.tool_calls.append(
+            ToolCallRecord(
+                tool_name="getGraphicContent",
+                arguments={"graphic_id": clean_gid},
+                result=tbl.res_json,
+                success=bool(tbl.ok),
+            )
+        )
+        return True
+
+    def node_plan_retrieval(state: AgentState) -> dict:
+        user_question = str(state.get("user_question", "")).strip()
+        tc = TurnContext(**state["turn_context"])
+        config = {"callbacks": callbacks} if callbacks else {}
+        history_block = format_recent_history(state.get("messages") or [], current_question=user_question, max_turns=4)
+        messages = [
+            SystemMessage(content=PLANNER_SYSTEM_PROMPT),
+            HumanMessage(content=format_planner_user_prompt(user_question, _patient_block_from_tc(tc), history_block=history_block)),
+        ]
+        response = invoke_llm_resilient(
+            planner_llm,
+            messages,
+            config=config,
+            pacer=rate_pacer,
+            max_retries=2,
+            backoff_s=4.0,
+            label="planner",
+        )
+        raw_content = response.content if isinstance(response, AIMessage) else response
+        plan = parse_retrieval_plan(raw_content, fallback_query=user_question, max_queries=5)
+        telemetry = dict(state.get("decision_telemetry") or {})
+        telemetry["plan"] = {
+            "ok": plan.raw_ok,
+            "intent": plan.intent,
+            "facets": list(plan.facets),
+            "queries": [{"q": q.q, "scope": q.scope, "want_tables": q.want_tables} for q in plan.queries],
+            "need_drug_monographs": plan.need_drug_monographs,
+            "need_calculator": plan.need_calculator,
+        }
+        return {"decision_telemetry": telemetry}
+
+    def node_fanout_retrieve(state: AgentState) -> dict:
+        tc = TurnContext(**state["turn_context"])
+        telemetry = dict(state.get("decision_telemetry") or {})
+        plan_dict = telemetry.get("plan") or {}
+        queries = [
+            PlannedQuery(
+                q=str(q.get("q") or ""),
+                scope=str(q.get("scope") or "both"),  # type: ignore[arg-type]
+                want_tables=bool(q.get("want_tables", True)),
+            )
+            for q in (plan_dict.get("queries") or [])
+            if str(q.get("q") or "").strip()
+        ]
+        intent = str(plan_dict.get("intent") or "general")
+        need_calc = bool(plan_dict.get("need_calculator", False))
+
+        pool = _run_fanout_queries(
+            queries,
+            intent=intent,
+            need_calculator=need_calc,
+            max_secs=36,
+            max_tbls=16,
+        )
+        _record_pool_search_meta(pool, tc)
+        pool_key = uuid.uuid4().hex
+        if pool is not None:
+            ephemeral_pools[pool_key] = pool
+        telemetry["fanout"] = pool.telemetry if pool is not None else {"mode": "none", "candidate_sections": 0, "candidate_tables": 0}
+        telemetry["_pool_key"] = pool_key
+
+        # Check safe fast-path for single-entity exact hits (skips selector -> 2 LLM calls total).
+        fast_path = False
+        if pool is not None and len(queries) == 1 and len(plan_dict.get("facets") or []) <= 2 and intent != "ddx":
+            pq = (pool.telemetry.get("per_query") or [{}])[0] if pool.telemetry.get("per_query") else {}
+            is_exact = str(pq.get("match_type") or "").lower() in {"exact", "normalized"}
+            max_sim = float(pq.get("max_topic_sim") or 0.0)
+            if pool.sections and is_exact and (pool.telemetry.get("mode") != "hybrid" or max_sim >= 0.80):
+                fast_path = True
+                for sec in pool.sections[: min(8, max_synthesis_sections)]:
+                    _promote_section_candidate(sec, tc)
+                for tbl in pool.tables[: min(4, max_synthesis_tables)]:
+                    _promote_table_candidate(tbl, tc)
+                ephemeral_pools.pop(pool_key, None)
+                telemetry.pop("_pool_key", None)
+        telemetry["fast_path_skipped_selector"] = fast_path
+        return {"turn_context": tc.model_dump(), "decision_telemetry": telemetry}
+
+    def route_after_fanout(state: AgentState) -> str:
+        telemetry = state.get("decision_telemetry") or {}
+        if telemetry.get("fast_path_skipped_selector"):
+            return "node_clinical_synthesis"
+        pool_key = telemetry.get("_pool_key")
+        pool = ephemeral_pools.get(pool_key) if pool_key else None
+        if pool is None or (not pool.sections and not pool.tables):
+            if pool_key:
+                ephemeral_pools.pop(pool_key, None)
+            return "node_clinical_synthesis"
+        return "node_select_evidence"
+
+    def node_select_evidence(state: AgentState) -> dict:
+        user_question = str(state.get("user_question", "")).strip()
+        tc = TurnContext(**state["turn_context"])
+        telemetry = dict(state.get("decision_telemetry") or {})
+        pool_key = telemetry.pop("_pool_key", None)
+        pool = ephemeral_pools.pop(pool_key, None) if pool_key else None
+        if pool is None:
+            return {"turn_context": tc.model_dump(), "decision_telemetry": telemetry}
+
+        plan_dict = telemetry.get("plan") or {}
+        plan = RetrievalPlan(
+            intent=str(plan_dict.get("intent") or "general"),
+            facets=tuple(plan_dict.get("facets") or ()),
+        )
+        sec_entries = [
+            (
+                s.key,
+                f"{s.topic_title} ({s.topic_subtype}) > {s.heading} [score={s.score:.3f}] | {s.excerpt}",
+            )
+            for s in pool.sections
+        ]
+        tbl_entries = [
+            (
+                t.key,
+                f"{t.title} [score={t.score:.3f}{', M1' if t.from_m1 else ''}] | {t.excerpt}",
+            )
+            for t in pool.tables
+        ]
+        config = {"callbacks": callbacks} if callbacks else {}
+        history_block = format_recent_history(state.get("messages") or [], current_question=user_question, max_turns=4)
+        messages = [
+            SystemMessage(content=SELECTOR_SYSTEM_PROMPT),
+            HumanMessage(
+                content=format_selector_user_prompt(
+                    user_question,
+                    plan,
+                    sec_entries,
+                    tbl_entries,
+                    patient_block=_patient_block_from_tc(tc),
+                    history_block=history_block,
+                )
+            ),
+        ]
+        response = invoke_llm_resilient(
+            planner_llm,
+            messages,
+            config=config,
+            pacer=rate_pacer,
+            max_retries=2,
+            backoff_s=4.0,
+            label="selector",
+        )
+        raw_content = response.content if isinstance(response, AIMessage) else response
+        sec_by_key = {s.key: s for s in pool.sections}
+        tbl_by_key = {t.key: t for t in pool.tables}
+        decision = parse_selection_decision(
+            raw_content,
+            sec_by_key.keys(),
+            tbl_by_key.keys(),
+            max_sections=max_synthesis_sections,
+            max_tables=max_synthesis_tables,
+            max_gaps=2,
+        )
+
+        # Fallback gracefully if selector returned invalid JSON or empty picks on non-empty pool.
+        used_fallback = False
+        if not decision.raw_ok or (not decision.keep_sections and not decision.keep_tables and (pool.sections or pool.tables)):
+            used_fallback = True
+            picked_secs = pool.sections[:max_synthesis_sections]
+            picked_tbls = pool.tables[:max_synthesis_tables]
+        else:
+            picked_secs = [sec_by_key[k] for k in decision.keep_sections]
+            picked_tbls = [tbl_by_key[k] for k in decision.keep_tables]
+
+        for s in picked_secs:
+            _promote_section_candidate(s, tc)
+        for t in picked_tbls:
+            _promote_table_candidate(t, tc)
+
+        telemetry["selection"] = {
+            "ok": decision.raw_ok,
+            "used_fallback": used_fallback,
+            "kept_sections": [f"{s.topic_id}#{s.section_id} ({s.heading[:40]})" for s in picked_secs],
+            "kept_tables": [f"{t.graphic_id} ({t.title[:45]})" for t in picked_tbls],
+            "gap_queries": [{"q": g.q, "scope": g.scope, "want_tables": g.want_tables} for g in decision.gap_queries],
+        }
+        return {"turn_context": tc.model_dump(), "decision_telemetry": telemetry}
+
+    def route_after_select(state: AgentState) -> str:
+        sel = (state.get("decision_telemetry") or {}).get("selection") or {}
+        if sel.get("gap_queries"):
+            return "node_gap_fill_retrieve"
+        return "node_clinical_synthesis"
+
+    def node_gap_fill_retrieve(state: AgentState) -> dict:
+        tc = TurnContext(**state["turn_context"])
+        telemetry = dict(state.get("decision_telemetry") or {})
+        sel = telemetry.get("selection") or {}
+        plan_dict = telemetry.get("plan") or {}
+        gap_queries = [
+            PlannedQuery(
+                q=str(g.get("q") or ""),
+                scope=str(g.get("scope") or "medical"),  # type: ignore[arg-type]
+                want_tables=bool(g.get("want_tables", True)),
+            )
+            for g in (sel.get("gap_queries") or [])[:2]
+            if str(g.get("q") or "").strip()
+        ]
+        if not gap_queries:
+            return {"decision_telemetry": telemetry}
+        pool = _run_fanout_queries(
+            gap_queries,
+            intent=str(plan_dict.get("intent") or "general"),
+            need_calculator=bool(plan_dict.get("need_calculator", False)),
+            max_secs=8,
+            max_tbls=4,
+        )
+        added_secs: list[str] = []
+        added_tbls: list[str] = []
+        if pool is not None:
+            _record_pool_search_meta(pool, tc)
+            # Reserve slots by replacing duplicate-topic tail items when the selector explicitly asked for a gap.
+            if len(tc.fetched_sections) >= max_synthesis_sections:
+                seen_topics: dict[str, int] = {}
+                for sec in tc.fetched_sections:
+                    seen_topics[sec.topic_id] = seen_topics.get(sec.topic_id, 0) + 1
+                removable_idxs = [
+                    idx for idx in range(len(tc.fetched_sections) - 1, -1, -1)
+                    if seen_topics.get(tc.fetched_sections[idx].topic_id, 0) > 1
+                ]
+                for idx in removable_idxs[: min(2, len(pool.sections))]:
+                    dropped_tid = tc.fetched_sections[idx].topic_id
+                    if seen_topics.get(dropped_tid, 0) > 1:
+                        tc.fetched_sections.pop(idx)
+                        seen_topics[dropped_tid] -= 1
+            eff_rem_secs = max(0, max_synthesis_sections - len(tc.fetched_sections))
+            eff_rem_tbls = max(0, max_synthesis_tables - len(tc.fetched_graphics))
+            for s in pool.sections:
+                if len(added_secs) >= eff_rem_secs:
+                    break
+                if _promote_section_candidate(s, tc):
+                    added_secs.append(f"{s.topic_id}#{s.section_id} ({s.heading[:40]})")
+            for t in pool.tables:
+                if len(added_tbls) >= eff_rem_tbls:
+                    break
+                if _promote_table_candidate(t, tc):
+                    added_tbls.append(f"{t.graphic_id} ({t.title[:45]})")
+        telemetry["gap_fill"] = {
+            "queries": [g.q for g in gap_queries],
+            "added_sections": added_secs,
+            "added_tables": added_tbls,
+            "mode": pool.telemetry.get("mode") if pool is not None else "none",
+            "total_ms": pool.telemetry.get("total_ms", 0.0) if pool is not None else 0.0,
+        }
+        return {"turn_context": tc.model_dump(), "decision_telemetry": telemetry}
 
     def node_local_prefetch(state: AgentState) -> dict:
         """Optional EmbeddingGemma 2 pre-Stage-1 hybrid search & auto-prefetch (OFF mode)."""
@@ -1581,20 +1956,61 @@ def create_clinical_agent(
                 },
             }
 
-        synthesis_prompt = format_synthesis_prompt(user_question, tc)
+        telemetry = dict(state.get("decision_telemetry") or {})
+        synth_tc = tc
+        if planned_mode:
+            plan_intent = str((telemetry.get("plan") or {}).get("intent") or "general").lower()
+            eff_max_chars = 72_000 if (plan_intent == "ddx" and max_evidence_chars == 56_000) else max_evidence_chars
+            capped_secs, capped_tbls, budget_stats = pack_evidence_budget(
+                tc.fetched_sections,
+                tc.fetched_graphics,
+                max_total_chars=eff_max_chars,
+                max_sections=max_synthesis_sections,
+                max_tables=max_synthesis_tables,
+            )
+            synth_tc = tc.model_copy(
+                update={
+                    "fetched_sections": capped_secs,
+                    "fetched_graphics": capped_tbls,
+                }
+            )
+            telemetry["budget"] = {
+                "sections_in": budget_stats.sections_in,
+                "sections_out": budget_stats.sections_out,
+                "sections_trimmed": budget_stats.sections_trimmed,
+                "tables_in": budget_stats.tables_in,
+                "tables_out": budget_stats.tables_out,
+                "tables_trimmed": budget_stats.tables_trimmed,
+                "total_chars": budget_stats.total_chars,
+                "dropped_stubs": budget_stats.dropped_stubs,
+            }
+
+        synthesis_prompt = format_synthesis_prompt(user_question, synth_tc)
         synthesis_messages = [
             SystemMessage(content=SYNTHESIS_SYSTEM_PROMPT),
             HumanMessage(content=synthesis_prompt),
         ]
 
         config = {"callbacks": callbacks} if callbacks else {}
-        response = llm_tool_free.invoke(synthesis_messages, config=config)
+        response = invoke_llm_resilient(
+            llm_tool_free,
+            synthesis_messages,
+            config=config,
+            pacer=rate_pacer,
+            max_retries=2,
+            backoff_s=4.0,
+            label="synthesis",
+        )
         raw_content = response.content if isinstance(response, AIMessage) else (response if isinstance(response, str) else "")
-        clean_content = strip_reasoning(raw_content if isinstance(raw_content, str) else "")
+        clean_content = strip_reasoning(content_to_text(raw_content))
 
         if not clean_content.strip():
             clean_content = CANONICAL_ABSTENTION
 
+        if planned_mode:
+            tc.fetched_sections = synth_tc.fetched_sections
+            tc.fetched_graphics = synth_tc.fetched_graphics
+            tc.graphic_ids = [_clean_graphic_id(g.graphic_id) for g in synth_tc.fetched_graphics]
         tc.answer = clean_content
         _auto_populate_refs(tc, clean_content)
         synth_msg = AIMessage(content=clean_content)
@@ -1602,6 +2018,7 @@ def create_clinical_agent(
         return {
             "messages": [synth_msg],
             "turn_context": tc.model_dump(),
+            "decision_telemetry": telemetry,
             "validation_result": {
                 "passed": True,
                 "topic_refs": [r.model_dump() for r in tc.structured_topic_refs],
@@ -1614,6 +2031,10 @@ def create_clinical_agent(
     workflow = StateGraph(AgentState)
 
     workflow.add_node("small_talk_reply", node_small_talk_reply)
+    workflow.add_node("node_plan_retrieval", node_plan_retrieval)
+    workflow.add_node("node_fanout_retrieve", node_fanout_retrieve)
+    workflow.add_node("node_select_evidence", node_select_evidence)
+    workflow.add_node("node_gap_fill_retrieve", node_gap_fill_retrieve)
     workflow.add_node("node_local_prefetch", node_local_prefetch)
     workflow.add_node("node_evidence_gathering", node_evidence_gathering)
     workflow.add_node("execute_tools", execute_tools)
@@ -1624,10 +2045,24 @@ def create_clinical_agent(
     # Stage 0 entry point
     workflow.set_conditional_entry_point(route_after_question, {
         "small_talk_reply": "small_talk_reply",
+        "node_plan_retrieval": "node_plan_retrieval",
         "node_local_prefetch": "node_local_prefetch",
         "node_evidence_gathering": "node_evidence_gathering",
     })
     workflow.add_edge("small_talk_reply", END)
+
+    # Planned retrieval pipeline
+    workflow.add_edge("node_plan_retrieval", "node_fanout_retrieve")
+    workflow.add_conditional_edges("node_fanout_retrieve", route_after_fanout, {
+        "node_select_evidence": "node_select_evidence",
+        "node_clinical_synthesis": "node_clinical_synthesis",
+    })
+    workflow.add_conditional_edges("node_select_evidence", route_after_select, {
+        "node_gap_fill_retrieve": "node_gap_fill_retrieve",
+        "node_clinical_synthesis": "node_clinical_synthesis",
+    })
+    workflow.add_edge("node_gap_fill_retrieve", "node_clinical_synthesis")
+
     workflow.add_edge("node_local_prefetch", "node_evidence_gathering")
 
     # Stage 1 evidence gathering loop
