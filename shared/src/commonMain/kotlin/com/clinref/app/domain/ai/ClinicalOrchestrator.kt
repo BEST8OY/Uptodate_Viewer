@@ -97,7 +97,12 @@ class ClinicalOrchestrator(
         }
 
         // 1. Planner (LLM Call #1 — low thinking, temp=0, strict JSON)
-        streamingManager.onWaitingForLlm(turnId = turnId)
+        streamingManager.onPlannedStepStarting(
+            stepId = "step_plan",
+            title = "Plan Queries",
+            liveStatus = "Planning searches…",
+            turnId = turnId
+        )
         val plannerPrompt = prompt(id = "clinref-planner", params = effPlannerParams ?: LLMParams()) {
             system(PlannedRetrieval.PLANNER_SYSTEM_PROMPT, cache = cache)
             user(PlannedRetrieval.formatPlannerUserPrompt(trimmedQuestion, patientBlock, historyBlock))
@@ -109,12 +114,27 @@ class ClinicalOrchestrator(
             fallbackQuery = trimmedQuestion,
             maxQueries = 5
         )
-        Log.i(TAG, "[planned] plan ok=${plan.rawOk} intent=${plan.intent} queries=${plan.queries.size} facets=${plan.facets.size}")
+        streamingManager.onPlannedStepCompleted(
+            stepId = "step_plan",
+            detail = pluralize(plan.queries.size, "query", "queries"),
+            turnId = turnId
+        )
+        Log.i(TAG, "[planned] plan ok=${plan.rawOk} intent=${plan.intent} queries=${plan.queries.size} facets=${plan.facets.size} needCalc=${plan.needCalculator}")
 
         // 2. Parallel Local Hybrid Fan-Out (or FTS5 lexical fallback when embeddings unavailable)
-        streamingManager.onToolCallStarting("searchTopics", """{"queries":${plan.queries.size}}""", callId = "plan-fanout", turnId = turnId)
+        streamingManager.onPlannedStepStarting(
+            stepId = "step_search",
+            title = "Search UpToDate",
+            detail = if (plan.queries.size > 1) "${plan.queries.size} queries" else null,
+            liveStatus = if (plan.queries.size == 1) "Searching UpToDate…" else "Searching UpToDate (${plan.queries.size} queries)…",
+            turnId = turnId
+        )
         val pool = runFanOut(plan.queries, plan.intent, plan.needCalculator, maxSecs = 36, maxTbls = 16)
-        streamingManager.onToolCallCompleted("searchTopics", "", callId = "plan-fanout", turnId = turnId)
+        streamingManager.onPlannedStepCompleted(
+            stepId = "step_search",
+            detail = evidenceCountsLabel(pool.sections.size, pool.tables.size, emptyLabel = "No matches"),
+            turnId = turnId
+        )
         Log.i(
             TAG,
             "[planned] fanout mode=${pool.mode} ms=${pool.totalMs} cands=${pool.sections.size}s/${pool.tables.size}t " +
@@ -180,7 +200,12 @@ class ClinicalOrchestrator(
                     )
                 )
             }
-            streamingManager.onWaitingForLlm(turnId = turnId)
+            streamingManager.onPlannedStepStarting(
+                stepId = "step_select",
+                title = "Select Evidence",
+                liveStatus = "Selecting best evidence…",
+                turnId = turnId
+            )
             val selReply = executeWithRetry(effPlannerExec, selectorPrompt, effPlannerModel)
             recordUsage(selReply)
 
@@ -203,12 +228,27 @@ class ClinicalOrchestrator(
                 decision.keepTables.mapNotNull { tblByKey[it] }.forEach(::addTable)
                 Log.i(TAG, "[planned] select ok=true kept=${pickedSections.size}s/${pickedTables.size}t gaps=${decision.gapQueries.size}")
             }
+            streamingManager.onPlannedStepCompleted(
+                stepId = "step_select",
+                detail = evidenceCountsLabel(pickedSections.size, pickedTables.size, emptyLabel = "None selected"),
+                turnId = turnId
+            )
 
             // 4. Optional 1-Pass Gap-Fill (replaces duplicate-topic tail slots when full)
             if (decision.gapQueries.isNotEmpty()) {
-                streamingManager.onToolCallStarting("searchTopics", """{"gapQueries":${decision.gapQueries.size}}""", callId = "plan-gap", turnId = turnId)
+                streamingManager.onPlannedStepStarting(
+                    stepId = "step_gap",
+                    title = "Follow-up Search",
+                    detail = pluralize(decision.gapQueries.size, "query", "queries"),
+                    liveStatus = "Checking missing details…",
+                    turnId = turnId
+                )
                 val gapPool = runFanOut(decision.gapQueries, plan.intent, plan.needCalculator, maxSecs = 8, maxTbls = 4)
-                streamingManager.onToolCallCompleted("searchTopics", "", callId = "plan-gap", turnId = turnId)
+                streamingManager.onPlannedStepCompleted(
+                    stepId = "step_gap",
+                    detail = evidenceCountsLabel(gapPool.sections.size, gapPool.tables.size, emptyLabel = "No additions"),
+                    turnId = turnId
+                )
 
                 if (pickedSections.size >= effMaxSections && gapPool.sections.isNotEmpty()) {
                     val counts = HashMap<String, Int>()
@@ -265,6 +305,12 @@ class ClinicalOrchestrator(
         Log.i(TAG, "[planned] budget ${budgetStats.sectionsOut}/${budgetStats.sectionsIn}s ${budgetStats.tablesOut}/${budgetStats.tablesIn}t ${budgetStats.totalChars} chars")
 
         // 6. Stage 2 Closed-Book Streaming Synthesis (zero tools, strict <retrieved_evidence>)
+        streamingManager.onPlannedEvidenceSelected(
+            sources = buildDiscoveredSources(cappedSecs, cappedTbls),
+            sectionKeys = cappedSecs.map { it.topicId to it.sectionId },
+            graphicIds = cappedTbls.map { AiJsonUtils.cleanGraphicId(it.graphicId) },
+            turnId = turnId
+        )
         streamingManager.onSynthesisStarting(turnId = turnId)
         val budgetedCtx = TurnContext(
             patientProfile = patientProfile,
@@ -355,6 +401,59 @@ class ClinicalOrchestrator(
                 delay(delayMs)
             }
         }
+    }
+
+    private fun buildDiscoveredSources(
+        sections: List<FetchedSection>,
+        graphics: List<FetchedGraphic>
+    ): List<StreamingManager.DiscoveredSource> {
+        val topicTitles = LinkedHashMap<String, String>()
+        val topicSectionCounts = LinkedHashMap<String, LinkedHashSet<String>>()
+        for (sec in sections) {
+            if (sec.topicId.isBlank()) continue
+            topicTitles.putIfAbsent(sec.topicId, sec.topicTitle.ifBlank { sec.topicId })
+            topicSectionCounts.getOrPut(sec.topicId) { LinkedHashSet() }.add(sec.sectionId)
+        }
+        for (gfx in graphics) {
+            val pid = gfx.topicId.trim()
+            if (pid.isNotEmpty() && !topicTitles.containsKey(pid)) {
+                topicTitles[pid] = medicalDatabaseTools.getTopicTitle(pid).orEmpty().ifBlank { pid }
+            }
+        }
+        val out = ArrayList<StreamingManager.DiscoveredSource>(topicTitles.size + graphics.size)
+        for ((tid, title) in topicTitles) {
+            out.add(
+                StreamingManager.DiscoveredSource(
+                    topicId = tid,
+                    title = title,
+                    isGraphic = false,
+                    sectionsRead = topicSectionCounts[tid]?.size ?: 0
+                )
+            )
+        }
+        for (gfx in graphics) {
+            val gid = AiJsonUtils.cleanGraphicId(gfx.graphicId)
+            if (gid.isBlank()) continue
+            out.add(
+                StreamingManager.DiscoveredSource(
+                    topicId = gid,
+                    title = gfx.title.ifBlank { "Table $gid" },
+                    isGraphic = true
+                )
+            )
+        }
+        return out
+    }
+
+    private fun pluralize(count: Int, singular: String, plural: String): String =
+        "$count ${if (count == 1) singular else plural}"
+
+    private fun evidenceCountsLabel(sections: Int, tables: Int, emptyLabel: String): String {
+        val parts = buildList {
+            if (sections > 0) add(pluralize(sections, "section", "sections"))
+            if (tables > 0) add(pluralize(tables, "table", "tables"))
+        }
+        return if (parts.isEmpty()) emptyLabel else parts.joinToString(" · ")
     }
 
     private fun buildBudgetedTopicRefs(

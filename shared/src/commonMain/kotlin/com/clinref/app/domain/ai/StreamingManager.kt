@@ -323,6 +323,99 @@ class StreamingManager(
         }
     }
 
+    fun onPlannedStepStarting(
+        stepId: String,
+        title: String,
+        detail: String? = null,
+        liveStatus: String,
+        turnId: String? = null
+    ) {
+        synchronized(stateLock) {
+            if (!isCurrentTurnLocked(turnId)) return
+            stepCounter++
+            clearBuffersLocked()
+
+            val newStep = OrchestrationStep(
+                id = stepId,
+                title = title,
+                detail = detail,
+                status = StepStatus.IN_PROGRESS
+            )
+            val existingIdx = _uiState.value.steps.indexOfFirst { it.id == stepId }
+            val updatedSteps = if (existingIdx >= 0) {
+                _uiState.value.steps.toMutableList().apply { this[existingIdx] = newStep }
+            } else {
+                _uiState.value.steps + newStep
+            }
+
+            publishStateLocked(
+                _uiState.value.copy(
+                    phase = OrchestrationPhase.EVIDENCE_RETRIEVAL,
+                    statusText = liveStatus,
+                    steps = updatedSteps,
+                    activeToolCount = 0,
+                    streamingText = "",
+                    reasoningText = "",
+                    isReasoning = false,
+                    hasStartedStreamingText = false
+                ),
+                AgentState.WaitingForLlm(stepCounter)
+            )
+        }
+    }
+
+    fun onPlannedStepCompleted(
+        stepId: String,
+        detail: String? = null,
+        turnId: String? = null
+    ) {
+        synchronized(stateLock) {
+            if (!isCurrentTurnLocked(turnId)) return
+            val updatedSteps = _uiState.value.steps.map { step ->
+                if (step.id == stepId) {
+                    step.copy(status = StepStatus.COMPLETED, detail = detail ?: step.detail)
+                } else {
+                    step
+                }
+            }
+            publishStateLocked(_uiState.value.copy(steps = updatedSteps))
+        }
+    }
+
+    /**
+     * Publishes the exact budgeted evidence selected for Stage 2 so the orchestration header's
+     * badge, status subtitle, and clickable source rail populate before the first answer token.
+     */
+    fun onPlannedEvidenceSelected(
+        sources: List<DiscoveredSource>,
+        sectionKeys: Collection<Pair<String, String>>,
+        graphicIds: Collection<String>,
+        turnId: String? = null
+    ) {
+        synchronized(stateLock) {
+            if (!isCurrentTurnLocked(turnId)) return
+            sourceMap.clear()
+            readSectionKeys.clear()
+            readGraphicIds.clear()
+            for (src in sources) {
+                val key = if (src.isGraphic) "g:${src.topicId}" else "t:${src.topicId}"
+                sourceMap[key] = src
+                if (!src.isGraphic && AiJsonUtils.isValidTopicTitle(src.title)) {
+                    knownTopicTitles[src.topicId] = src.title
+                }
+            }
+            readSectionKeys.addAll(sectionKeys)
+            readGraphicIds.addAll(graphicIds)
+            publishStateLocked(
+                _uiState.value.copy(
+                    discoveredSources = sourceMap.values.toList(),
+                    sectionsReadCount = readSectionKeys.size,
+                    tablesReadCount = readGraphicIds.size
+                )
+            )
+        }
+    }
+
     fun onStreamingTextDelta(delta: String, turnId: String? = null) {
         if (delta.isEmpty()) return
         synchronized(stateLock) {

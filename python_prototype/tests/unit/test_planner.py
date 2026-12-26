@@ -471,3 +471,76 @@ class TestZeroRebuildUtdassetHints:
             assert "93393" in r6986._related_calc_ids
         finally:
             db.close()
+
+    def test_fanout_lexical_only_promotes_calculator_even_when_sections_full(self):
+        from clinref.embeddings.hybrid import fanout_lexical_only
+
+        class _FakeTools:
+            @staticmethod
+            def infer_topic_type(title: str) -> str:
+                return "calc" if title.lower().startswith("calculator:") else "medical"
+
+            class _Resp:
+                def __init__(self, tid: str, title: str, md: str):
+                    self.topicId = tid
+                    self.topicTitle = title
+                    self.sectionTitles = {"FULL": title}
+                    self.markdown = md
+                    self._inline_table_ids = {}
+                    self._related_topics = []
+                    self._related_calc_ids = []
+
+                def model_dump(self):
+                    return {"topicId": self.topicId, "topicTitle": self.topicTitle, "sectionTitles": self.sectionTitles, "markdown": self.markdown}
+
+                def model_dump_json(self):
+                    import json
+                    return json.dumps(self.model_dump())
+
+            class _Tool:
+                def __init__(self, fn):
+                    self.func = fn
+
+                def invoke(self, args):
+                    return self.func(**args)
+
+            get_topic_sections_text = _Tool(lambda topic_id, section_ids: _FakeTools._Resp(
+                topic_id,
+                "Calculator: Cockcroft-Gault" if topic_id == "13496" else "Assessment of kidney function",
+                "Estimated_creatinine_clearance = Sex * ((140 - Age) / (Serum_creatinine)) * (Weight / 72)" if topic_id == "13496" else "=== Section: H1 ===\nBody text.",
+            ))
+            get_graphic_content = _Tool(lambda graphic_id: _FakeTools._Resp(graphic_id, "Table", "| a | b |"))
+            get_topic_overview = _Tool(lambda topic_id: _FakeTools._Resp(topic_id, "Calc", "Formula"))
+
+        class _FakeDb:
+            def search_topics_detailed(self, query: str, limit: int = 25):
+                return {
+                    "match_type": "multi_token",
+                    "results": [
+                        {"id": "13496", "title": "Calculator: Creatinine clearance estimate by Cockcroft-Gault equation"},
+                        {"id": "2359", "title": "Assessment of kidney function"},
+                    ],
+                    "matched_sections": [
+                        {"topicId": "2359", "sectionId": f"H{i}", "topicTitle": "Assessment of kidney function", "heading": f"S{i}", "topicSubtype": "medical_review"}
+                        for i in range(1, 5)
+                    ],
+                    "matched_tables": [],
+                }
+
+        pool = fanout_lexical_only(
+            [{"q": "Cockcroft-Gault creatinine clearance", "scope": "medical", "want_tables": False}],
+            _FakeDb(),
+            intent="dosing",
+            need_calculator=True,
+            tools_mod=_FakeTools,
+        )
+        assert any(s.topic_id == "13496" and s.section_id == "FULL" for s in pool.sections)
+
+        pool_no_calc = fanout_lexical_only(
+            [{"q": "Cockcroft-Gault creatinine clearance", "scope": "medical", "want_tables": False}],
+            _FakeDb(),
+            intent="dosing",
+            need_calculator=False,
+            tools_mod=_FakeTools,
+        )
+        assert not any(s.topic_id == "13496" for s in pool_no_calc.sections)

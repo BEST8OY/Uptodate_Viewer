@@ -122,6 +122,7 @@ class ClinicalOrchestratorTest {
             )
         )
         val orch = ClinicalOrchestrator(stubSingleHitTools())
+        val streamingManager = StreamingManager()
         val res = orch.runTurn(
             question = "apixaban dose",
             patientProfile = PatientProfile(),
@@ -129,7 +130,7 @@ class ClinicalOrchestratorTest {
             executor = synthExec,
             model = model,
             providerParams = null,
-            streamingManager = StreamingManager(),
+            streamingManager = streamingManager,
             plannerExecutor = plannerExec,
             plannerModel = model
         )
@@ -137,6 +138,15 @@ class ClinicalOrchestratorTest {
         assertEquals(1, synthExec.streamPrompts.size)
         assertEquals("**Apixaban is dosed 5 mg twice daily.**", res.content)
         assertEquals(listOf("85642"), res.topicRefs.map { it.topicId })
+        val uiState = streamingManager.uiState.value
+        assertEquals(
+            listOf("Plan Queries", "Search UpToDate", "Synthesize Clinical Guidance"),
+            uiState.steps.map { it.title }
+        )
+        assertEquals("1 query", uiState.steps[0].detail)
+        assertEquals("1 section", uiState.steps[1].detail)
+        assertEquals(1, uiState.topicsConsultedCount)
+        assertEquals(1, uiState.sectionsReadCount)
     }
 
     @Test

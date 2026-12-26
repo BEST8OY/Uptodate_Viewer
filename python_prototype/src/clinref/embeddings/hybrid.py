@@ -854,7 +854,7 @@ class LocalHybridRetriever:
                     scope=scope,
                     filter_subtypes=True,
                 )
-                if (need_calculator or scope != "drug")
+                if need_calculator
                 else []
             )
             sem_tables = (
@@ -929,9 +929,13 @@ class LocalHybridRetriever:
             merged_secs.sort(key=lambda h: (-h.score, h.id))
             merged_secs = _collapse_subsumed_candidates(merged_secs)
 
-            # Optional calculator full-body candidate.
+            # Optional calculator full-body candidate (prioritize calc_* over narrative_labi in kind=3).
             if need_calculator:
-                for chit in sem_calcs[:2]:
+                prioritized_calcs = sorted(
+                    sem_calcs,
+                    key=lambda h: (0 if h.subtype.startswith("calc_") else 1, -h.score, h.id),
+                )
+                for chit in prioritized_calcs[:3]:
                     if chit.score >= 0.76:
                         calc_candidates.append((q_text, VectorHit(
                             id=f"{chit.id}#FULL",
@@ -1492,6 +1496,8 @@ def fanout_lexical_only(
 
     per_q_secs: list[list[tuple[str, VectorHit]]] = []
     per_q_tbls: list[list[tuple[str, VectorHit, bool]]] = []
+    calc_candidates: list[tuple[str, VectorHit]] = []
+    seen_calc_tids: set[str] = set()
     topic_records: list[dict[str, Any]] = []
     seen_tids: set[str] = set()
     search_records: list[tuple[str, dict[str, Any], str]] = []
@@ -1538,6 +1544,36 @@ def fanout_lexical_only(
                     subtype=sub,
                 ),
             ))
+
+        # Always promote calculator hits from lexical top-3 when requested, even if matched_sections is full
+        # (calc_professional topics live exclusively in kind=3 and never appear in kind=1 matched_sections).
+        if need_calculator:
+            for item in raw_lex[:3]:
+                tid = str(item.get("id") or "").strip()
+                title = str(item.get("title") or "").strip()
+                if not tid or tid in seen_calc_tids:
+                    continue
+                is_calc = (
+                    str(item.get("subtype") or "").startswith("calc_")
+                    or tools_mod.infer_topic_type(title) == "calc"
+                )
+                if is_calc:
+                    seen_calc_tids.add(tid)
+                    title_by_tid.setdefault(tid, title)
+                    subtype_by_tid.setdefault(tid, str(item.get("subtype") or "calc_professional"))
+                    calc_candidates.append((
+                        q_text,
+                        VectorHit(
+                            id=f"{tid}#FULL",
+                            score=0.80,
+                            topic_id=tid,
+                            section_id="FULL",
+                            title=title,
+                            heading="Full Calculator",
+                            kind=KIND_CALC,
+                            subtype=str(item.get("subtype") or "calc_professional"),
+                        ),
+                    ))
 
         # Backfill top 2 lexical topics if FTS matched fewer than 4 sections.
         for item in raw_lex[:5]:
@@ -1599,7 +1635,7 @@ def fanout_lexical_only(
         per_q_secs.append(q_secs)
         per_q_tbls.append(q_tbls)
 
-    chosen_secs = _round_robin_sections((), per_q_secs, max_total=max_candidate_sections, max_per_topic=max_sections_per_topic)
+    chosen_secs = _round_robin_sections(calc_candidates, per_q_secs, max_total=max_candidate_sections, max_per_topic=max_sections_per_topic)
     chosen_tbls = _round_robin_tables((), per_q_tbls, max_total=max_candidate_tables)
     want_inline_tables = any(wt for _, _, wt in normalized) or intent == "ddx"
     allow_drugs = any(sc != "medical" for _, sc, _ in normalized)

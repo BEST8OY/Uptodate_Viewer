@@ -139,9 +139,10 @@ Rules:
 2. Emit 1 to 5 targeted subqueries—NEVER combine unrelated entities or paste a full vignette into one query:
    - Single-entity disease, drug, or score question: 1 focused query.
    - Drug-drug interaction or multi-drug question: 1 query per drug with scope="drug".
+   - When the inquiry also asks for a clinical score, calculator, or formula alongside a drug or condition, include 1 dedicated calculator/formula subquery (want_tables=false).
    - Broad DDx, multi-system, or complex management vignette: 3-5 distinct queries covering the primary presentation, key organ/etiologic buckets, relevant population context, and classic must-not-miss mimics or urgent exclusions.
 3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for standalone drug-monograph lookups and drug-drug interactions (boxed warnings, contraindications, renal/hepatic monograph dosing). Use scope="both" when a drug is paired with a disease/condition or when unsure.
-4. Set need_calculator=true only when the inquiry asks for a clinical scoring tool, risk calculator, or severity score.
+4. Set need_calculator=true when the inquiry asks for a clinical scoring tool, risk calculator, severity score, or clinical equation/formula (e.g., CrCl, corrected calcium, anion gap, eGFR, MAP).
 5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
 6. Output valid JSON only."""
 

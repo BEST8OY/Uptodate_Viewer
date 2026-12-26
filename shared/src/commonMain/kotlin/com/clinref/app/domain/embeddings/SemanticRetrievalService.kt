@@ -264,7 +264,7 @@ class SemanticRetrievalService(
                 subtypeFilter = subtypeFilter,
                 boostDrug = (pq.scope == QueryScope.DRUG)
             )
-            val semCalcs = if (needCalculator || pq.scope != QueryScope.DRUG) {
+            val semCalcs = if (needCalculator) {
                 embeddingDao.searchCalculators(qVec, limit = 6, subtypeFilter = subtypeFilter)
             } else {
                 emptyList()
@@ -323,7 +323,13 @@ class SemanticRetrievalService(
             )
 
             if (needCalculator) {
-                semCalcs.take(2).forEach { chit ->
+                // Prioritize calc_* over narrative_labi in kind=3 so lab interpretations cannot bump calculators out.
+                val prioritizedCalcs = semCalcs.sortedWith(
+                    compareBy<VectorHit> { if (it.subtype.startsWith("calc_")) 0 else 1 }
+                        .thenByDescending { it.score }
+                        .thenBy { it.id }
+                )
+                prioritizedCalcs.take(3).forEach { chit ->
                     if (chit.score >= 0.76f) {
                         calcCands.add(
                             pq.q to chit.copy(
@@ -534,6 +540,8 @@ class SemanticRetrievalService(
             }
             val perQSec = ArrayList<List<Pair<String, VectorHit>>>(deduped.size)
             val perQTbl = ArrayList<List<Triple<String, VectorHit, Boolean>>>(deduped.size)
+            val calcCands = ArrayList<Pair<String, VectorHit>>()
+            val seenCalcTids = HashSet<String>()
             val responses = ArrayList<SearchTopicsResponse>(deduped.size)
             val m1ParentByGid = LinkedHashMap<String, String>()
             val perQTel = ArrayList<PlannedQueryTelemetry>(deduped.size)
@@ -558,6 +566,28 @@ class SemanticRetrievalService(
                             heading = ms.heading
                         )
                     )
+                }
+                // Always promote calculator hits from lexical top-3 when requested, even if matchedSections is full
+                // (calc_professional topics live exclusively in kind=3 and never appear in kind=1 matchedSections).
+                if (needCalculator) {
+                    for (item in resp.results.take(3)) {
+                        if (item.id.isBlank() || !seenCalcTids.add(item.id)) continue
+                        val isCalc = item.type == "calc" || item.title.trimStart().startsWith("Calculator:", ignoreCase = true)
+                        if (isCalc) {
+                            calcCands.add(
+                                pq.q to VectorHit(
+                                    id = "${item.id}#FULL",
+                                    score = 0.80f,
+                                    kind = EmbeddingDao.KIND_CALC,
+                                    topicId = item.id,
+                                    sectionId = "FULL",
+                                    subtype = "calc_professional",
+                                    title = item.title,
+                                    heading = "Full Calculator"
+                                )
+                            )
+                        }
+                    }
                 }
                 if (qSecs.size < 4) {
                     for (item in resp.results.take(3)) {
@@ -616,7 +646,7 @@ class SemanticRetrievalService(
                 perQTel.add(PlannedQueryTelemetry(pq.q, pq.scope, resp.matchType.orEmpty(), 0f))
             }
 
-            val chosenSecs = HybridSearchRanker.roundRobinSections(emptyList(), perQSec, maxCandidateSections, maxSectionsPerTopic)
+            val chosenSecs = HybridSearchRanker.roundRobinSections(calcCands, perQSec, maxCandidateSections, maxSectionsPerTopic)
             val chosenTbls = HybridSearchRanker.roundRobinTables(emptyList(), perQTbl, maxCandidateTables)
             val wantInlineTables = deduped.any { it.wantTables } || intent.equals("ddx", ignoreCase = true)
             val allowDrugs = deduped.any { it.scope != QueryScope.MEDICAL }

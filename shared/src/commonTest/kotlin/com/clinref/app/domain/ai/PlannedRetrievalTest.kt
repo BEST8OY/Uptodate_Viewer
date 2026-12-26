@@ -386,4 +386,54 @@ class PlannedRetrievalTest {
         assertEquals(0, poolNoCalc.linkedCalcsAdded)
         assertFalse(poolNoCalc.sections.any { it.topicId == "93393" })
     }
+
+    @Test
+    fun fanoutLexicalOnlyPromotesTopCalculatorEvenWhenMatchedSectionsFull() {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.searchTopics("Cockcroft-Gault creatinine clearance", any()) } returns SearchTopicsResponse(
+            query = "Cockcroft-Gault creatinine clearance",
+            matchType = "multi_token",
+            results = listOf(
+                SearchResultTopicItem("13496", "Calculator: Creatinine clearance estimate by Cockcroft-Gault equation", "calc"),
+                SearchResultTopicItem("2359", "Assessment of kidney function", "medical")
+            ),
+            matchedSections = (1..4).map { i ->
+                MatchedSectionHint("2359", "Assessment of kidney function", "H$i", "Section $i")
+            }
+        )
+        every { tools.getTopicOverview("13496") } returns TopicOverviewResponse(
+            topicId = "13496",
+            title = "Calculator: Creatinine clearance estimate by Cockcroft-Gault equation",
+            topicType = "calc",
+            markdown = "Estimated_creatinine_clearance = Sex * ((140 - Age) / (Serum_creatinine)) * (Weight / 72)"
+        )
+        every { tools.getTopicSectionsText("13496", listOf("FULL")) } returns TopicSectionsResponse(
+            topicId = "13496",
+            topicTitle = "Calculator: Creatinine clearance estimate by Cockcroft-Gault equation",
+            sectionTitles = mapOf("FULL" to "Calculator: Cockcroft-Gault"),
+            markdown = "Estimated_creatinine_clearance = Sex * ((140 - Age) / (Serum_creatinine)) * (Weight / 72)"
+        )
+        every { tools.getTopicSectionsText("2359", any()) } returns TopicSectionsResponse(
+            topicId = "2359",
+            topicTitle = "Assessment of kidney function",
+            sectionTitles = (1..4).associate { "H$it" to "Section $it" },
+            markdown = (1..4).joinToString("\n\n") { "=== Section: H$it ===\nBody $it." }
+        )
+
+        val pool = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("Cockcroft-Gault creatinine clearance", QueryScope.MEDICAL, wantTables = false)),
+            tools = tools,
+            intent = "dosing",
+            needCalculator = true
+        )
+        assertTrue(pool.sections.any { it.topicId == "13496" && it.sectionId == "FULL" })
+
+        val poolNoCalc = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("Cockcroft-Gault creatinine clearance", QueryScope.MEDICAL, wantTables = false)),
+            tools = tools,
+            intent = "dosing",
+            needCalculator = false
+        )
+        assertFalse(poolNoCalc.sections.any { it.topicId == "13496" })
+    }
 }

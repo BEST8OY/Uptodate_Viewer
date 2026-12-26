@@ -265,7 +265,8 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
                 plan = (node_output.get("telemetry") or {}).get("plan") or {}
                 print(
                     f"  [Plan | {dt:.2f}s] ok={plan.get('ok')} intent={plan.get('intent')} "
-                    f"queries={len(plan.get('queries') or [])} facets={len(plan.get('facets') or [])}"
+                    f"queries={len(plan.get('queries') or [])} facets={len(plan.get('facets') or [])} "
+                    f"need_calc={plan.get('need_calculator')}"
                 )
                 if plan.get("facets"):
                     print(f"    [Facets] {', '.join(plan['facets'])}")

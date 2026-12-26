@@ -365,4 +365,40 @@ class StreamingManagerTest {
         manager.onStreamingTextDelta("Untracked tokens", turnId = null)
         assertEquals("Turn 2 tokens", manager.uiState.value.streamingText)
     }
+
+    @Test
+    fun `planned step and evidence callbacks populate orchestration header and respect turnId`() {
+        manager.startTurn("conv-1", "turn-planned")
+        manager.onPlannedStepStarting("step_plan", "Plan Queries", liveStatus = "Planning searches…", turnId = "turn-planned")
+        manager.onPlannedStepCompleted("step_plan", detail = "3 queries", turnId = "turn-planned")
+        manager.onPlannedStepStarting("step_search", "Search UpToDate", detail = "3 queries", liveStatus = "Searching UpToDate (3 queries)…", turnId = "turn-planned")
+        manager.onPlannedStepCompleted("step_search", detail = "12 sections · 3 tables", turnId = "turn-planned")
+        manager.onPlannedEvidenceSelected(
+            sources = listOf(
+                StreamingManager.DiscoveredSource("85642", "Apixaban: Drug information", isGraphic = false, sectionsRead = 2),
+                StreamingManager.DiscoveredSource("70475", "Renal dosing table", isGraphic = true)
+            ),
+            sectionKeys = listOf("85642" to "F1", "85642" to "F2"),
+            graphicIds = listOf("70475"),
+            turnId = "turn-planned"
+        )
+        manager.onSynthesisStarting(turnId = "turn-planned")
+
+        val state = manager.uiState.value
+        assertEquals(3, state.steps.size)
+        assertEquals("Plan Queries", state.steps[0].title)
+        assertEquals("3 queries", state.steps[0].detail)
+        assertEquals(StreamingManager.StepStatus.COMPLETED, state.steps[0].status)
+        assertEquals("Search UpToDate", state.steps[1].title)
+        assertEquals("12 sections · 3 tables", state.steps[1].detail)
+        assertEquals(1, state.topicsConsultedCount)
+        assertEquals(2, state.sectionsReadCount)
+        assertEquals(1, state.tablesReadCount)
+        assertEquals("Synthesizing from 1 topic · 2 sections…", state.statusText)
+        assertEquals("Grounding guidance in 1 topic · 2 sections · 1 table", state.steps[2].detail)
+
+        // Late planned callback from stale turnId is ignored
+        manager.onPlannedStepStarting("step_stale", "Stale", liveStatus = "Bad", turnId = "turn-old")
+        assertEquals(3, manager.uiState.value.steps.size)
+    }
 }
