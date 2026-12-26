@@ -1,0 +1,580 @@
+package com.clinref.app.domain.ai
+
+import com.clinref.app.data.local.entity.MessageEntity
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+
+/**
+ * Scope controlling UpToDate `topic_subtype` gating during planned hybrid retrieval.
+ *
+ * Uses pure database metadata (`medical_*` vs `drug_*`), zero English user-query wordlists.
+ */
+enum class QueryScope(val wireName: String) {
+    MEDICAL("medical"),
+    DRUG("drug"),
+    BOTH("both");
+
+    companion object {
+        fun fromWire(raw: String?, default: QueryScope = BOTH): QueryScope =
+            when (raw?.trim()?.lowercase()) {
+                "medical" -> MEDICAL
+                "drug" -> DRUG
+                "both" -> BOTH
+                else -> default
+            }
+    }
+}
+
+data class PlannedQuery(
+    val q: String,
+    val scope: QueryScope = QueryScope.BOTH,
+    val wantTables: Boolean = true
+)
+
+data class RetrievalPlan(
+    val intent: String = "general",
+    val facets: List<String> = emptyList(),
+    val queries: List<PlannedQuery> = emptyList(),
+    val needDrugMonographs: Boolean = false,
+    val needCalculator: Boolean = false,
+    val rawOk: Boolean = true
+)
+
+data class SelectionDecision(
+    val keepSections: List<String> = emptyList(),
+    val keepTables: List<String> = emptyList(),
+    val gapQueries: List<PlannedQuery> = emptyList(),
+    val rawOk: Boolean = true
+)
+
+data class EvidenceBudgetStats(
+    val sectionsIn: Int,
+    val sectionsOut: Int,
+    val sectionsTrimmed: Int,
+    val tablesIn: Int,
+    val tablesOut: Int,
+    val tablesTrimmed: Int,
+    val totalChars: Int,
+    val droppedStubs: Int
+)
+
+/**
+ * Pure Kotlin helpers for ClinRef's Plan -> Fan-Out -> Listwise Select / 1-Pass Gap-Fill ->
+ * Budgeted Closed-Book Synthesis pipeline.
+ *
+ * Mirrors `python_prototype/src/clinref/agent/planner.py` with zero user-query wordlists.
+ */
+object PlannedRetrieval {
+    const val DEFAULT_MAX_EVIDENCE_CHARS = 56_000
+    const val DRUG_MAX_EVIDENCE_CHARS = 72_000
+    const val DDX_MAX_EVIDENCE_CHARS = 96_000
+    const val DEFAULT_MAX_SECTION_CHARS = 12_000
+    const val DRUG_MAX_SECTION_CHARS = 24_000
+    const val DEFAULT_MAX_TABLE_CHARS = 10_000
+    const val DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
+    const val COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
+    const val DEFAULT_MAX_SYNTHESIS_TABLES = 6
+    const val COMPLEX_MAX_SYNTHESIS_TABLES = 8
+    const val DEFAULT_MAX_GAPS = 2
+    const val COMPLEX_MAX_GAPS = 3
+    private val DRUG_INTENTS = setOf("interaction", "dosing", "adverse_effect", "contraindication", "monitoring")
+
+    private const val SUBSUMED_MARKER = "(Content included in section ["
+    private val CODE_FENCE_REGEX = Regex("""(?is)```(?:json)?\s*([\s\S]*?)\s*```""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+
+    private val VALID_INTENTS = setOf(
+        "ddx",
+        "diagnosis",
+        "workup",
+        "treatment",
+        "dosing",
+        "interaction",
+        "adverse_effect",
+        "contraindication",
+        "monitoring",
+        "calculator",
+        "general"
+    )
+
+    private val TRANSIENT_MARKERS = listOf(
+        "server disconnected",
+        "remoteprotocolerror",
+        "connection reset",
+        "connection aborted",
+        "temporarily unavailable",
+        "service unavailable",
+        "resource_exhausted",
+        "rate limit",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "timed out",
+        "timeout",
+        "readerror"
+    )
+
+    val PLANNER_SYSTEM_PROMPT: String = """You are ClinRef's clinical retrieval planner for an offline UpToDate database (~22k topics, 457k sections, 11k tables).
+Do NOT answer the medical question. Return STRICT JSON ONLY (no prose, no markdown outside JSON).
+
+Schema:
+{
+  "intent": "ddx|diagnosis|workup|treatment|dosing|interaction|adverse_effect|contraindication|monitoring|calculator|general",
+  "facets": ["2-6 concise clinical facets covering patient risk factors, exposures, organ findings, constraints, and exclusions"],
+  "queries": [
+    {"q": "2-5 canonical UpToDate English keywords", "scope": "medical|drug|both", "want_tables": true}
+  ],
+  "need_drug_monographs": false,
+  "need_calculator": false
+}
+
+Rules:
+1. Expand abbreviations, lay wording, non-English queries, and patient context into canonical English UpToDate medical keywords (strip ages, sex, filler words like "pt", "yo", "ddx", "what is", "please").
+2. Emit 1 to 5 targeted subqueries — NEVER combine unrelated entities or paste the whole vignette into one query:
+   - Single-entity drug/disease/score question: emit 1 focused query (e.g., {"q": "apixaban atrial fibrillation dosing", "scope": "both", "want_tables": true}).
+   - Drug-drug interaction or multi-drug question: emit one query per drug with scope="drug".
+   - DDx / multi-organ / immunocompromised vignette: emit 4-5 distinct queries covering the major etiologic & organ buckets (e.g., opportunistic infections for immunosuppressed hosts, organ-specific mass/nodule/lesion DDx, underlying primary condition/vasculitis, malignancy/mimics, specific classic high-risk pathogens when clearly implied).
+3. Use scope="medical" for DDx, diagnosis, workup, disease management, and guidelines so drug monographs never crowd out clinical topics. Use scope="drug" for Lexidrug dosing, renal/hepatic cutoffs, boxed warnings, and drug interactions. Use scope="both" when unsure.
+4. Set need_calculator=true only if the inquiry asks for a clinical scoring tool or calculator criteria.
+5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
+6. Output valid JSON only."""
+
+    val SELECTOR_SYSTEM_PROMPT: String = """You are ClinRef's clinical evidence selector. Given the clinician's inquiry, clinical facets, and candidate sections (S1..Sn) / tables (T1..Tm) retrieved from UpToDate, select the MOST relevant, non-redundant evidence bundle for synthesis.
+Do NOT answer the clinical question. Return STRICT JSON ONLY.
+
+Schema:
+{
+  "keep_sections": ["S1", "S4"],
+  "keep_tables": ["T1", "T2"],
+  "gap_queries": [
+    {"q": "2-5 canonical English keywords for a missing facet", "scope": "medical|drug|both", "want_tables": true}
+  ]
+}
+
+Rules:
+1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries; prefer clinical reviews, DDx, etiology, clinical manifestations, diagnosis, dosing/adjustments). Drop irrelevant or off-topic noise ruthlessly!
+2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries; prioritize DDx tables, testing tables, radiographic tables, dosing/adjustment tables).
+3. Ensure diverse coverage across ALL clinical facets and major differential categories (infection, autoimmune/inflammatory, neoplastic, drug-induced, etc. when DDx).
+4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, or classic must-not-miss diagnosis/pathogen is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
+
+    private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    fun isComplexQuery(intent: String, queryCount: Int = 1): Boolean =
+        intent.trim().equals("ddx", ignoreCase = true) || queryCount >= 4
+
+    fun maxEvidenceCharsForIntent(
+        intent: String,
+        configuredMaxChars: Int = DEFAULT_MAX_EVIDENCE_CHARS,
+        queryCount: Int = 1
+    ): Int {
+        if (configuredMaxChars != DEFAULT_MAX_EVIDENCE_CHARS) return configuredMaxChars
+        val low = intent.trim().lowercase()
+        return when {
+            isComplexQuery(low, queryCount) -> DDX_MAX_EVIDENCE_CHARS
+            low in DRUG_INTENTS -> DRUG_MAX_EVIDENCE_CHARS
+            else -> configuredMaxChars
+        }
+    }
+
+    fun maxSectionCharsForIntent(intent: String): Int =
+        if (intent.trim().lowercase() in DRUG_INTENTS) DRUG_MAX_SECTION_CHARS else DEFAULT_MAX_SECTION_CHARS
+
+    /** Returns `(maxSections, maxTables, maxGaps)` scaled up for broad DDx or multi-query plans. */
+    fun synthesisCapsForPlan(
+        intent: String,
+        queryCount: Int = 1,
+        configuredMaxSections: Int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+        configuredMaxTables: Int = DEFAULT_MAX_SYNTHESIS_TABLES
+    ): Triple<Int, Int, Int> {
+        if (!isComplexQuery(intent, queryCount)) {
+            return Triple(configuredMaxSections, configuredMaxTables, DEFAULT_MAX_GAPS)
+        }
+        val secs = if (configuredMaxSections == DEFAULT_MAX_SYNTHESIS_SECTIONS) COMPLEX_MAX_SYNTHESIS_SECTIONS else configuredMaxSections
+        val tbls = if (configuredMaxTables == DEFAULT_MAX_SYNTHESIS_TABLES) COMPLEX_MAX_SYNTHESIS_TABLES else configuredMaxTables
+        return Triple(secs, tbls, COMPLEX_MAX_GAPS)
+    }
+
+    fun parseJsonObject(raw: String): JsonObject? {
+        val cleaned = ReasoningTokenSanitizer.stripReasoning(raw).trim()
+        if (cleaned.isEmpty()) return null
+        val candidates = ArrayList<String>(3)
+        CODE_FENCE_REGEX.findAll(cleaned).forEach { match ->
+            val fenced = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (fenced.isNotEmpty()) candidates.add(fenced)
+        }
+        candidates.add(cleaned)
+        for (cand in candidates) {
+            try {
+                val parsed = jsonParser.parseToJsonElement(cand)
+                if (parsed is JsonObject) return parsed
+            } catch (_: Exception) {
+                // Fall through to balanced object extraction.
+            }
+            val balanced = extractBalancedJsonObject(cand) ?: continue
+            try {
+                val parsed = jsonParser.parseToJsonElement(balanced)
+                if (parsed is JsonObject) return parsed
+            } catch (_: Exception) {
+                continue
+            }
+        }
+        return null
+    }
+
+    private fun extractBalancedJsonObject(text: String): String? {
+        val start = text.indexOf('{')
+        if (start == -1) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (idx in start until text.length) {
+            val ch = text[idx]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return text.substring(start, idx + 1)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun cleanPlannedQueries(
+        rawElement: JsonElement?,
+        maxQueries: Int,
+        defaultScope: QueryScope
+    ): List<PlannedQuery> {
+        val arr = rawElement as? JsonArray ?: return emptyList()
+        val out = ArrayList<PlannedQuery>(minOf(maxQueries, arr.size))
+        val seen = HashSet<Pair<String, QueryScope>>()
+        for (item in arr) {
+            val (qRaw, scope, wantTables) = when (item) {
+                is JsonPrimitive -> Triple(item.contentOrNull.orEmpty(), defaultScope, true)
+                is JsonObject -> {
+                    val qText = (item["q"] as? JsonPrimitive)?.contentOrNull
+                        ?: (item["query"] as? JsonPrimitive)?.contentOrNull
+                        ?: ""
+                    val sc = QueryScope.fromWire((item["scope"] as? JsonPrimitive)?.contentOrNull, defaultScope)
+                    val wt = (item["want_tables"] as? JsonPrimitive)?.booleanOrNull
+                        ?: (item["wantTables"] as? JsonPrimitive)?.booleanOrNull
+                        ?: true
+                    Triple(qText, sc, wt)
+                }
+                else -> continue
+            }
+            val cleanQ = qRaw.trim().replace(WHITESPACE_REGEX, " ")
+            if (cleanQ.isEmpty()) continue
+            val key = cleanQ.lowercase() to scope
+            if (seen.add(key)) {
+                out.add(PlannedQuery(q = cleanQ, scope = scope, wantTables = wantTables))
+                if (out.size >= maxQueries) break
+            }
+        }
+        return out
+    }
+
+    fun parseRetrievalPlan(
+        raw: String,
+        fallbackQuery: String,
+        maxQueries: Int = 5
+    ): RetrievalPlan {
+        val fallback = fallbackQuery.trim()
+        val obj = parseJsonObject(raw) ?: return RetrievalPlan(
+            intent = "general",
+            facets = if (fallback.isNotEmpty()) listOf(fallback.take(120)) else emptyList(),
+            queries = if (fallback.isNotEmpty()) listOf(PlannedQuery(fallback, QueryScope.BOTH, true)) else emptyList(),
+            rawOk = false
+        )
+
+        val rawIntent = (obj["intent"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val intent = if (rawIntent in VALID_INTENTS) rawIntent else "general"
+
+        val facets = buildList {
+            val rawFacets = obj["facets"] as? JsonArray
+            rawFacets?.forEach { el ->
+                val f = (el as? JsonPrimitive)?.contentOrNull?.trim()?.replace(WHITESPACE_REGEX, " ").orEmpty()
+                if (f.isNotEmpty() && f !in this && size < 8) add(f)
+            }
+        }
+
+        val defaultScope = when (intent) {
+            "ddx", "diagnosis", "workup" -> QueryScope.MEDICAL
+            "dosing", "interaction" -> QueryScope.DRUG
+            else -> QueryScope.BOTH
+        }
+        val queries = cleanPlannedQueries(obj["queries"], maxQueries = maxQueries, defaultScope = defaultScope)
+            .ifEmpty {
+                if (fallback.isNotEmpty()) listOf(PlannedQuery(fallback, defaultScope, true)) else emptyList()
+            }
+
+        val needDrug = (obj["need_drug_monographs"] as? JsonPrimitive)?.booleanOrNull
+            ?: (obj["needDrugMonographs"] as? JsonPrimitive)?.booleanOrNull
+            ?: false
+        val needCalc = (obj["need_calculator"] as? JsonPrimitive)?.booleanOrNull
+            ?: (obj["needCalculator"] as? JsonPrimitive)?.booleanOrNull
+            ?: false
+
+        return RetrievalPlan(
+            intent = intent,
+            facets = facets,
+            queries = queries,
+            needDrugMonographs = needDrug,
+            needCalculator = needCalc,
+            rawOk = true
+        )
+    }
+
+    fun parseSelectionDecision(
+        raw: String,
+        validSectionKeys: Set<String>,
+        validTableKeys: Set<String>,
+        maxSections: Int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+        maxTables: Int = DEFAULT_MAX_SYNTHESIS_TABLES,
+        maxGaps: Int = 2
+    ): SelectionDecision {
+        val obj = parseJsonObject(raw) ?: return SelectionDecision(rawOk = false)
+
+        fun filterKeys(el: JsonElement?, allowed: Set<String>, limit: Int): List<String> {
+            val arr = el as? JsonArray ?: return emptyList()
+            val out = ArrayList<String>(minOf(limit, arr.size))
+            val seen = HashSet<String>()
+            for (item in arr) {
+                val key = (item as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                if (key in allowed && seen.add(key)) {
+                    out.add(key)
+                    if (out.size >= limit) break
+                }
+            }
+            return out
+        }
+
+        return SelectionDecision(
+            keepSections = filterKeys(obj["keep_sections"] ?: obj["keepSections"], validSectionKeys, maxSections),
+            keepTables = filterKeys(obj["keep_tables"] ?: obj["keepTables"], validTableKeys, maxTables),
+            gapQueries = cleanPlannedQueries(obj["gap_queries"] ?: obj["gapQueries"], maxGaps, QueryScope.MEDICAL),
+            rawOk = true
+        )
+    }
+
+    /**
+     * Format the last [maxTurns] prior user/assistant pairs for Planner/Selector context ONLY.
+     * Stage 2 Synthesis stays strictly closed-book on `<retrieved_evidence>`.
+     */
+    fun formatRecentHistory(
+        chatHistory: List<MessageEntity>,
+        currentQuestion: String = "",
+        maxTurns: Int = 4,
+        maxAssistantChars: Int = 400,
+        maxUserChars: Int = 300
+    ): String {
+        val filtered = mutableListOf<Pair<String, String>>()
+        for (msg in chatHistory) {
+            if (msg.isError) continue
+            val role = msg.role.lowercase()
+            if (role != "user" && role != "assistant") continue
+            val text = ReasoningTokenSanitizer.stripReasoning(msg.content)
+                .trim()
+                .replace(WHITESPACE_REGEX, " ")
+            if (text.isEmpty()) continue
+            filtered.add(role to text)
+        }
+        val curNorm = currentQuestion.trim().replace(WHITESPACE_REGEX, " ")
+        if (filtered.isNotEmpty() && filtered.last().first == "user" && (curNorm.isEmpty() || filtered.last().second == curNorm)) {
+            filtered.removeAt(filtered.lastIndex)
+        }
+        if (filtered.isEmpty()) return ""
+        val window = filtered.takeLast(maxTurns.coerceAtLeast(1) * 2)
+        return window.joinToString("\n") { (role, text) ->
+            val cap = if (role == "user") maxUserChars else maxAssistantChars
+            val clipped = if (text.length <= cap) text else text.take((cap - 3).coerceAtLeast(0)).trimEnd() + "..."
+            val label = if (role == "user") "Clinician" else "Assistant"
+            "$label: $clipped"
+        }
+    }
+
+    fun formatPlannerUserPrompt(
+        question: String,
+        patientBlock: String = "",
+        historyBlock: String = ""
+    ): String = buildString {
+        if (patientBlock.isNotBlank()) {
+            appendLine("<active_patient_profile>")
+            appendLine(patientBlock.trim())
+            appendLine("</active_patient_profile>")
+            appendLine()
+        }
+        if (historyBlock.isNotBlank()) {
+            appendLine("<recent_conversation>")
+            appendLine(historyBlock.trim())
+            appendLine("</recent_conversation>")
+            appendLine()
+        }
+        appendLine("<clinical_inquiry>")
+        appendLine(question.trim())
+        append("</clinical_inquiry>")
+    }
+
+    fun formatSelectorUserPrompt(
+        question: String,
+        plan: RetrievalPlan,
+        sectionEntries: List<Pair<String, String>>,
+        tableEntries: List<Pair<String, String>>,
+        patientBlock: String = "",
+        historyBlock: String = ""
+    ): String = buildString {
+        if (patientBlock.isNotBlank()) {
+            appendLine("<active_patient_profile>")
+            appendLine(patientBlock.trim())
+            appendLine("</active_patient_profile>")
+            appendLine()
+        }
+        if (historyBlock.isNotBlank()) {
+            appendLine("<recent_conversation>")
+            appendLine(historyBlock.trim())
+            appendLine("</recent_conversation>")
+            appendLine()
+        }
+        appendLine("<clinical_inquiry>")
+        appendLine(question.trim())
+        appendLine("</clinical_inquiry>")
+        appendLine()
+        appendLine("<intent>${plan.intent}</intent>")
+        appendLine("<facets>")
+        plan.facets.forEach { appendLine("- $it") }
+        appendLine("</facets>")
+        appendLine()
+        appendLine("<candidate_evidence>")
+        if (sectionEntries.isNotEmpty()) {
+            appendLine("SECTIONS:")
+            sectionEntries.forEach { (key, desc) -> appendLine("[$key] $desc") }
+        }
+        if (tableEntries.isNotEmpty()) {
+            appendLine("TABLES:")
+            tableEntries.forEach { (key, desc) -> appendLine("[$key] $desc") }
+        }
+        if (sectionEntries.isEmpty() && tableEntries.isEmpty()) {
+            appendLine("(no candidates found)")
+        }
+        append("</candidate_evidence>")
+    }
+
+    private fun trimAtBoundary(text: String, limit: Int): Pair<String, Boolean> {
+        val s = text.trim()
+        if (limit <= 0 || s.length <= limit) return s to false
+        val nlMarker = "\n[... truncated for evidence budget ...]"
+        val spMarker = " [... truncated for evidence budget ...]"
+        val innerLimit = (limit - maxOf(nlMarker.length, spMarker.length)).coerceAtLeast(1)
+        val head = s.take(innerLimit)
+        val minCut = (innerLimit * 0.70).toInt()
+        val nl = head.lastIndexOf('\n').takeIf { it >= minCut } ?: -1
+        if (nl != -1) {
+            return (head.substring(0, nl).trimEnd() + nlMarker) to true
+        }
+        val sent = maxOf(
+            head.lastIndexOf(". ").takeIf { it >= minCut } ?: -1,
+            head.lastIndexOf("; ").takeIf { it >= minCut } ?: -1
+        )
+        if (sent != -1) {
+            return (head.substring(0, sent + 1).trimEnd() + spMarker) to true
+        }
+        val ws = head.lastIndexOf(' ').takeIf { it >= minCut } ?: -1
+        val cut = if (ws != -1) ws else innerLimit
+        return (head.substring(0, cut).trimEnd() + spMarker) to true
+    }
+
+    fun packEvidenceBudget(
+        sections: List<FetchedSection>,
+        graphics: List<FetchedGraphic>,
+        maxTotalChars: Int = DEFAULT_MAX_EVIDENCE_CHARS,
+        maxSectionChars: Int = DEFAULT_MAX_SECTION_CHARS,
+        maxTableChars: Int = DEFAULT_MAX_TABLE_CHARS,
+        maxSections: Int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+        maxTables: Int = DEFAULT_MAX_SYNTHESIS_TABLES
+    ): Triple<List<FetchedSection>, List<FetchedGraphic>, EvidenceBudgetStats> {
+        val hasReal = sections.any { !it.contentSnippet.trimStart().startsWith(SUBSUMED_MARKER) }
+        var droppedStubs = 0
+        val realSections = sections.filter { sec ->
+            if (hasReal && sec.contentSnippet.trimStart().startsWith(SUBSUMED_MARKER)) {
+                droppedStubs++
+                false
+            } else {
+                true
+            }
+        }
+        val pickedSecs = realSections.take(maxSections)
+        val pickedTbls = graphics.take(maxTables)
+
+        val tableReserve = minOf(
+            (maxTotalChars * 0.35).toInt(),
+            pickedTbls.sumOf { minOf(it.markdown.trim().length, maxTableChars) }
+        )
+        val secBudgetTotal = (maxTotalChars - tableReserve).coerceAtLeast(0)
+
+        var usedChars = 0
+        var trimmedSecs = 0
+        var trimmedTbls = 0
+        val outSecs = ArrayList<FetchedSection>(pickedSecs.size)
+        val outTbls = ArrayList<FetchedGraphic>(pickedTbls.size)
+
+        for (sec in pickedSecs) {
+            val remaining = secBudgetTotal - usedChars
+            if (remaining < 400 && outSecs.isNotEmpty()) break
+            val cap = minOf(maxSectionChars, remaining.coerceAtLeast(400))
+            val (snippet, trimmed) = trimAtBoundary(sec.contentSnippet, cap)
+            if (trimmed) trimmedSecs++
+            outSecs.add(sec.copy(contentSnippet = snippet))
+            usedChars += snippet.length
+        }
+
+        for (gfx in pickedTbls) {
+            val remaining = maxTotalChars - usedChars
+            if (remaining < 300 && outTbls.isNotEmpty()) break
+            val cap = minOf(maxTableChars, remaining.coerceAtLeast(300))
+            val (md, trimmed) = trimAtBoundary(gfx.markdown, cap)
+            if (trimmed) trimmedTbls++
+            outTbls.add(gfx.copy(markdown = md))
+            usedChars += md.length
+        }
+
+        return Triple(
+            outSecs,
+            outTbls,
+            EvidenceBudgetStats(
+                sectionsIn = sections.size,
+                sectionsOut = outSecs.size,
+                sectionsTrimmed = trimmedSecs,
+                tablesIn = graphics.size,
+                tablesOut = outTbls.size,
+                tablesTrimmed = trimmedTbls,
+                totalChars = usedChars,
+                droppedStubs = droppedStubs
+            )
+        )
+    }
+
+    fun isTransientError(error: Throwable): Boolean {
+        if (error is kotlinx.coroutines.CancellationException) return false
+        val name = (error::class.simpleName ?: "").lowercase()
+        if ("timeout" in name || "connection" in name || "eof" in name || "socket" in name) return true
+        val msg = (error.message ?: "").lowercase()
+        return TRANSIENT_MARKERS.any { it in msg }
+    }
+}

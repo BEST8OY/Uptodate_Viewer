@@ -1,0 +1,13 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+artifacts/
+embedding_phase0/
+*.log
+eval_*.json
+*.sqlite
+*.db
+clinref_m2.zip
