@@ -132,6 +132,7 @@ fun AiSettingsScreen(
         onUpdateMaxTokens = { viewModel.updateMaxTokens(it) },
         onUpdateProviderSettings = { viewModel.updateProviderSettings(it) },
         onUpdatePlannerModel = { viewModel.updatePlannerModel(it) },
+        onUpdatePlannerThinkingLevel = { viewModel.updatePlannerThinkingLevel(it) },
         embeddingPackStatus = embeddingPackStatus,
         onRefreshEmbeddingStatus = { viewModel.refreshEmbeddingPackStatus() },
         modifier = modifier
@@ -161,6 +162,7 @@ fun AiSettingsContent(
     onUpdateProviderSettings: (ProviderSettings) -> Unit,
     modifier: Modifier = Modifier,
     onUpdatePlannerModel: (String) -> Unit = {},
+    onUpdatePlannerThinkingLevel: (String?) -> Unit = {},
     embeddingPackStatus: EmbeddingPackStatus = EmbeddingPackStatus.UNAVAILABLE,
     onRefreshEmbeddingStatus: () -> Unit = {}
 ) {
@@ -505,7 +507,7 @@ fun AiSettingsContent(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "Optional fast model override for query planning and evidence selection (uses your primary model with low thinking when blank).",
+                            text = "Optional fast model override for query planning and evidence selection (uses your primary model when blank).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -520,6 +522,21 @@ fun AiSettingsContent(
                             lineLimits = TextFieldLineLimits.SingleLine,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        if (configuration.provider == AiProvider.GOOGLE || configuration.provider == AiProvider.OPENAI) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            SettingsChipGroup(
+                                title = if (configuration.provider == AiProvider.GOOGLE) {
+                                    "Planner Thinking Level"
+                                } else {
+                                    "Planner Reasoning Effort"
+                                },
+                                options = listOf(null, "low", "medium", "high"),
+                                selectedOption = configuration.plannerThinkingLevel,
+                                onOptionSelected = onUpdatePlannerThinkingLevel,
+                                labelProvider = { it?.replaceFirstChar { c -> c.uppercase() } ?: "Default" },
+                                helperText = "Default inherits your primary model setting."
+                            )
+                        }
                     }
                 }
 

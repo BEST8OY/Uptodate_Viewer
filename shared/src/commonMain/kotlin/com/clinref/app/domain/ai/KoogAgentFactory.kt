@@ -55,9 +55,9 @@ class KoogAgentFactory(
     }
 
     /**
-     * Resolves an optional lightweight runtime for Planner & Selector steps (Osler-style).
-     * Uses [AiConfiguration.plannerModel] when set; otherwise reuses the primary model with
-     * `temperature = 0.0`, `maxTokens = 2048`, and `thinkingLevel = "low"` for Google Gemini.
+     * Resolves the runtime for Planner & Selector steps.
+     * Uses [AiConfiguration.plannerModel] when set and honors [AiConfiguration.plannerThinkingLevel]
+     * (`"low"`, `"medium"`, `"high"`, or `null` to inherit the primary model's thinking setting).
      */
     suspend fun resolvePlannerRuntime(config: AiConfiguration): Triple<PromptExecutor, LLModel, LLMParams?>? {
         val plannerConfig = if (config.plannerModel.isNotBlank()) {
@@ -65,14 +65,34 @@ class KoogAgentFactory(
         } else {
             config
         }
+        val level = config.plannerThinkingLevel
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it == "low" || it == "medium" || it == "high" }
+        // Only cap output tokens at 2048 when explicitly running low thinking; higher/default
+        // thinking shares maxOutputTokens on Gemini and would truncate planner/selector JSON.
+        val plannerMaxTokens = if (level == "low") 2048 else maxOf(plannerConfig.maxTokens, 2048)
         val tunedSettings = when (val ps = plannerConfig.providerSettings) {
-            is ProviderSettings.Google -> ps.copy(
-                temperature = 0f,
-                maxTokens = 2048,
-                includeThoughts = true,
-                thinkingBudget = null,
-                thinkingLevel = "low"
-            )
+            is ProviderSettings.Google -> if (level != null) {
+                ps.copy(
+                    temperature = 0f,
+                    maxTokens = plannerMaxTokens,
+                    includeThoughts = true,
+                    thinkingBudget = null,
+                    thinkingLevel = level
+                )
+            } else {
+                ps.copy(temperature = 0f, maxTokens = plannerMaxTokens)
+            }
+            is ProviderSettings.OpenAI -> if (level != null) {
+                ps.copy(
+                    temperature = 0f,
+                    maxTokens = plannerMaxTokens,
+                    reasoningEffort = level
+                )
+            } else {
+                ps.copy(temperature = 0f, maxTokens = plannerMaxTokens)
+            }
             else -> ps.withCommonParams(temperature = 0f, maxTokens = 2048)
         }
         return resolveRuntime(plannerConfig.copy(providerSettings = tunedSettings))

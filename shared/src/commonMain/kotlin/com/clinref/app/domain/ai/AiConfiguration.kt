@@ -9,7 +9,9 @@ data class AiConfiguration(
     val model: String = "",
     val providerSettings: ProviderSettings = ProviderSettings.OpenAI(),
     val isConfigured: Boolean = false,
-    val plannerModel: String = ""
+    val plannerModel: String = "",
+    /** Optional thinking/reasoning level override for Planner & Selector ("low", "medium", "high", or null to inherit primary model). */
+    val plannerThinkingLevel: String? = null
 ) {
     // Convenience accessors for common settings
     val temperature: Float get() = providerSettings.temperature

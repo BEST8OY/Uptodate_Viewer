@@ -180,12 +180,19 @@ class SettingsViewModelTest {
         advanceUntilIdle()
 
         viewModel.updatePlannerModel("  gpt-4o-mini  ")
+        viewModel.updatePlannerThinkingLevel("MEDIUM")
         viewModel.save()
         advanceUntilIdle()
 
         val saved = securePreferences.loadConfiguration()
         assertEquals("gpt-4o-mini", saved.plannerModel)
+        assertEquals("medium", saved.plannerThinkingLevel)
         assertEquals("sk-openai-key", securePreferences.getApiKey(AiProvider.OPENAI))
+
+        viewModel.updatePlannerThinkingLevel(null)
+        viewModel.save()
+        advanceUntilIdle()
+        assertEquals(null, securePreferences.loadConfiguration().plannerThinkingLevel)
     }
 
     @Test

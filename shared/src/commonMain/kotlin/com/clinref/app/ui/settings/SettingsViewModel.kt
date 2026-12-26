@@ -109,6 +109,11 @@ class SettingsViewModel(
         _configuration.value = _configuration.value.copy(plannerModel = model.trim())
     }
 
+    fun updatePlannerThinkingLevel(level: String?) {
+        val normalized = level?.trim()?.lowercase()?.takeIf { it == "low" || it == "medium" || it == "high" }
+        _configuration.value = _configuration.value.copy(plannerThinkingLevel = normalized)
+    }
+
     private fun updateCommonParams(temperature: Float? = null, maxTokens: Int? = null) {
         val current = _configuration.value
         _configuration.value = current.copy(
