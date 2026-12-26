@@ -136,9 +136,16 @@ class ClinicalOrchestratorTest {
         )
         assertEquals(1, plannerExec.executePrompts.size) // planner only (selector skipped)
         assertEquals(1, synthExec.streamPrompts.size)
+        val synthPromptText = synthExec.streamPrompts.single().messages.joinToString("\n") { it.textContent() }
+        assertTrue("[Topic: Apixaban: Drug information]" in synthPromptText)
+        assertTrue("[Topic: F1]" !in synthPromptText)
         assertEquals("**Apixaban is dosed 5 mg twice daily.**", res.content)
         assertEquals(listOf("85642"), res.topicRefs.map { it.topicId })
+        assertEquals(listOf("F1"), res.topicRefs.map { it.sectionId })
+        assertEquals(listOf("Apixaban: Drug information"), res.topicRefs.map { it.topicTitle })
+        assertEquals(listOf("Dosing"), res.topicRefs.map { it.label })
         val uiState = streamingManager.uiState.value
+        assertEquals(listOf("Apixaban: Drug information"), uiState.discoveredSources.map { it.title })
         assertEquals(
             listOf("Plan Queries", "Search UpToDate", "Synthesize Clinical Guidance"),
             uiState.steps.map { it.title }

@@ -286,11 +286,37 @@ class ClinicalOrchestrator(
         }
 
         // 5. Hard Stage 2 Evidence Budget (56 KB default, 72 KB drug intents, 96 KB ddx / >=4 queries)
+        val knownTopicTitles = HashMap<String, String>(pickedSections.size)
+        pickedSections.forEach { s ->
+            if (s.topicId.isNotBlank() && s.topicTitle.isNotBlank()) {
+                knownTopicTitles.putIfAbsent(s.topicId, s.topicTitle)
+            }
+        }
         val rawSections = pickedSections.map { s ->
-            FetchedSection(s.topicId, s.sectionId, s.topicTitle, s.heading, s.fullMarkdown, s.score.toDouble())
+            FetchedSection(
+                topicId = s.topicId,
+                topicTitle = s.topicTitle,
+                sectionId = s.sectionId,
+                sectionTitle = s.heading,
+                contentSnippet = s.fullMarkdown,
+                relevanceScore = s.score.toDouble()
+            )
         }
         val rawGraphics = pickedTables.map { t ->
-            FetchedGraphic(AiJsonUtils.cleanGraphicId(t.graphicId), t.title, t.parentTopicId, "", t.fullMarkdown, t.score.toDouble())
+            val pid = t.parentTopicId.trim()
+            val parentTopicTitle = if (pid.isNotEmpty()) {
+                knownTopicTitles.getOrPut(pid) { medicalDatabaseTools.getTopicTitle(pid).orEmpty() }
+            } else {
+                ""
+            }
+            FetchedGraphic(
+                graphicId = AiJsonUtils.cleanGraphicId(t.graphicId),
+                title = t.title,
+                markdown = t.fullMarkdown,
+                topicId = pid,
+                topicTitle = parentTopicTitle,
+                relevanceScore = t.score.toDouble()
+            )
         }
         val effMaxChars = PlannedRetrieval.maxEvidenceCharsForIntent(plan.intent, maxEvidenceChars, plan.queries.size)
         val effMaxSecChars = PlannedRetrieval.maxSectionCharsForIntent(plan.intent)
@@ -341,7 +367,7 @@ class ClinicalOrchestrator(
         }
 
         // Citations are ALWAYS deterministically derived from the exact budgeted evidence sent to Stage 2.
-        val topicRefs = buildBudgetedTopicRefs(cappedSecs, cappedTbls)
+        val topicRefs = buildBudgetedTopicRefs(cappedSecs)
         val graphicRefs = cappedTbls.map { g ->
             GraphicRef(
                 graphicId = AiJsonUtils.cleanGraphicId(g.graphicId),
@@ -414,12 +440,6 @@ class ClinicalOrchestrator(
             topicTitles.putIfAbsent(sec.topicId, sec.topicTitle.ifBlank { sec.topicId })
             topicSectionCounts.getOrPut(sec.topicId) { LinkedHashSet() }.add(sec.sectionId)
         }
-        for (gfx in graphics) {
-            val pid = gfx.topicId.trim()
-            if (pid.isNotEmpty() && !topicTitles.containsKey(pid)) {
-                topicTitles[pid] = medicalDatabaseTools.getTopicTitle(pid).orEmpty().ifBlank { pid }
-            }
-        }
         val out = ArrayList<StreamingManager.DiscoveredSource>(topicTitles.size + graphics.size)
         for ((tid, title) in topicTitles) {
             out.add(
@@ -457,26 +477,24 @@ class ClinicalOrchestrator(
     }
 
     private fun buildBudgetedTopicRefs(
-        sections: List<FetchedSection>,
-        graphics: List<FetchedGraphic>
+        sections: List<FetchedSection>
     ): List<TopicRef> {
-        val out = ArrayList<TopicRef>(sections.size + graphics.size)
+        val out = ArrayList<TopicRef>(sections.size)
         val seenPairs = HashSet<Pair<String, String>>()
-        val seenTopics = HashSet<String>()
         for (sec in sections) {
             if (!seenPairs.add(sec.topicId to sec.sectionId)) continue
-            seenTopics.add(sec.topicId)
             val cleanSecId = if (sec.sectionId.equals("FULL", ignoreCase = true)) "" else sec.sectionId
             val label = sec.sectionTitle.trimStart('-', '–', '—', ' ').trim()
                 .ifBlank { sec.topicTitle.ifBlank { sec.topicId } }
-            out.add(TopicRef(sec.topicId, cleanSecId, label, sec.topicTitle, isGraphic = false))
-        }
-        for (gfx in graphics) {
-            val pid = gfx.topicId.trim()
-            if (pid.isNotEmpty() && seenTopics.add(pid)) {
-                val pTitle = medicalDatabaseTools.getTopicTitle(pid).orEmpty().ifBlank { pid }
-                out.add(TopicRef(pid, "", pTitle, pTitle, isGraphic = false))
-            }
+            out.add(
+                TopicRef(
+                    topicId = sec.topicId,
+                    sectionId = cleanSecId,
+                    label = label,
+                    topicTitle = sec.topicTitle,
+                    isGraphic = false
+                )
+            )
         }
         return out
     }

@@ -144,9 +144,9 @@ class PlannedRetrievalTest {
     @Test
     fun packEvidenceBudgetCapsTotalAndDropsStubs() {
         val secs = listOf(
-            FetchedSection("1", "H1", "T", "S1", "A".repeat(1000) + ". " + "B".repeat(1000)),
-            FetchedSection("1", "H2", "T", "Stub", "(Content included in section [H1] above)"),
-            FetchedSection("2", "H1", "T2", "S2", "C".repeat(3000))
+            FetchedSection(topicId = "1", topicTitle = "T", sectionId = "H1", sectionTitle = "S1", contentSnippet = "A".repeat(1000) + ". " + "B".repeat(1000)),
+            FetchedSection(topicId = "1", topicTitle = "T", sectionId = "H2", sectionTitle = "Stub", contentSnippet = "(Content included in section [H1] above)"),
+            FetchedSection(topicId = "2", topicTitle = "T2", sectionId = "H1", sectionTitle = "S2", contentSnippet = "C".repeat(3000))
         )
         val tbls = listOf(
             FetchedGraphic("67943", "DDx", markdown = "Row 1\n".repeat(200))
@@ -238,6 +238,7 @@ class PlannedRetrievalTest {
             mutableListOf("**Opportunistic infection and GPA are leading considerations.**")
         )
         val orchestrator = ClinicalOrchestrator(medicalDatabaseTools = tools, semanticRetrievalService = null)
+        val streamingManager = StreamingManager()
         val result = orchestrator.runTurn(
             question = "ddx 49yo steroids vasculitis brain lung",
             patientProfile = PatientProfile(),
@@ -245,18 +246,38 @@ class PlannedRetrievalTest {
             executor = synthExec,
             model = testModel,
             providerParams = null,
-            streamingManager = StreamingManager(),
+            streamingManager = streamingManager,
             plannerExecutor = plannerExec,
             plannerModel = testModel
         )
 
         assertEquals(2, plannerExec.prompts.size)
         assertEquals(1, synthExec.prompts.size)
+        val synthPromptText = synthExec.prompts.single().messages.joinToString("\n") { it.textContent() }
+        assertTrue("[Topic: GPA and MPA]" in synthPromptText)
+        assertTrue("| Nocardia | Immunocompromised |" in synthPromptText)
+        assertTrue("Table: DDx cavitary lung lesions [Topic: Pulmonary nodule]:" in synthPromptText)
+        assertFalse("[Topic: H1]" in synthPromptText)
+        assertFalse("Table: DDx cavitary lung lesions:\n6986" in synthPromptText)
         val refTopicIds = result.topicRefs.map { it.topicId }.toSet()
         assertTrue("3117" in refTopicIds)
         assertTrue("5514" in refTopicIds)
+        assertFalse("6986" in refTopicIds) // table-only parent stays attached to GraphicRef, not duplicated as an article
         assertFalse("9999" in refTopicIds)
+        val gpaRef = result.topicRefs.first { it.topicId == "3117" }
+        assertEquals("H1", gpaRef.sectionId)
+        assertEquals("GPA and MPA", gpaRef.topicTitle)
+        assertEquals("CLINICAL MANIFESTATIONS", gpaRef.label)
         assertEquals(listOf("67943"), result.graphicRefs.map { it.graphicId })
+        assertEquals(listOf("6986"), result.graphicRefs.map { it.topicId })
+        val uiState = streamingManager.uiState.value
+        assertEquals(2, uiState.topicsConsultedCount)
+        val discoveredTitles = uiState.discoveredSources.map { it.title }
+        assertTrue("GPA and MPA" in discoveredTitles)
+        assertTrue("Nocardia infections" in discoveredTitles)
+        assertTrue("DDx cavitary lung lesions" in discoveredTitles)
+        assertFalse("Pulmonary nodule" in discoveredTitles)
+        assertFalse("H1" in discoveredTitles)
     }
 
     @Test
