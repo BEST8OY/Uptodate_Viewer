@@ -16,6 +16,7 @@ class ContentRepository(
         val topicType: String = "",
         val graphics: List<ContentDao.GraphicMeta> = emptyList(),
         val relatedTopics: List<ContentDao.TopicMeta> = emptyList(),
+        val relatedCalculators: List<ContentDao.TopicMeta> = emptyList(),
         val contributors: List<ContributorGroup>? = null
     )
 
@@ -39,6 +40,7 @@ class ContentRepository(
             topicType = content.topicType,
             graphics = content.graphics,
             relatedTopics = content.relatedTopics,
+            relatedCalculators = content.relatedCalculators,
             contributors = content.contributors
         )
     }

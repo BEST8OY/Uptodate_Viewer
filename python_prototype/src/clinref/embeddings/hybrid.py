@@ -1046,7 +1046,9 @@ class LocalHybridRetriever:
         )
 
         t_f = time.perf_counter()
-        sections, tables = _materialize_candidates(
+        want_inline_tables = any(wt for _, _, wt in normalized) or intent == "ddx"
+        allow_drugs = any(sc != "medical" for _, sc, _ in normalized)
+        sections, tables, enrich_stats = _materialize_candidates(
             chosen_sec_hits,
             chosen_tbl_hits,
             tools_mod=tools_mod,
@@ -1054,6 +1056,10 @@ class LocalHybridRetriever:
             topic_subtype_by_id=self._topic_subtype_by_id,
             m1_parent_by_gid={gid: meta["parent_topic_id"] for gid, meta in m1_table_meta.items()},
             excerpt_chars=excerpt_chars,
+            want_inline_tables=want_inline_tables,
+            allow_drugs=allow_drugs,
+            need_calculator=need_calculator,
+            max_inline_tables=4,
         )
         fetch_ms = (time.perf_counter() - t_f) * 1000.0
         total_ms = (time.perf_counter() - t_total) * 1000.0
@@ -1074,6 +1080,7 @@ class LocalHybridRetriever:
                 "filtered_drugs": filtered_drugs,
                 "candidate_sections": len(sections),
                 "candidate_tables": len(tables),
+                **enrich_stats,
                 "per_query": per_query_telemetry,
             },
         )
@@ -1221,6 +1228,10 @@ def _compact_preview(text: str, limit: int) -> str:
     return clean[: max(0, limit - 3)].rstrip() + "..."
 
 
+_RELATED_MEDICAL_SUBTYPES = frozenset({"medical_review", "medical_society_guidelines"})
+_RELATED_DRUG_SUBTYPES = frozenset({"drug_general", "drug_pediatric"})
+
+
 def _materialize_candidates(
     chosen_secs: Sequence[tuple[str, VectorHit]],
     chosen_tbls: Sequence[tuple[str, VectorHit, bool]],
@@ -1230,8 +1241,17 @@ def _materialize_candidates(
     topic_subtype_by_id: Mapping[str, str],
     m1_parent_by_gid: Mapping[str, str],
     excerpt_chars: int = 260,
-) -> tuple[list[PlannedCandidateSection], list[PlannedCandidateTable]]:
-    """Fetch section/table markdown once per unique entity, caching full payloads for promotion."""
+    want_inline_tables: bool = True,
+    allow_drugs: bool = True,
+    need_calculator: bool = False,
+    max_inline_tables: int = 4,
+    max_linked_calcs: int = 2,
+) -> tuple[list[PlannedCandidateSection], list[PlannedCandidateTable], dict[str, int]]:
+    """Fetch section/table markdown once per unique entity and apply zero-rebuild DB hints:
+    - Inline `graphic_table` backfill/boost from kept sections (`#3`).
+    - Allowlisted `relatedTopics` consensus boost on already-retrieved candidates (`#2`).
+    - Linked `relatedCalculators` backfill when `need_calculator=True` (`#5`).
+    """
     # Batch section IDs by topic so each topic triggers a single SQLite read.
     sids_by_topic: dict[str, list[str]] = {}
     for _, hit in chosen_secs:
@@ -1257,8 +1277,32 @@ def _materialize_candidates(
             )
             topic_payloads[tid] = (raw, raw_dict, md, res_json, ok)
 
+    # Accumulate non-serialized hints from the already-decompressed topic payloads.
+    allowed_rel_subtypes = (
+        _RELATED_MEDICAL_SUBTYPES | _RELATED_DRUG_SUBTYPES if allow_drugs else _RELATED_MEDICAL_SUBTYPES
+    )
+    related_sources_by_dst: dict[str, set[str]] = {}
+    linked_calc_ids: list[str] = []
+    seen_calc_ids: set[str] = set()
+    for src_tid, (raw, _, _, _, ok) in topic_payloads.items():
+        if not ok or raw is None:
+            continue
+        for rel in getattr(raw, "_related_topics", ()) or ():
+            dst_tid = str(rel.get("id") or "").strip()
+            dst_sub = str(rel.get("subtype") or "").strip()
+            if dst_tid and dst_tid != src_tid and (not dst_sub or dst_sub in allowed_rel_subtypes):
+                related_sources_by_dst.setdefault(dst_tid, set()).add(src_tid)
+        if need_calculator:
+            for cid in getattr(raw, "_related_calc_ids", ()) or ():
+                if cid and cid not in sids_by_topic and cid not in seen_calc_ids:
+                    seen_calc_ids.add(cid)
+                    linked_calc_ids.append(cid)
+
     out_secs: list[PlannedCandidateSection] = []
+    inline_tbl_cite: dict[str, tuple[float, str, str]] = {}  # gid -> (best_sec_score, parent_tid, query_origin)
+    inline_tbl_citers: dict[str, set[str]] = {}
     idx_s = 1
+    boosted_topics: set[str] = set()
     for q_origin, hit in chosen_secs:
         sid = (hit.section_id or "").strip()
         payload = topic_payloads.get(hit.topic_id)
@@ -1283,6 +1327,11 @@ def _materialize_candidates(
         )
         heading = str(sec_titles.get(sid) or hit.heading or sid).lstrip("-–— ").strip()
         sub = hit.subtype or topic_subtype_by_id.get(hit.topic_id, "")
+        score = float(hit.score)
+        consensus = len(related_sources_by_dst.get(hit.topic_id, ()))
+        if consensus >= 2:
+            score = min(1.0, score + min(0.06, 0.03 * (consensus - 1)))
+            boosted_topics.add(hit.topic_id)
         out_secs.append(
             PlannedCandidateSection(
                 key=f"S{idx_s}",
@@ -1292,7 +1341,7 @@ def _materialize_candidates(
                 section_id=sid,
                 heading=heading,
                 excerpt=_compact_preview(excerpt, excerpt_chars),
-                score=hit.score,
+                score=score,
                 query_origin=q_origin,
                 full_markdown=excerpt.strip(),
                 raw_obj=raw,
@@ -1300,9 +1349,47 @@ def _materialize_candidates(
                 ok=True,
             )
         )
+        if want_inline_tables and raw is not None:
+            for gid in (getattr(raw, "_inline_table_ids", None) or {}).get(sid, ()):
+                inline_tbl_citers.setdefault(gid, set()).add(hit.topic_id)
+                prev = inline_tbl_cite.get(gid)
+                if prev is None or score > prev[0]:
+                    inline_tbl_cite[gid] = (score, hit.topic_id, q_origin)
         idx_s += 1
 
+    # #5 Append up to `max_linked_calcs` calculators explicitly referenced by retrieved topics.
+    linked_calcs_added = 0
+    if need_calculator and linked_calc_ids:
+        for cid in linked_calc_ids[:max_linked_calcs]:
+            raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
+                tools_mod.get_topic_overview,
+                {"topic_id": cid},
+            )
+            if not ok:
+                continue
+            ctitle = str(raw_dict.get("title") or topic_title_by_id.get(cid, cid)).strip()
+            out_secs.append(
+                PlannedCandidateSection(
+                    key=f"S{idx_s}",
+                    topic_id=cid,
+                    topic_title=ctitle,
+                    topic_subtype="calc_professional",
+                    section_id="FULL",
+                    heading=ctitle,
+                    excerpt=_compact_preview(md, excerpt_chars),
+                    score=0.78,
+                    query_origin="relatedCalculator",
+                    full_markdown=md.strip(),
+                    raw_obj=raw,
+                    res_json=res_json,
+                    ok=True,
+                )
+            )
+            idx_s += 1
+            linked_calcs_added += 1
+
     out_tbls: list[PlannedCandidateTable] = []
+    seen_gids: set[str] = set()
     idx_t = 1
     for q_origin, hit, from_m1 in chosen_tbls:
         gid = hit.id.strip()
@@ -1312,8 +1399,13 @@ def _materialize_candidates(
         )
         if not ok:
             continue
+        seen_gids.add(gid)
         title = str(raw_dict.get("title") or hit.title or f"Table {gid}").strip()
-        parent_tid = str(m1_parent_by_gid.get(gid) or hit.topic_id or "")
+        parent_tid = str(m1_parent_by_gid.get(gid) or (inline_tbl_cite.get(gid)[1] if gid in inline_tbl_cite else "") or hit.topic_id or "")
+        score = float(hit.score)
+        n_citers = len(inline_tbl_citers.get(gid, ()))
+        if n_citers > 0:
+            score = min(1.0, score + min(0.08, 0.04 * n_citers))
         out_tbls.append(
             PlannedCandidateTable(
                 key=f"T{idx_t}",
@@ -1321,7 +1413,7 @@ def _materialize_candidates(
                 title=title,
                 parent_topic_id=parent_tid,
                 excerpt=_compact_preview(md, excerpt_chars),
-                score=hit.score,
+                score=score,
                 query_origin=q_origin,
                 from_m1=from_m1,
                 full_markdown=md.strip(),
@@ -1332,7 +1424,50 @@ def _materialize_candidates(
         )
         idx_t += 1
 
-    return out_secs, out_tbls
+    # #3 Backfill up to `max_inline_tables` missing `graphic_table` items cited inside kept sections.
+    inline_tables_added = 0
+    if want_inline_tables and inline_tbl_cite:
+        missing = sorted(
+            ((gid, meta) for gid, meta in inline_tbl_cite.items() if gid not in seen_gids),
+            key=lambda item: (-item[1][0], item[0]),
+        )
+        for gid, (citing_score, parent_tid, q_origin) in missing:
+            if inline_tables_added >= max_inline_tables:
+                break
+            raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
+                tools_mod.get_graphic_content,
+                {"graphic_id": gid},
+            )
+            if not ok:
+                continue
+            seen_gids.add(gid)
+            title = str(raw_dict.get("title") or f"Table {gid}").strip()
+            derived_score = max(0.65, min(0.82, citing_score - 0.02))
+            out_tbls.append(
+                PlannedCandidateTable(
+                    key=f"T{idx_t}",
+                    graphic_id=gid,
+                    title=title,
+                    parent_topic_id=parent_tid,
+                    excerpt=_compact_preview(md, excerpt_chars),
+                    score=derived_score,
+                    query_origin=q_origin,
+                    from_m1=True,
+                    full_markdown=md.strip(),
+                    raw_obj=raw,
+                    res_json=res_json,
+                    ok=True,
+                )
+            )
+            idx_t += 1
+            inline_tables_added += 1
+
+    stats = {
+        "inline_tables_added": inline_tables_added,
+        "related_boosted_topics": len(boosted_topics),
+        "linked_calcs_added": linked_calcs_added,
+    }
+    return out_secs, out_tbls, stats
 
 
 def fanout_lexical_only(
@@ -1340,6 +1475,7 @@ def fanout_lexical_only(
     db: Any,
     *,
     intent: str = "general",
+    need_calculator: bool = False,
     max_candidate_sections: int = 36,
     max_candidate_tables: int = 16,
     max_sections_per_topic: int = 2,
@@ -1465,7 +1601,9 @@ def fanout_lexical_only(
 
     chosen_secs = _round_robin_sections((), per_q_secs, max_total=max_candidate_sections, max_per_topic=max_sections_per_topic)
     chosen_tbls = _round_robin_tables((), per_q_tbls, max_total=max_candidate_tables)
-    sections, tables = _materialize_candidates(
+    want_inline_tables = any(wt for _, _, wt in normalized) or intent == "ddx"
+    allow_drugs = any(sc != "medical" for _, sc, _ in normalized)
+    sections, tables, enrich_stats = _materialize_candidates(
         chosen_secs,
         chosen_tbls,
         tools_mod=tools_mod,
@@ -1473,6 +1611,10 @@ def fanout_lexical_only(
         topic_subtype_by_id=subtype_by_tid,
         m1_parent_by_gid=m1_parent_by_gid,
         excerpt_chars=excerpt_chars,
+        want_inline_tables=want_inline_tables,
+        allow_drugs=allow_drugs,
+        need_calculator=need_calculator,
+        max_inline_tables=4,
     )
     return PlannedCandidatePool(
         sections=sections,
@@ -1484,5 +1626,6 @@ def fanout_lexical_only(
             "total_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
             "candidate_sections": len(sections),
             "candidate_tables": len(tables),
+            **enrich_stats,
         },
     )

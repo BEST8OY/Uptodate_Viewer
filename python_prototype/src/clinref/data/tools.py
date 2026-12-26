@@ -11,7 +11,7 @@ import re
 from typing import Any, Dict, List, Optional, Union
 
 from langchain_core.tools import tool
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from clinref.data.database import BOILERPLATE_GRAPHIC_IDS, ClinRefDatabase
 from clinref.data.html_parser import (
@@ -145,6 +145,40 @@ class TopicOverviewResponse(BaseModel):
 TopicOverviewResult = TopicOverviewResponse
 
 
+_INLINE_TABLE_CLASS_RE = re.compile(
+    r"""class\s*=\s*["'][^"']*(?:\bgraphic_table\b[^"']*\bgraphicRef(\d+)\b|\bgraphicRef(\d+)\b[^"']*\bgraphic_table\b)[^"']*["']""",
+    re.IGNORECASE,
+)
+
+
+def extract_inline_table_ids(section_html: str, allowed_table_ids: set[str]) -> list[str]:
+    """Extract document-ordered inline `graphic_table` IDs from a section HTML slice."""
+    if not section_html or not allowed_table_ids:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _INLINE_TABLE_CLASS_RE.finditer(section_html):
+        gid = m.group(1) or m.group(2) or ""
+        if gid and gid in allowed_table_ids and gid not in BOILERPLATE_GRAPHIC_IDS and gid not in seen:
+            seen.add(gid)
+            out.append(gid)
+    return out
+
+
+def _extract_related_calc_ids(asset: dict) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in ((asset.get("relatedCalculators") or {}).get("topics") or []):
+        if not isinstance(entry, dict):
+            continue
+        info = entry.get("topicInfo") if isinstance(entry.get("topicInfo"), dict) else entry
+        cid = str(info.get("id") or "").strip()
+        if cid and cid not in seen and not info.get("hideInResults"):
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
 class TopicSectionsResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
     topicId: str = Field(default="", alias="topic_id")
@@ -161,6 +195,10 @@ class TopicSectionsResponse(BaseModel):
     omittedSections: Optional[List[str]] = Field(default_factory=list, alias="omitted_sections")
     truncated: Optional[bool] = None
     error: Optional[str] = None
+    # Non-serialized internal retrieval hints from the already-decompressed topic_asset JSON.
+    _inline_table_ids: Dict[str, List[str]] = PrivateAttr(default_factory=dict)
+    _related_topics: List[Dict[str, str]] = PrivateAttr(default_factory=list)
+    _related_calc_ids: List[str] = PrivateAttr(default_factory=list)
 
     @property
     def invalid_sections(self) -> Optional[List[str]]:
@@ -785,18 +823,35 @@ def get_topic_sections_text(
 
     t_type = ClinRefDatabase.get_topic_type(asset)
     clean_sids = [sid.strip().upper() for sid in raw_sids if isinstance(sid, str)]
+    allowed_table_ids = {
+        str(info["id"])
+        for info in _iter_graphic_infos(asset)
+        if info.get("subtype") == "graphic_table" and info.get("id")
+    }
+    related_topic_hints = [
+        {"id": str(t["id"]), "subtype": str(t.get("subtype") or "")}
+        for t in _iter_related_topics(asset)
+        if t.get("id") and not t.get("hideInResults")
+    ]
+    related_calc_ids = _extract_related_calc_ids(asset)
 
     # Explicit handling for calculator topic type or full text requests
     if t_type == "calc" or not outline_html or "FULL" in clean_sids or "ALL" in clean_sids:
         markdown = html_to_markdown(body_html)
         header = f"=== Calculator: {topic_title} ===" if t_type == "calc" else "=== Section: FULL ==="
         full_text = f"{header}\n{markdown}"
-        return TopicSectionsResponse(
+        resp = TopicSectionsResponse(
             topicId=clean_topic_id,
             topicTitle=topic_title,
             sectionTitles={"FULL": topic_title},
             markdown=full_text,
         )
+        inline_full = extract_inline_table_ids(body_html, allowed_table_ids)
+        if inline_full:
+            resp._inline_table_ids = {"FULL": inline_full}
+        resp._related_topics = related_topic_hints
+        resp._related_calc_ids = related_calc_ids
+        return resp
 
     if not raw_sids:
         return TopicSectionsResponse(
@@ -840,6 +895,7 @@ def get_topic_sections_text(
     sections_by_id = {str(s["id"]): s for s in raw_outline_sections if s.get("id")}
     sections_md = []
     section_titles = {}
+    inline_table_ids: Dict[str, List[str]] = {}
     omitted_sections = []
     successfully_extracted_ids = set()
     emitted_lead_in_ids = set()
@@ -868,6 +924,9 @@ def get_topic_sections_text(
             if section_html:
                 successfully_extracted_ids.add(section_id)
                 extracted_content_count += 1
+                sec_inline_tables = extract_inline_table_ids(section_html, allowed_table_ids)
+                if sec_inline_tables:
+                    inline_table_ids[section_id] = sec_inline_tables
                 body_md = html_to_markdown(section_html)
                 lead_in_block = _extract_parent_lead_in_block(
                     body_html,
@@ -887,7 +946,7 @@ def get_topic_sections_text(
             sections_md.append(sec_entry)
             section_titles[section_id] = title
 
-    return TopicSectionsResponse(
+    resp = TopicSectionsResponse(
         topicId=clean_topic_id,
         topicTitle=topic_title,
         sectionTitles=section_titles,
@@ -895,6 +954,10 @@ def get_topic_sections_text(
         invalidSections=invalid_ids,
         omittedSections=omitted_sections,
     )
+    resp._inline_table_ids = inline_table_ids
+    resp._related_topics = related_topic_hints
+    resp._related_calc_ids = related_calc_ids
+    return resp
 
 
 @tool(args_schema=GetGraphicContentArgs)

@@ -30,7 +30,8 @@ class ContentDao(
     /** Cross-referenced topic linked from a topic payload. */
     data class TopicMeta(
         val id: String,
-        val title: String
+        val title: String,
+        val subtype: String = ""
     )
 
     data class TopicContent(
@@ -43,6 +44,8 @@ class ContentDao(
         val graphics: List<GraphicMeta> = emptyList(),
         /** Structured `relatedTopics` inventory. */
         val relatedTopics: List<TopicMeta> = emptyList(),
+        /** Structured `relatedCalculators` inventory. */
+        val relatedCalculators: List<TopicMeta> = emptyList(),
         val contributors: List<ContributorGroup>? = null
     )
 
@@ -113,6 +116,7 @@ class ContentDao(
                 topicType = topicInfo?.string("type") ?: "",
                 graphics = parseGraphics(jsonObj["relatedGraphics"]),
                 relatedTopics = parseRelatedTopics(jsonObj["relatedTopics"]),
+                relatedCalculators = parseRelatedCalculators(jsonObj["relatedCalculators"]),
                 contributors = jsonObj.contributors("contributors")
             )
         } catch (_: Exception) {
@@ -216,7 +220,36 @@ class ContentDao(
             val id = obj.string("id")
             if (id.isEmpty()) continue
             val rawTitle = obj.string("title").ifEmpty { id }
-            out.putIfAbsent(id, TopicMeta(id = id, title = AiJsonUtils.cleanHtmlText(rawTitle).ifEmpty { id }))
+            out.putIfAbsent(
+                id,
+                TopicMeta(
+                    id = id,
+                    title = AiJsonUtils.cleanHtmlText(rawTitle).ifEmpty { id },
+                    subtype = obj.string("subtype")
+                )
+            )
+        }
+        return out.values.toList()
+    }
+
+    private fun parseRelatedCalculators(element: kotlinx.serialization.json.JsonElement?): List<TopicMeta> {
+        val topics = (element as? JsonObject)?.get("topics") as? JsonArray ?: return emptyList()
+        val out = LinkedHashMap<String, TopicMeta>()
+        for (entry in topics) {
+            val obj = entry as? JsonObject ?: continue
+            val info = (obj["topicInfo"] as? JsonObject) ?: obj
+            if (info.boolean("hideInResults")) continue
+            val id = info.string("id")
+            if (id.isEmpty()) continue
+            val rawTitle = info.string("title").ifEmpty { id }
+            out.putIfAbsent(
+                id,
+                TopicMeta(
+                    id = id,
+                    title = AiJsonUtils.cleanHtmlText(rawTitle).ifEmpty { id },
+                    subtype = info.string("subtype")
+                )
+            )
         }
         return out.values.toList()
     }

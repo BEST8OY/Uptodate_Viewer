@@ -50,6 +50,9 @@ data class PlannedCandidatePool(
     val totalMs: Long,
     val filteredHandouts: Int = 0,
     val filteredDrugs: Int = 0,
+    val inlineTablesAdded: Int = 0,
+    val relatedBoostedTopics: Int = 0,
+    val linkedCalcsAdded: Int = 0,
     val perQuery: List<PlannedQueryTelemetry> = emptyList()
 )
 
@@ -224,6 +227,7 @@ class SemanticRetrievalService(
                     queries = dedupedQueries,
                     tools = tools,
                     intent = intent,
+                    needCalculator = needCalculator,
                     maxCandidateSections = maxCandidateSections,
                     maxCandidateTables = maxCandidateTables,
                     maxSectionsPerTopic = maxSectionsPerTopic,
@@ -408,22 +412,30 @@ class SemanticRetrievalService(
             perQueryTables = perQTbl,
             maxTotal = maxCandidateTables
         )
-        val (sections, tables) = materializeCandidates(
+        val wantInlineTables = dedupedQueries.any { it.wantTables } || intent.equals("ddx", ignoreCase = true)
+        val allowDrugs = dedupedQueries.any { it.scope != QueryScope.MEDICAL }
+        val materialized = materializeCandidates(
             chosenSecs = chosenSecs,
             chosenTbls = chosenTbls,
             tools = tools,
             subtypeLookup = { tid -> embeddingDao.getTopicSubtype(tid) },
             m1ParentByGid = m1TableMeta.mapValues { it.value.parentTopicId },
-            excerptChars = excerptChars
+            excerptChars = excerptChars,
+            wantInlineTables = wantInlineTables,
+            allowDrugs = allowDrugs,
+            needCalculator = needCalculator
         )
         return PlannedCandidatePool(
-            sections = sections,
-            tables = tables,
+            sections = materialized.sections,
+            tables = materialized.tables,
             searchResponses = searchResponses,
             mode = "hybrid",
             totalMs = mark.elapsedNow().inWholeMilliseconds,
             filteredHandouts = filteredHandouts,
             filteredDrugs = filteredDrugs,
+            inlineTablesAdded = materialized.inlineTablesAdded,
+            relatedBoostedTopics = materialized.relatedBoostedTopics,
+            linkedCalcsAdded = materialized.linkedCalcsAdded,
             perQuery = perQTel
         )
     }
@@ -431,6 +443,25 @@ class SemanticRetrievalService(
     companion object {
         private const val SUBSUMED_MARKER = "(Content included in section ["
         private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val RELATED_MEDICAL_SUBTYPES = setOf("medical_review", "medical_society_guidelines")
+        private val RELATED_DRUG_SUBTYPES = setOf("drug_general", "drug_pediatric")
+
+        private data class MaterializedTopicPayload(
+            val title: String,
+            val sectionTitles: Map<String, String>,
+            val markdown: String,
+            val inlineTableIdsBySection: Map<String, List<String>> = emptyMap(),
+            val relatedTopics: List<com.clinref.app.data.ContentDao.TopicMeta> = emptyList(),
+            val relatedCalcIds: List<String> = emptyList()
+        )
+
+        private data class MaterializeResult(
+            val sections: List<PlannedCandidateSection>,
+            val tables: List<PlannedCandidateTable>,
+            val inlineTablesAdded: Int = 0,
+            val relatedBoostedTopics: Int = 0,
+            val linkedCalcsAdded: Int = 0
+        )
 
         private data class M1TableMeta(
             val graphicId: String,
@@ -490,6 +521,7 @@ class SemanticRetrievalService(
             queries: List<PlannedQuery>,
             tools: MedicalDatabaseTools,
             intent: String = "general",
+            needCalculator: Boolean = false,
             maxCandidateSections: Int = 36,
             maxCandidateTables: Int = 16,
             maxSectionsPerTopic: Int = if (queries.size > 1) 2 else 3,
@@ -586,20 +618,28 @@ class SemanticRetrievalService(
 
             val chosenSecs = HybridSearchRanker.roundRobinSections(emptyList(), perQSec, maxCandidateSections, maxSectionsPerTopic)
             val chosenTbls = HybridSearchRanker.roundRobinTables(emptyList(), perQTbl, maxCandidateTables)
-            val (sections, tables) = materializeCandidates(
+            val wantInlineTables = deduped.any { it.wantTables } || intent.equals("ddx", ignoreCase = true)
+            val allowDrugs = deduped.any { it.scope != QueryScope.MEDICAL }
+            val materialized = materializeCandidates(
                 chosenSecs = chosenSecs,
                 chosenTbls = chosenTbls,
                 tools = tools,
                 subtypeLookup = { "" },
                 m1ParentByGid = m1ParentByGid,
-                excerptChars = excerptChars
+                excerptChars = excerptChars,
+                wantInlineTables = wantInlineTables,
+                allowDrugs = allowDrugs,
+                needCalculator = needCalculator
             )
             return PlannedCandidatePool(
-                sections = sections,
-                tables = tables,
+                sections = materialized.sections,
+                tables = materialized.tables,
                 searchResponses = responses,
                 mode = "lexical",
                 totalMs = mark.elapsedNow().inWholeMilliseconds,
+                inlineTablesAdded = materialized.inlineTablesAdded,
+                relatedBoostedTopics = materialized.relatedBoostedTopics,
+                linkedCalcsAdded = materialized.linkedCalcsAdded,
                 perQuery = perQTel
             )
         }
@@ -610,8 +650,13 @@ class SemanticRetrievalService(
             tools: MedicalDatabaseTools,
             subtypeLookup: (String) -> String,
             m1ParentByGid: Map<String, String>,
-            excerptChars: Int
-        ): Pair<List<PlannedCandidateSection>, List<PlannedCandidateTable>> {
+            excerptChars: Int,
+            wantInlineTables: Boolean = true,
+            allowDrugs: Boolean = true,
+            needCalculator: Boolean = false,
+            maxInlineTables: Int = 4,
+            maxLinkedCalcs: Int = 2
+        ): MaterializeResult {
             val sidsByTopic = LinkedHashMap<String, MutableList<String>>()
             for ((_, hit) in chosenSecs) {
                 val sid = hit.sectionId?.trim().orEmpty()
@@ -620,34 +665,76 @@ class SemanticRetrievalService(
                 if (sid !in lst) lst.add(sid)
             }
 
-            val topicPayloads = HashMap<String, Triple<String, Map<String, String>, String>>()
+            val topicPayloads = HashMap<String, MaterializedTopicPayload>()
             for ((tid, sids) in sidsByTopic) {
                 if (sids.size == 1 && sids[0] == "FULL") {
                     val ov = tools.getTopicOverview(tid)
                     if (ov.error.isNullOrBlank() && ov.markdown.isNotBlank()) {
-                        topicPayloads[tid] = Triple(ov.title, mapOf("FULL" to ov.title), ov.markdown)
+                        topicPayloads[tid] = MaterializedTopicPayload(
+                            title = ov.title,
+                            sectionTitles = mapOf("FULL" to ov.title),
+                            markdown = ov.markdown
+                        )
                     }
                 } else {
                     val resp = tools.getTopicSectionsText(tid, sids)
                     if (resp.error.isNullOrBlank() && resp.markdown.isNotBlank()) {
-                        topicPayloads[tid] = Triple(resp.topicTitle, resp.sectionTitles, resp.markdown)
+                        topicPayloads[tid] = MaterializedTopicPayload(
+                            title = resp.topicTitle,
+                            sectionTitles = resp.sectionTitles,
+                            markdown = resp.markdown,
+                            inlineTableIdsBySection = resp.inlineTableIdsBySection,
+                            relatedTopics = resp.relatedTopicHints,
+                            relatedCalcIds = resp.relatedCalculatorIds
+                        )
                     }
                 }
             }
 
-            val outSecs = ArrayList<PlannedCandidateSection>(chosenSecs.size)
+            // Accumulate zero-rebuild hints from already-decompressed topic payloads.
+            val allowedRelSubtypes = if (allowDrugs) RELATED_MEDICAL_SUBTYPES + RELATED_DRUG_SUBTYPES else RELATED_MEDICAL_SUBTYPES
+            val relatedSourcesByDst = HashMap<String, MutableSet<String>>()
+            val linkedCalcIds = ArrayList<String>()
+            val seenCalcIds = HashSet<String>()
+            for ((srcTid, payload) in topicPayloads) {
+                for (rel in payload.relatedTopics) {
+                    val dstTid = rel.id.trim()
+                    val dstSub = rel.subtype.trim()
+                    if (dstTid.isNotEmpty() && dstTid != srcTid && (dstSub.isEmpty() || dstSub in allowedRelSubtypes)) {
+                        relatedSourcesByDst.getOrPut(dstTid) { HashSet() }.add(srcTid)
+                    }
+                }
+                if (needCalculator) {
+                    for (cid in payload.relatedCalcIds) {
+                        if (cid.isNotBlank() && cid !in sidsByTopic && seenCalcIds.add(cid)) {
+                            linkedCalcIds.add(cid)
+                        }
+                    }
+                }
+            }
+
+            val outSecs = ArrayList<PlannedCandidateSection>(chosenSecs.size + maxLinkedCalcs)
+            val inlineTblCite = LinkedHashMap<String, Triple<Float, String, String>>() // gid -> (bestScore, parentTid, qOrigin)
+            val inlineTblCiters = HashMap<String, MutableSet<String>>()
+            val boostedTopics = HashSet<String>()
             var sIdx = 1
             for ((qOrigin, hit) in chosenSecs) {
                 val sid = hit.sectionId?.trim().orEmpty()
                 val payload = topicPayloads[hit.topicId] ?: continue
-                val (respTitle, secTitles, md) = payload
-                val excerpt = if (sid == "FULL") md.trim() else {
-                    extractSectionBlocks(md, sidsByTopic[hit.topicId] ?: listOf(sid))[sid].orEmpty()
+                val excerpt = if (sid == "FULL") payload.markdown.trim() else {
+                    extractSectionBlocks(payload.markdown, sidsByTopic[hit.topicId] ?: listOf(sid))[sid].orEmpty()
                 }
                 if (excerpt.isBlank() || excerpt.trimStart().startsWith(SUBSUMED_MARKER)) continue
-                val ttitle = respTitle.ifBlank { hit.title.ifBlank { hit.topicId } }
-                val heading = (secTitles[sid] ?: hit.heading.ifBlank { sid }).trimStart('-', '–', '—', ' ').trim()
+                val ttitle = payload.title.ifBlank { hit.title.ifBlank { hit.topicId } }
+                val heading = (payload.sectionTitles[sid] ?: hit.heading.ifBlank { sid }).trimStart('-', '–', '—', ' ').trim()
                 val sub = hit.subtype.ifBlank { subtypeLookup(hit.topicId) }
+                val consensus = relatedSourcesByDst[hit.topicId]?.size ?: 0
+                val score = if (consensus >= 2) {
+                    boostedTopics.add(hit.topicId)
+                    (hit.score + minOf(0.06f, 0.03f * (consensus - 1))).coerceAtMost(1f)
+                } else {
+                    hit.score
+                }
                 outSecs.add(
                     PlannedCandidateSection(
                         key = "S$sIdx",
@@ -657,23 +744,69 @@ class SemanticRetrievalService(
                         sectionId = sid,
                         heading = heading,
                         excerpt = compactPreview(excerpt, excerptChars),
-                        score = hit.score,
+                        score = score,
                         queryOrigin = qOrigin,
                         fullMarkdown = excerpt,
                         ok = true
                     )
                 )
+                if (wantInlineTables) {
+                    for (gid in payload.inlineTableIdsBySection[sid].orEmpty()) {
+                        inlineTblCiters.getOrPut(gid) { HashSet() }.add(hit.topicId)
+                        val prev = inlineTblCite[gid]
+                        if (prev == null || score > prev.first) {
+                            inlineTblCite[gid] = Triple(score, hit.topicId, qOrigin)
+                        }
+                    }
+                }
                 sIdx++
             }
 
-            val outTbls = ArrayList<PlannedCandidateTable>(chosenTbls.size)
+            // #5 Append up to maxLinkedCalcs calculators explicitly referenced by retrieved topics.
+            var linkedCalcsAdded = 0
+            if (needCalculator && linkedCalcIds.isNotEmpty()) {
+                for (cid in linkedCalcIds.take(maxLinkedCalcs)) {
+                    val ov = tools.getTopicOverview(cid)
+                    if (!ov.error.isNullOrBlank() || ov.markdown.isBlank()) continue
+                    val cTitle = ov.title.ifBlank { cid }.trim()
+                    outSecs.add(
+                        PlannedCandidateSection(
+                            key = "S$sIdx",
+                            topicId = cid,
+                            topicTitle = cTitle,
+                            topicSubtype = "calc_professional",
+                            sectionId = "FULL",
+                            heading = cTitle,
+                            excerpt = compactPreview(ov.markdown, excerptChars),
+                            score = 0.78f,
+                            queryOrigin = "relatedCalculator",
+                            fullMarkdown = ov.markdown.trim(),
+                            ok = true
+                        )
+                    )
+                    sIdx++
+                    linkedCalcsAdded++
+                }
+            }
+
+            val outTbls = ArrayList<PlannedCandidateTable>(chosenTbls.size + maxInlineTables)
+            val seenGids = HashSet<String>()
             var tIdx = 1
             for ((qOrigin, hit, fromM1) in chosenTbls) {
                 val gid = hit.id.trim()
                 val resp = tools.getGraphicContent(gid)
                 if (!resp.error.isNullOrBlank() || resp.markdown.isBlank()) continue
+                seenGids.add(gid)
                 val title = resp.title.ifBlank { hit.title.ifBlank { "Table $gid" } }.trim()
-                val parentTid = m1ParentByGid[gid]?.takeIf { it.isNotBlank() } ?: hit.topicId
+                val parentTid = m1ParentByGid[gid]?.takeIf { it.isNotBlank() }
+                    ?: inlineTblCite[gid]?.second?.takeIf { it.isNotBlank() }
+                    ?: hit.topicId
+                val nCiters = inlineTblCiters[gid]?.size ?: 0
+                val score = if (nCiters > 0) {
+                    (hit.score + minOf(0.08f, 0.04f * nCiters)).coerceAtMost(1f)
+                } else {
+                    hit.score
+                }
                 outTbls.add(
                     PlannedCandidateTable(
                         key = "T$tIdx",
@@ -681,7 +814,7 @@ class SemanticRetrievalService(
                         title = title,
                         parentTopicId = parentTid,
                         excerpt = compactPreview(resp.markdown, excerptChars),
-                        score = hit.score,
+                        score = score,
                         queryOrigin = qOrigin,
                         fromM1 = fromM1,
                         fullMarkdown = resp.markdown.trim(),
@@ -690,7 +823,45 @@ class SemanticRetrievalService(
                 )
                 tIdx++
             }
-            return outSecs to outTbls
+
+            // #3 Backfill up to maxInlineTables missing graphic_table items cited inside kept sections.
+            var inlineTablesAdded = 0
+            if (wantInlineTables && inlineTblCite.isNotEmpty()) {
+                val missing = inlineTblCite.entries
+                    .filter { it.key !in seenGids }
+                    .sortedWith(compareByDescending<Map.Entry<String, Triple<Float, String, String>>> { it.value.first }.thenBy { it.key })
+                for ((gid, meta) in missing) {
+                    if (inlineTablesAdded >= maxInlineTables) break
+                    val resp = tools.getGraphicContent(gid)
+                    if (!resp.error.isNullOrBlank() || resp.markdown.isBlank()) continue
+                    seenGids.add(gid)
+                    val title = resp.title.ifBlank { "Table $gid" }.trim()
+                    val derivedScore = (meta.first - 0.02f).coerceIn(0.65f, 0.82f)
+                    outTbls.add(
+                        PlannedCandidateTable(
+                            key = "T$tIdx",
+                            graphicId = gid,
+                            title = title,
+                            parentTopicId = meta.second,
+                            excerpt = compactPreview(resp.markdown, excerptChars),
+                            score = derivedScore,
+                            queryOrigin = meta.third,
+                            fromM1 = true,
+                            fullMarkdown = resp.markdown.trim(),
+                            ok = true
+                        )
+                    )
+                    tIdx++
+                    inlineTablesAdded++
+                }
+            }
+            return MaterializeResult(
+                sections = outSecs,
+                tables = outTbls,
+                inlineTablesAdded = inlineTablesAdded,
+                relatedBoostedTopics = boostedTopics.size,
+                linkedCalcsAdded = linkedCalcsAdded
+            )
         }
     }
 }

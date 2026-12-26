@@ -313,3 +313,143 @@ class TestPlannedOrchestratorMode:
         assert out["telemetry"]["fast_path_skipped_selector"] is True
         assert len(planner_llm.calls) == 1
         assert len(synth_llm.calls) == 1
+
+
+class TestZeroRebuildUtdassetHints:
+    def test_extract_inline_table_ids_and_non_serialized_private_attrs(self):
+        from clinref.data.tools import TopicSectionsResponse, extract_inline_table_ids
+
+        html = (
+            '<a class="graphic graphic_table graphicRef82213">table 1</a>'
+            "<a class='graphicRef72026 graphic_table'>table 2</a>"
+            '<a class="graphic graphic_table graphicRef57469">boilerplate</a>'
+            '<a class="graphic graphic_picture graphicRef145615">picture 1</a>'
+            '<a class="graphic graphic_table graphicRef999999">orphan</a>'
+            '<a class="graphic graphic_table graphicRef82213">dup</a>'
+        )
+        assert extract_inline_table_ids(html, {"82213", "72026", "57469"}) == ["82213", "72026"]
+
+        resp = TopicSectionsResponse(topicId="6704", topicTitle="Pleural fluid eosinophilia", sectionTitles={"H3": "DDx"}, markdown="x")
+        resp._inline_table_ids = {"H3": ["82213"]}
+        resp._related_topics = [{"id": "5715", "subtype": "medical_review"}]
+        resp._related_calc_ids = ["93393"]
+        dumped = resp.model_dump_json()
+        assert "_inline_table_ids" not in dumped
+        assert "_related_topics" not in dumped
+        assert "_related_calc_ids" not in dumped
+
+    def test_materialize_candidates_inline_tables_related_consensus_and_calcs(self):
+        from types import SimpleNamespace
+        from clinref.data.tools import GraphicContentResponse, TopicOverviewResponse, TopicSectionsResponse
+        from clinref.embeddings.hybrid import KIND_SECTION, KIND_TABLE, VectorHit, _materialize_candidates
+
+        def _sec_resp(tid, ttitle, sid, heading, body, inline=None, rel=None, calcs=None):
+            r = TopicSectionsResponse(
+                topicId=tid,
+                topicTitle=ttitle,
+                sectionTitles={sid: heading},
+                markdown=f"=== Section: {sid} ===\n{body}",
+            )
+            r._inline_table_ids = inline or {}
+            r._related_topics = rel or []
+            r._related_calc_ids = calcs or []
+            return r
+
+        sec_map = {
+            "6986": _sec_resp(
+                "6986", "Pulmonary nodule", "H3", "DDx", "Benign vs malignant etiologies.",
+                inline={"H3": ["62644", "99111"]},
+                rel=[
+                    {"id": "3117", "subtype": "medical_review"},
+                    {"id": "4330", "subtype": "medical_basics"},
+                    {"id": "5555", "subtype": "drug_general"},
+                ],
+                calcs=["93393"],
+            ),
+            "3117": _sec_resp(
+                "3117", "GPA and MPA", "H1", "Manifestations", "GPA lung nodules.",
+                rel=[{"id": "4330", "subtype": "medical_basics"}],
+            ),
+            "4330": _sec_resp(
+                "4330", "GPA Respiratory", "H2", "Evaluation", "Evaluate ANCA.",
+                rel=[
+                    {"id": "3117", "subtype": "medical_review"},
+                    {"id": "5555", "subtype": "drug_general"},
+                ],
+            ),
+            "5555": _sec_resp(
+                "5555", "Cyclophosphamide", "H1", "Dosing", "Alkylating agent.",
+                rel=[{"id": "3117", "subtype": "drug_dxy_dosage_form"}],
+            ),
+        }
+
+        class FakeTool:
+            def __init__(self, fn):
+                self.fn = fn
+            def invoke(self, args):
+                return self.fn(args)
+
+        tools_mod = SimpleNamespace(
+            get_topic_sections_text=FakeTool(lambda a: sec_map[a["topic_id"]]),
+            get_topic_overview=FakeTool(lambda a: TopicOverviewResponse(
+                topicId=a["topic_id"], title="Calculator: SPN", topicType="calc", markdown="=== Calculator: SPN ===\nInputs."
+            )),
+            get_graphic_content=FakeTool(lambda a: GraphicContentResponse(
+                graphicId=a["graphic_id"], title=f"Table {a['graphic_id']}", markdown="| A | B |\n|---|---|"
+            )),
+        )
+        chosen_secs = [
+            ("q", VectorHit(id="6986#H3", score=0.75, topic_id="6986", section_id="H3", title="Pulmonary nodule", heading="DDx", kind=KIND_SECTION)),
+            ("q", VectorHit(id="3117#H1", score=0.75, topic_id="3117", section_id="H1", title="GPA and MPA", heading="Manifestations", kind=KIND_SECTION)),
+            ("q", VectorHit(id="4330#H2", score=0.75, topic_id="4330", section_id="H2", title="GPA Respiratory", heading="Evaluation", kind=KIND_SECTION)),
+            ("q", VectorHit(id="5555#H1", score=0.75, topic_id="5555", section_id="H1", title="Cyclophosphamide", heading="Dosing", kind=KIND_SECTION)),
+        ]
+        chosen_tbls = [
+            ("q", VectorHit(id="62644", score=0.72, topic_id="6986", title="Categories", kind=KIND_TABLE), True),
+        ]
+
+        secs, tbls, stats = _materialize_candidates(
+            chosen_secs, chosen_tbls, tools_mod=tools_mod,
+            topic_title_by_id={}, topic_subtype_by_id={}, m1_parent_by_gid={},
+            want_inline_tables=True, allow_drugs=False, need_calculator=True,
+        )
+        t62644 = next(t for t in tbls if t.graphic_id == "62644")
+        assert t62644.score == pytest.approx(0.76, abs=1e-4)
+        assert stats["inline_tables_added"] == 1
+        assert any(t.graphic_id == "99111" and t.parent_topic_id == "6986" for t in tbls)
+
+        by_tid = {s.topic_id: s for s in secs}
+        assert stats["related_boosted_topics"] == 1  # only 3117 (2x medical_review); 4330 medical_basics & 5555 drug excluded
+        assert by_tid["3117"].score == pytest.approx(0.78, abs=1e-4)
+        assert by_tid["4330"].score == pytest.approx(0.75, abs=1e-4)
+        assert by_tid["5555"].score == pytest.approx(0.75, abs=1e-4)
+
+        assert stats["linked_calcs_added"] == 1
+        assert "93393" in by_tid and by_tid["93393"].section_id == "FULL"
+
+        secs2, _, stats2 = _materialize_candidates(
+            chosen_secs, chosen_tbls, tools_mod=tools_mod,
+            topic_title_by_id={}, topic_subtype_by_id={}, m1_parent_by_gid={},
+            want_inline_tables=True, allow_drugs=False, need_calculator=False,
+        )
+        assert stats2["linked_calcs_added"] == 0
+        assert not any(s.topic_id == "93393" for s in secs2)
+
+    def test_real_db_extracts_inline_tables_and_related_calcs(self):
+        from clinref.data.database import ClinRefDatabase
+        import clinref.data.tools as tools_mod
+        from clinref.paths import PROJECT_ROOT
+
+        if not (PROJECT_ROOT / "utdasset.sqlite").exists():
+            pytest.skip("utdasset.sqlite missing")
+        db = ClinRefDatabase(PROJECT_ROOT)
+        try:
+            tools_mod.init_tools(db)
+            r6704 = tools_mod.get_topic_sections_text.func(topic_id="6704", section_ids=["H3"])
+            assert "82213" in r6704._inline_table_ids.get("H3", [])
+            assert "72026" in r6704._inline_table_ids.get("H3", [])
+            r6986 = tools_mod.get_topic_sections_text.func(topic_id="6986", section_ids=["H3"])
+            assert "62644" in r6986._inline_table_ids.get("H3", [])
+            assert "93393" in r6986._related_calc_ids
+        finally:
+            db.close()

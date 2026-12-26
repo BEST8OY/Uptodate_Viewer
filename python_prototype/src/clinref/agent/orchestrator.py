@@ -144,6 +144,7 @@ def create_clinical_agent(
             queries,
             db=active_db,
             intent=intent,
+            need_calculator=need_calculator,
             max_candidate_sections=max_secs,
             max_candidate_tables=max_tbls,
             max_sections_per_topic=2 if len(queries) > 1 else 3,

@@ -134,7 +134,14 @@ data class TopicSectionsResponse(
     val invalidSections: List<String>? = null,
     @JsonNames("omitted_sections", "omittedSections")
     val omittedSections: List<String>? = null,
-    val error: String? = null
+    val error: String? = null,
+    // Non-serialized retrieval hints extracted from the already-decompressed topic_asset JSON.
+    @kotlinx.serialization.Transient
+    val inlineTableIdsBySection: Map<String, List<String>> = emptyMap(),
+    @kotlinx.serialization.Transient
+    val relatedTopicHints: List<ContentDao.TopicMeta> = emptyList(),
+    @kotlinx.serialization.Transient
+    val relatedCalculatorIds: List<String> = emptyList()
 )
 
 /**

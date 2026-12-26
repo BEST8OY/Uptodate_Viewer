@@ -321,6 +321,7 @@ class ClinicalOrchestrator(
             queries = queries,
             tools = medicalDatabaseTools,
             intent = intent,
+            needCalculator = needCalculator,
             maxCandidateSections = maxSecs,
             maxCandidateTables = maxTbls,
             maxSectionsPerTopic = if (queries.size > 1) 2 else 3

@@ -105,6 +105,23 @@ class MedicalDatabaseTools(
         private val CELL_REGEX = Regex("""<(?:th|td)\b[^>]*>(.*?)</(?:th|td)>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         private val NEWLINE_REGEX = Regex("""[\r\n]+""")
         private val RAW_GRAPHIC_PREFIX_REGEX = Regex("(?i)^(?:graphic[-_]?(?:table[-_]?)?|table[-_]?)")
+        private val INLINE_TABLE_CLASS_REGEX = Regex(
+            """class\s*=\s*["'][^"']*(?:\bgraphic_table\b[^"']*\bgraphicRef(\d+)\b|\bgraphicRef(\d+)\b[^"']*\bgraphic_table\b)[^"']*["']""",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun extractInlineTableIds(sectionHtml: String, allowedTableIds: Set<String>): List<String> {
+            if (sectionHtml.isEmpty() || allowedTableIds.isEmpty()) return emptyList()
+            val out = ArrayList<String>()
+            val seen = HashSet<String>()
+            for (m in INLINE_TABLE_CLASS_REGEX.findAll(sectionHtml)) {
+                val gid = m.groupValues[1].ifEmpty { m.groupValues[2] }
+                if (gid.isNotEmpty() && gid in allowedTableIds && gid !in BOILERPLATE_GRAPHIC_IDS && seen.add(gid)) {
+                    out.add(gid)
+                }
+            }
+            return out
+        }
 
         private val TAG_EVENT_REGEX = Regex(
             """(<ul\b[^>]*>|</ul\b>|<li\b[^>]*>|<a\s+[^>]*href=['"][^'"]*['"][^>]*>.*?</a>)""",
@@ -379,15 +396,22 @@ class MedicalDatabaseTools(
 
         val cleanUpper = sectionIds.map { it.trim().uppercase() }
         val isCalc = content.topicType == "calc"
+        val allowedTableIds = content.graphics.filter { it.isTable }.map { it.id }.toSet()
+        val relatedTopicHints = content.relatedTopics
+        val relatedCalcIds = content.relatedCalculators.map { it.id }
         if (idToTitle.isEmpty() || isCalc || cleanUpper.contains("FULL") || cleanUpper.contains("ALL")) {
             val markdown = htmlToMarkdown(content.bodyHtml)
             val header = if (isCalc) "=== Calculator: $topicTitle ===" else "=== Section: FULL ==="
             val fullText = "$header\n$markdown"
+            val inlineFull = extractInlineTableIds(content.bodyHtml, allowedTableIds)
             return TopicSectionsResponse(
                 topicId = cleanTopicId,
                 topicTitle = topicTitle,
                 sectionTitles = mapOf("FULL" to topicTitle),
-                markdown = fullText
+                markdown = fullText,
+                inlineTableIdsBySection = if (inlineFull.isNotEmpty()) mapOf("FULL" to inlineFull) else emptyMap(),
+                relatedTopicHints = relatedTopicHints,
+                relatedCalculatorIds = relatedCalcIds
             )
         }
 
@@ -456,6 +480,7 @@ class MedicalDatabaseTools(
         val sectionsById = sections.associateBy { it.id }
         val sectionsMd = mutableListOf<String>()
         val sectionTitles = mutableMapOf<String, String>()
+        val inlineTableIdsBySection = LinkedHashMap<String, List<String>>()
         val omittedSections = mutableListOf<String>()
         val successfullyExtractedIds = mutableSetOf<String>()
         val emittedLeadInIds = mutableSetOf<String>()
@@ -481,6 +506,10 @@ class MedicalDatabaseTools(
                 val secMarkdown = if (sectionHtml != null) {
                     successfullyExtractedIds.add(sectionId)
                     extractedContentCount++
+                    val secInlineTables = extractInlineTableIds(sectionHtml, allowedTableIds)
+                    if (secInlineTables.isNotEmpty()) {
+                        inlineTableIdsBySection[sectionId] = secInlineTables
+                    }
                     val bodyMd = htmlToMarkdown(sectionHtml)
                     val leadInBlock = extractParentLeadInBlock(
                         bodyHtml = content.bodyHtml,
@@ -510,7 +539,10 @@ class MedicalDatabaseTools(
             sectionTitles = sectionTitles,
             markdown = sectionsMd.joinToString("\n\n"),
             invalidSections = invalidIds.ifEmpty { null },
-            omittedSections = omittedSections.ifEmpty { null }
+            omittedSections = omittedSections.ifEmpty { null },
+            inlineTableIdsBySection = inlineTableIdsBySection,
+            relatedTopicHints = relatedTopicHints,
+            relatedCalculatorIds = relatedCalcIds
         )
     }
 

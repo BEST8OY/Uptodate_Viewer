@@ -8,6 +8,7 @@ import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
+import com.clinref.app.data.ContentDao
 import com.clinref.app.data.GraphicContentResponse
 import com.clinref.app.data.MatchedSectionHint
 import com.clinref.app.data.MatchedTableHint
@@ -20,8 +21,11 @@ import com.clinref.app.data.TopicOverviewResponse
 import com.clinref.app.data.TopicSectionsResponse
 import com.clinref.app.data.local.entity.MessageEntity
 import com.clinref.app.domain.embeddings.HybridSearchRanker
+import com.clinref.app.domain.embeddings.SemanticRetrievalService
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
@@ -246,5 +250,133 @@ class PlannedRetrievalTest {
         assertTrue("5514" in refTopicIds)
         assertFalse("9999" in refTopicIds)
         assertEquals(listOf("67943"), result.graphicRefs.map { it.graphicId })
+    }
+
+    @Test
+    fun extractInlineTableIdsHandlesClassOrderAndFiltersBoilerplateAndOrphans() {
+        val html = """
+            <a class="graphic graphic_table graphicRef82213">table 1</a>
+            <a class='graphicRef72026 graphic_table'>table 2</a>
+            <a class="graphic graphic_table graphicRef57469">boilerplate</a>
+            <a class="graphic graphic_picture graphicRef145615">picture 1</a>
+            <a class="graphic graphic_table graphicRef999999">orphan</a>
+            <a class="graphic graphic_table graphicRef82213">dup</a>
+        """.trimIndent()
+        val ids = MedicalDatabaseTools.extractInlineTableIds(html, setOf("82213", "72026", "57469"))
+        assertEquals(listOf("82213", "72026"), ids)
+
+        // Internal hints must never appear in serialized LLM tool JSON.
+        val serialized = Json.encodeToString(
+            TopicSectionsResponse(
+                topicId = "6704",
+                topicTitle = "Pleural fluid eosinophilia",
+                sectionTitles = mapOf("H3" to "DDx"),
+                markdown = "text",
+                inlineTableIdsBySection = mapOf("H3" to listOf("82213")),
+                relatedTopicHints = listOf(ContentDao.TopicMeta("5715", "Pulmonary eosinophilia", "medical_review")),
+                relatedCalculatorIds = listOf("93393")
+            )
+        )
+        assertFalse("inlineTableIdsBySection" in serialized)
+        assertFalse("relatedTopicHints" in serialized)
+        assertFalse("relatedCalculatorIds" in serialized)
+    }
+
+    @Test
+    fun fanoutLexicalAppliesInlineTablesRelatedConsensusAndLinkedCalculators() {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.searchTopics("pulmonary nodule", any()) } returns SearchTopicsResponse(
+            query = "pulmonary nodule",
+            matchType = "fts_hybrid",
+            results = listOf(
+                SearchResultTopicItem(id = "6986", title = "Pulmonary nodule", type = "medical"),
+                SearchResultTopicItem(id = "3117", title = "GPA and MPA", type = "medical"),
+                SearchResultTopicItem(id = "4330", title = "GPA Respiratory", type = "medical")
+            ),
+            matchedSections = listOf(
+                MatchedSectionHint(topicId = "6986", topicTitle = "Pulmonary nodule", sectionId = "H3", heading = "DDx"),
+                MatchedSectionHint(topicId = "3117", topicTitle = "GPA and MPA", sectionId = "H1", heading = "Manifestations"),
+                MatchedSectionHint(topicId = "4330", topicTitle = "GPA Respiratory", sectionId = "H2", heading = "Evaluation")
+            ),
+            matchedTables = listOf(
+                MatchedTableHint(graphicId = "62644", title = "Categories of pulmonary nodules", parentTopicId = "6986")
+            )
+        )
+        every { tools.getTopicSectionsText("6986", any()) } returns TopicSectionsResponse(
+            topicId = "6986",
+            topicTitle = "Pulmonary nodule",
+            sectionTitles = mapOf("H3" to "DDx"),
+            markdown = "=== Section: H3 ===\nBenign vs malignant etiologies.",
+            inlineTableIdsBySection = mapOf("H3" to listOf("62644", "99111")),
+            relatedTopicHints = listOf(
+                ContentDao.TopicMeta("3117", "GPA and MPA", "medical_review"),
+                ContentDao.TopicMeta("4330", "GPA Respiratory", "medical_basics")
+            ),
+            relatedCalculatorIds = listOf("93393")
+        )
+        every { tools.getTopicSectionsText("3117", any()) } returns TopicSectionsResponse(
+            topicId = "3117",
+            topicTitle = "GPA and MPA",
+            sectionTitles = mapOf("H1" to "Manifestations"),
+            markdown = "=== Section: H1 ===\nGPA lung nodules.",
+            relatedTopicHints = listOf(
+                ContentDao.TopicMeta("4330", "GPA Respiratory", "medical_basics")
+            )
+        )
+        every { tools.getTopicSectionsText("4330", any()) } returns TopicSectionsResponse(
+            topicId = "4330",
+            topicTitle = "GPA Respiratory",
+            sectionTitles = mapOf("H2" to "Evaluation"),
+            markdown = "=== Section: H2 ===\nEvaluate ANCA.",
+            relatedTopicHints = listOf(
+                ContentDao.TopicMeta("3117", "GPA and MPA", "medical_review")
+            )
+        )
+        every { tools.getGraphicContent("62644") } returns GraphicContentResponse(
+            graphicId = "62644", title = "Categories of pulmonary nodules", markdown = "| Cause | Note |\n|---|---|"
+        )
+        every { tools.getGraphicContent("99111") } returns GraphicContentResponse(
+            graphicId = "99111", title = "Inline DDx Table", markdown = "| Finding | Likelihood |\n|---|---|"
+        )
+        every { tools.getTopicOverview("93393") } returns TopicOverviewResponse(
+            topicId = "93393",
+            title = "Calculator: Solitary pulmonary nodule",
+            topicType = "calc",
+            markdown = "=== Calculator: SPN ===\nInputs: age, diameter."
+        )
+
+        val pool = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("pulmonary nodule", QueryScope.MEDICAL, wantTables = true)),
+            tools = tools,
+            intent = "ddx",
+            needCalculator = true
+        )
+
+        // #3 Existing inline table boosted (+0.04) and missing inline table backfilled.
+        val t62644 = pool.tables.first { it.graphicId == "62644" }
+        assertTrue(t62644.score > 0.75f, "Expected inline citation boost on 62644, got ${t62644.score}")
+        assertEquals(1, pool.inlineTablesAdded)
+        assertTrue(pool.tables.any { it.graphicId == "99111" && it.parentTopicId == "6986" })
+
+        // #2 Topic 3117 linked by 2 medical_review sources (6986 + 4330) gets +0.03; 4330 only got medical_basics edges so no boost.
+        val s3117 = pool.sections.first { it.topicId == "3117" }
+        val s4330 = pool.sections.first { it.topicId == "4330" }
+        assertEquals(1, pool.relatedBoostedTopics)
+        assertTrue(s3117.score > 0.77f, "Expected consensus boost on 3117, got ${s3117.score}")
+        assertEquals(0.75f, s4330.score)
+
+        // #5 Linked calculator 93393 appended when needCalculator = true.
+        assertEquals(1, pool.linkedCalcsAdded)
+        assertTrue(pool.sections.any { it.topicId == "93393" && it.sectionId == "FULL" })
+
+        // And NO calculator fetched when needCalculator = false.
+        val poolNoCalc = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("pulmonary nodule", QueryScope.MEDICAL, wantTables = true)),
+            tools = tools,
+            intent = "ddx",
+            needCalculator = false
+        )
+        assertEquals(0, poolNoCalc.linkedCalcsAdded)
+        assertFalse(poolNoCalc.sections.any { it.topicId == "93393" })
     }
 }
