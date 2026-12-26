@@ -13,6 +13,8 @@ from clinref.core.models import FetchedGraphic, FetchedSection, TurnContext
 
 CANONICAL_ABSTENTION = "Not specified in retrieved UpToDate sections."
 
+# TODO(citations): Assign stable [1]..[N] tags to budgeted <retrieved_evidence> units
+# and require inline claim-level [n] citations mapped deterministically to topicRefs/graphicRefs.
 SYNTHESIS_SYSTEM_PROMPT = f"""You are ClinRef AI, a point-of-care clinical reference for physicians. Answer the inquiry using ONLY `<retrieved_evidence>`.
 
 ### 1. Clinical Rules

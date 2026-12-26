@@ -1047,15 +1047,6 @@ CREATE TABLE IF NOT EXISTS topic_embeddings (
     scale REAL NOT NULL,
     vector BLOB NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS intent_prototypes (
-    intent_id TEXT PRIMARY KEY,
-    label TEXT NOT NULL,
-    prompt_text TEXT NOT NULL,
-    dim INTEGER NOT NULL,
-    scale REAL NOT NULL,
-    vector BLOB NOT NULL
-);
 """
 
 

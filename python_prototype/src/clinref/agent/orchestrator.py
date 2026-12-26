@@ -580,7 +580,18 @@ def _auto_populate_refs(tc: TurnContext) -> None:
         clean_gid = _clean_graphic_id(gid)
         parent_topic_id = tc.graphic_to_topic.get(gid) or tc.graphic_to_topic.get(clean_gid)
         if parent_topic_id and parent_topic_id not in existing_topic_ids:
-            resolved_title = tc.topic_titles.get(parent_topic_id, parent_topic_id)
+            resolved_title = tc.topic_titles.get(parent_topic_id, "")
+            if not resolved_title or resolved_title == parent_topic_id:
+                try:
+                    import clinref.data.tools as tools_mod
+                    if tools_mod._db is not None:
+                        db_title = tools_mod._db.get_topic_title(parent_topic_id)
+                        if isinstance(db_title, str) and db_title.strip():
+                            resolved_title = db_title.strip()
+                            tc.topic_titles[parent_topic_id] = resolved_title
+                except Exception:
+                    pass
+            resolved_title = resolved_title or parent_topic_id
             existing_topic_ids.add(parent_topic_id)
             auto_topic_refs.append(
                 TopicRef(topic_id=parent_topic_id, section_id="", label=resolved_title, topic_title=resolved_title, is_graphic=False)

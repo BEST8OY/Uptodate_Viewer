@@ -1046,8 +1046,8 @@ class LocalHybridRetriever:
         )
 
         t_f = time.perf_counter()
-        want_inline_tables = any(wt for _, _, wt in normalized) or intent == "ddx"
-        allow_drugs = any(sc != "medical" for _, sc, _ in normalized)
+        want_inline_tables = any(wt for _, _, wt in normalized_queries) or intent == "ddx"
+        allow_drugs = any(sc != "medical" for _, sc, _ in normalized_queries)
         sections, tables, enrich_stats = _materialize_candidates(
             chosen_sec_hits,
             chosen_tbl_hits,

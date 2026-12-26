@@ -10,6 +10,10 @@ object SystemPrompt {
     /**
      * Stage 2 System Prompt (Closed-Book, Zero Tools):
      * Universal point-of-care synthesis across diagnosis, workup, calculators, management, and dosing.
+     *
+     * TODO(citations): Assign stable [1]..[N] tags to budgeted <retrieved_evidence> units
+     * and require inline claim-level [n] citations mapped deterministically to topicRefs/graphicRefs
+     * (with clickable [n] pills in ChatScreen opening the cited section/table in-place).
      */
     val SYNTHESIS_SYSTEM_PROMPT: String = """You are ClinRef AI, a point-of-care clinical reference for physicians. Answer the inquiry using ONLY `<retrieved_evidence>`.
 

@@ -843,7 +843,12 @@ def write_manifest(output_path: Path, manifest_path: Path, conn: sqlite3.Connect
     }
     doc_rows = int(conn.execute("SELECT COUNT(*) FROM doc_embeddings").fetchone()[0])
     topic_rows = int(conn.execute("SELECT COUNT(*) FROM topic_embeddings").fetchone()[0])
-    intent_rows = int(conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    intent_rows = (
+        int(conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+        if "intent_prototypes" in tables
+        else 0
+    )
     manifest = {
         "file": output_path.name,
         "size_bytes": output_path.stat().st_size if output_path.exists() else 0,
@@ -1088,6 +1093,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.resume:
         stat = args.fts_db.stat()
         fts_doc_count = int(fts_conn.execute("SELECT COUNT(*) FROM fts_docs").fetchone()[0])
+        fts_meta_extra: dict[str, str] = {}
+        fts_tables = {r[0] for r in fts_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "fts_meta" in fts_tables:
+            for k, v in fts_conn.execute("SELECT key, value FROM fts_meta"):
+                if k in ("content_version", "lit_review_date", "expiration_date_ms"):
+                    fts_meta_extra[str(k)] = str(v)
         base_meta.update(
             {
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1095,6 +1106,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "source_fts_mtime_ns": stat.st_mtime_ns,
                 "fts_doc_count": fts_doc_count,
                 "sample_seed": args.seed,
+                **fts_meta_extra,
                 **_model_metadata(args),
             }
         )
@@ -1203,7 +1215,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 progress_every=args.progress_every,
             )
         if args.emit_intent_prototypes:
-            emit_intent_prototypes(conn=conn, embedder=embedder, dim=NATIVE_DIM)
+            print("[deprecated] intent_prototypes is retired and no longer emitted.", flush=True)
 
         total_docs = int(conn.execute("SELECT COUNT(*) FROM doc_embeddings").fetchone()[0])
         total_topics = int(conn.execute("SELECT COUNT(*) FROM topic_embeddings").fetchone()[0])

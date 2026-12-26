@@ -286,7 +286,8 @@ class TestSchemaBuilderIncrementalAndVerifier:
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-        assert {"embedding_meta", "doc_embeddings", "topic_embeddings", "intent_prototypes"} <= tables
+        assert {"embedding_meta", "doc_embeddings", "topic_embeddings"} <= tables
+        assert "intent_prototypes" not in tables
         doc_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_embeddings)")}
         assert {"kind", "entity_id", "section_id", "chunk_idx", "content_hash", "dim", "scale", "vector"} <= doc_cols
         assert "doc_id" not in doc_cols
@@ -367,7 +368,7 @@ class TestSchemaBuilderIncrementalAndVerifier:
         # Verify mixed dimensions: kind 1/4/topic = 256, kind 2 = 768
         report_v1 = verify_embeddings.verify_index(idx_v1, fts_db=fts_v1_path)
         assert report_v1["ok"] is True, report_v1["errors"]
-        assert report_v1["counts"]["intent_prototypes"] == len(embeddings.DEFAULT_INTENT_PROTOTYPES)
+        assert report_v1["counts"]["intent_prototypes"] == 0
         assert report_v1["counts"]["doc_chunks_by_kind"] == {"1": 3, "2": 1, "4": 1}
 
         # Build FTS v2: doc (10, H1) shifted id 1 -> 101 (unchanged), (10, H2) changed,
@@ -491,7 +492,7 @@ class TestSchemaBuilderIncrementalAndVerifier:
         summary = verify_embeddings.merge_shards(merged, [shard0, shard1], base_db=core_db, overwrite=True)
         assert summary["docs"] == 4
         assert summary["topics"] == 2
-        assert summary["intent_prototypes"] == len(embeddings.DEFAULT_INTENT_PROTOTYPES)
+        assert summary["intent_prototypes"] == 0
         rep = verify_embeddings.verify_index(merged, fts_db=fts_path)
         assert rep["ok"] is True, rep["errors"]
 
@@ -682,3 +683,39 @@ class TestHybridRetrieval:
         ]
         collapsed = hr._collapse_subsumed_candidates(hits)
         assert [h.id for h in collapsed] == ["2636#H808981831", "112420#H3652078498"]
+
+    def test_builder_copies_fts_meta_and_omits_intent_prototypes(self, tmp_path, monkeypatch):
+        fts_path = tmp_path / "fts_meta.db"
+        conn = _make_fts_db(
+            fts_path,
+            docs=[(1, 1, "10", "H1", "medical_review", "AF", "INTRO", "Atrial fibrillation management text.")],
+        )
+        conn.execute("CREATE TABLE fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.executemany(
+            "INSERT INTO fts_meta (key, value) VALUES (?, ?)",
+            [("content_version", "34.334.0"), ("lit_review_date", "Oct 2026"), ("expiration_date_ms", "1827550801000")],
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(build_embeddings, "create_embedder", lambda *a, **kw: _FakeEmbedder())
+        out_idx = tmp_path / "idx.db"
+        rc = build_embeddings.main([
+            "--fts-db", str(fts_path),
+            "--output", str(out_idx),
+            "--tier", "core",
+            "--overwrite",
+            "--runtime", "litert",
+            "--max-seq-len", "2048",
+        ])
+        assert rc == 0
+        c = sqlite3.connect(str(out_idx))
+        try:
+            meta = embeddings.read_meta(c)
+            assert meta["content_version"] == "34.334.0"
+            assert meta["lit_review_date"] == "Oct 2026"
+            assert meta["expiration_date_ms"] == "1827550801000"
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert "intent_prototypes" not in tables
+        finally:
+            c.close()

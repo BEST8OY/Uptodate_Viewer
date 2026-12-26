@@ -280,7 +280,8 @@ def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, 
                     f"embed={fo.get('embed_ms', 0.0):.0f}ms lex={fo.get('lex_ms', 0.0):.0f}ms "
                     f"rank={fo.get('rank_ms', 0.0):.0f}ms fetch={fo.get('fetch_ms', 0.0):.0f}ms | "
                     f"cands={fo.get('candidate_sections', 0)}s/{fo.get('candidate_tables', 0)}t "
-                    f"filtered=(handouts:{fo.get('filtered_handouts', 0)}, drugs:{fo.get('filtered_drugs', 0)})"
+                    f"filtered=(handouts:{fo.get('filtered_handouts', 0)}, drugs:{fo.get('filtered_drugs', 0)}) "
+                    f"enrich=(tbl+{fo.get('inline_tables_added', 0)}, relBoost:{fo.get('related_boosted_topics', 0)}, calc+{fo.get('linked_calcs_added', 0)})"
                 )
                 for pq in fo.get("per_query") or []:
                     print(

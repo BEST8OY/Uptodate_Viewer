@@ -97,7 +97,7 @@ def verify_index(
             str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        required_tables = {"embedding_meta", "doc_embeddings", "topic_embeddings", "intent_prototypes"}
+        required_tables = {"embedding_meta", "doc_embeddings", "topic_embeddings"}
         missing_tables = required_tables - tables
         if missing_tables:
             errors.append(f"Missing required tables: {sorted(missing_tables)}")
@@ -118,7 +118,11 @@ def verify_index(
         # Row counts and dimension checks
         doc_count = int(conn.execute("SELECT COUNT(*) FROM doc_embeddings").fetchone()[0])
         topic_count = int(conn.execute("SELECT COUNT(*) FROM topic_embeddings").fetchone()[0])
-        intent_count = int(conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+        intent_count = (
+            int(conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+            if "intent_prototypes" in tables
+            else 0
+        )
         kind_counts = {
             str(k): int(cnt)
             for k, cnt in conn.execute("SELECT kind, COUNT(*) FROM doc_embeddings GROUP BY kind")
@@ -374,15 +378,25 @@ def merge_shards(
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         topic_rows,
                     )
-                intent_rows = shard_conn.execute(
-                    "SELECT intent_id, label, prompt_text, dim, scale, vector FROM intent_prototypes"
-                ).fetchall()
-                if intent_rows:
-                    out_conn.executemany(
-                        "INSERT OR REPLACE INTO intent_prototypes("
-                        "intent_id, label, prompt_text, dim, scale, vector) VALUES (?, ?, ?, ?, ?, ?)",
-                        intent_rows,
-                    )
+                shard_tables = {
+                    str(r[0])
+                    for r in shard_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if "intent_prototypes" in shard_tables:
+                    intent_rows = shard_conn.execute(
+                        "SELECT intent_id, label, prompt_text, dim, scale, vector FROM intent_prototypes"
+                    ).fetchall()
+                    if intent_rows:
+                        out_conn.execute(
+                            "CREATE TABLE IF NOT EXISTS intent_prototypes ("
+                            "intent_id TEXT PRIMARY KEY, label TEXT NOT NULL, prompt_text TEXT NOT NULL, "
+                            "dim INTEGER NOT NULL, scale REAL NOT NULL, vector BLOB NOT NULL)"
+                        )
+                        out_conn.executemany(
+                            "INSERT OR REPLACE INTO intent_prototypes("
+                            "intent_id, label, prompt_text, dim, scale, vector) VALUES (?, ?, ?, ?, ?, ?)",
+                            intent_rows,
+                        )
                 out_conn.commit()
             finally:
                 shard_conn.close()
@@ -390,7 +404,15 @@ def merge_shards(
         total_docs = int(out_conn.execute("SELECT COUNT(*) FROM doc_embeddings").fetchone()[0])
         total_sec = int(out_conn.execute("SELECT COUNT(*) FROM doc_embeddings WHERE kind = 1").fetchone()[0])
         total_topics = int(out_conn.execute("SELECT COUNT(*) FROM topic_embeddings").fetchone()[0])
-        total_intents = int(out_conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+        out_tables = {
+            str(r[0])
+            for r in out_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        total_intents = (
+            int(out_conn.execute("SELECT COUNT(*) FROM intent_prototypes").fetchone()[0])
+            if "intent_prototypes" in out_tables
+            else 0
+        )
         eff_tier = "full" if total_sec > 0 else "core"
         write_meta(
             out_conn,

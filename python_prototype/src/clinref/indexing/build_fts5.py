@@ -27,6 +27,8 @@ from typing import Optional
 
 import zstandard
 
+from clinref.data.database import inject_whats_new_html
+
 # Lexidrug appendix tables filtered as boilerplate across ClinRef
 EXCLUDED_GRAPHIC_IDS = {"57469", "116421"}
 
@@ -258,6 +260,12 @@ def create_schema(conn: sqlite3.Connection, contentless: bool = False) -> None:
         DROP TABLE IF EXISTS clinref_fts;
         DROP TABLE IF EXISTS fts_docs;
         DROP TABLE IF EXISTS graphic_topics;
+        DROP TABLE IF EXISTS fts_meta;
+
+        CREATE TABLE fts_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
 
         CREATE TABLE fts_docs (
             id INTEGER PRIMARY KEY,
@@ -326,6 +334,29 @@ def build_fts5_database(
         except Exception:
             return dctx.decompressobj().decompress(payload)
 
+    # Record UpToDate build signature (#7 META/buildContentInfo) for deterministic staleness checks.
+    build_meta: dict[str, str] = {}
+    try:
+        row = src_conn.execute("SELECT payload FROM other_asset WHERE id = 'META/buildContentInfo' LIMIT 1").fetchone()
+        if row and row[0]:
+            raw_meta = row[0].encode("latin1") if isinstance(row[0], str) else row[0]
+            info = json.loads(decompress(raw_meta).decode("utf-8"))
+            cv = info.get("contentVersion") or {}
+            if cv:
+                build_meta["content_version"] = f"{cv.get('major', 0)}.{cv.get('minor', 0)}.{cv.get('increment', 0)}"
+            if info.get("litReviewDateString"):
+                build_meta["lit_review_date"] = str(info["litReviewDateString"])
+            if info.get("expirationDateMs"):
+                build_meta["expiration_date_ms"] = str(info["expirationDateMs"])
+    except Exception as exc:
+        print(f"Warning: could not read META/buildContentInfo: {exc}", file=sys.stderr)
+    if build_meta:
+        dst_conn.executemany(
+            "INSERT OR REPLACE INTO fts_meta (key, value) VALUES (?, ?)",
+            list(build_meta.items()),
+        )
+        print("Build metadata:", build_meta)
+
     stats = {"topics_processed": 0, "sections_indexed": 0, "calc_narrative_indexed": 0,
              "tables_indexed": 0, "media_indexed": 0, "graphic_topic_links": 0, "skipped_bad": 0}
 
@@ -387,7 +418,8 @@ def build_fts5_database(
                 gt_batch.append((gid, tid, label, t_subtype))
                 stats["graphic_topic_links"] += 1
 
-        body_html = data.get("bodyHtml") or ""
+        # #1 Inject What's New / Practice Changing Update cards before slicing so FTS5 & embeddings index PCUs.
+        body_html = inject_whats_new_html(data.get("bodyHtml") or "", data.get("whatsNewInfo"))
         outline_html = data.get("outlineHtml") or ""
 
         if t_type in ("calc", "narrative") or not outline_html:
@@ -400,6 +432,11 @@ def build_fts5_database(
                 stats["calc_narrative_indexed"] += 1
         else:
             sections = parse_outline_with_breadcrumbs(outline_html)
+            sec_id_set = {sid for sid, _, _ in sections}
+            if 'id="PCU0"' in body_html and "PCU0" not in sec_id_set:
+                sections.insert(0, ("PCU0", "Practice Changing Update", "Practice Changing Update"))
+            if 'id="WhatsNew0"' in body_html and "WhatsNew0" not in sec_id_set:
+                sections.insert(0, ("WhatsNew0", "What's New", "What's New"))
             sliced = slice_sections_linear(body_html, sections)
             if not sliced:
                 clean_body = clean_plain_text(REF_HEADER_RE.split(body_html, maxsplit=1)[0])
@@ -506,6 +543,9 @@ def verify_database(db_path: Path) -> bool:
     conn = sqlite3.connect(str(db_path))
     ok = True
     try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "fts_meta" in tables:
+            print("fts_meta:", dict(conn.execute("SELECT key, value FROM fts_meta").fetchall()))
         counts = dict(conn.execute("SELECT kind, COUNT(*) FROM fts_docs GROUP BY kind").fetchall())
         print("Row counts by kind:", counts)
         gt_52349 = [
