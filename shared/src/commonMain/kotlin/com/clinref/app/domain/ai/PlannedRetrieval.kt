@@ -70,19 +70,13 @@ data class EvidenceBudgetStats(
  * Mirrors `python_prototype/src/clinref/agent/planner.py` with zero user-query wordlists.
  */
 object PlannedRetrieval {
-    const val DEFAULT_MAX_EVIDENCE_CHARS = 56_000
-    const val DRUG_MAX_EVIDENCE_CHARS = 72_000
-    const val DDX_MAX_EVIDENCE_CHARS = 96_000
-    const val DEFAULT_MAX_SECTION_CHARS = 12_000
-    const val DRUG_MAX_SECTION_CHARS = 24_000
-    const val DEFAULT_MAX_TABLE_CHARS = 10_000
+    const val DEFAULT_MAX_EVIDENCE_CHARS = 256_000
     const val DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
     const val COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
     const val DEFAULT_MAX_SYNTHESIS_TABLES = 6
     const val COMPLEX_MAX_SYNTHESIS_TABLES = 8
     const val DEFAULT_MAX_GAPS = 2
     const val COMPLEX_MAX_GAPS = 3
-    private val DRUG_INTENTS = setOf("interaction", "dosing", "adverse_effect", "contraindication", "monitoring")
 
     private const val SUBSUMED_MARKER = "(Content included in section ["
     private val CODE_FENCE_REGEX = Regex("""(?is)```(?:json)?\s*([\s\S]*?)\s*```""")
@@ -169,23 +163,6 @@ Rules:
 
     fun isComplexQuery(intent: String, queryCount: Int = 1): Boolean =
         intent.trim().equals("ddx", ignoreCase = true) || queryCount >= 4
-
-    fun maxEvidenceCharsForIntent(
-        intent: String,
-        configuredMaxChars: Int = DEFAULT_MAX_EVIDENCE_CHARS,
-        queryCount: Int = 1
-    ): Int {
-        if (configuredMaxChars != DEFAULT_MAX_EVIDENCE_CHARS) return configuredMaxChars
-        val low = intent.trim().lowercase()
-        return when {
-            isComplexQuery(low, queryCount) -> DDX_MAX_EVIDENCE_CHARS
-            low in DRUG_INTENTS -> DRUG_MAX_EVIDENCE_CHARS
-            else -> configuredMaxChars
-        }
-    }
-
-    fun maxSectionCharsForIntent(intent: String): Int =
-        if (intent.trim().lowercase() in DRUG_INTENTS) DRUG_MAX_SECTION_CHARS else DEFAULT_MAX_SECTION_CHARS
 
     /** Returns `(maxSections, maxTables, maxGaps)` scaled up for broad DDx or multi-query plans. */
     fun synthesisCapsForPlan(
@@ -500,12 +477,53 @@ Rules:
         return (head.substring(0, cut).trimEnd() + spMarker) to true
     }
 
+    private fun waterFillCaps(lengths: List<Int>, maxTotalChars: Int): IntArray {
+        val caps = IntArray(lengths.size)
+        if (lengths.isEmpty() || maxTotalChars <= 0) return caps
+        var total = 0L
+        for (len in lengths) total += len
+        if (total <= maxTotalChars) {
+            for (i in lengths.indices) caps[i] = lengths[i]
+            return caps
+        }
+        val order = lengths.indices.sortedBy { lengths[it] }
+        var remainingBudget = maxTotalChars
+        var remainingCount = order.size
+        var k = 0
+        while (k < order.size) {
+            val idx = order[k]
+            val fairShare = remainingBudget / remainingCount
+            if (lengths[idx] <= fairShare) {
+                caps[idx] = lengths[idx]
+                remainingBudget -= lengths[idx]
+                remainingCount--
+                k++
+            } else {
+                break
+            }
+        }
+        if (remainingCount > 0) {
+            val base = remainingBudget / remainingCount
+            var extra = remainingBudget % remainingCount
+            while (k < order.size) {
+                val idx = order[k]
+                caps[idx] = base + if (extra > 0) 1 else 0
+                if (extra > 0) extra--
+                k++
+            }
+        }
+        return caps
+    }
+
+    /**
+     * Packs selected sections and tables under [maxTotalChars] using equal max-min fair
+     * ("water-filling") allocation so short items stay untouched, free budget is never wasted,
+     * and all selected facets survive without fixed per-section/table caps.
+     */
     fun packEvidenceBudget(
         sections: List<FetchedSection>,
         graphics: List<FetchedGraphic>,
         maxTotalChars: Int = DEFAULT_MAX_EVIDENCE_CHARS,
-        maxSectionChars: Int = DEFAULT_MAX_SECTION_CHARS,
-        maxTableChars: Int = DEFAULT_MAX_TABLE_CHARS,
         maxSections: Int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
         maxTables: Int = DEFAULT_MAX_SYNTHESIS_TABLES
     ): Triple<List<FetchedSection>, List<FetchedGraphic>, EvidenceBudgetStats> {
@@ -519,38 +537,31 @@ Rules:
                 true
             }
         }
-        val pickedSecs = realSections.take(maxSections)
-        val pickedTbls = graphics.take(maxTables)
+        val keepSecs = realSections.take(maxSections)
+        val keepTbls = graphics.take(maxTables)
 
-        val tableReserve = minOf(
-            (maxTotalChars * 0.35).toInt(),
-            pickedTbls.sumOf { minOf(it.markdown.trim().length, maxTableChars) }
-        )
-        val secBudgetTotal = (maxTotalChars - tableReserve).coerceAtLeast(0)
+        val secTexts = keepSecs.map { it.contentSnippet.trim() }
+        val tblTexts = keepTbls.map { it.markdown.trim() }
+        val caps = waterFillCaps(secTexts.map { it.length } + tblTexts.map { it.length }, maxTotalChars)
 
         var usedChars = 0
         var trimmedSecs = 0
         var trimmedTbls = 0
-        val outSecs = ArrayList<FetchedSection>(pickedSecs.size)
-        val outTbls = ArrayList<FetchedGraphic>(pickedTbls.size)
+        val outSecs = ArrayList<FetchedSection>(keepSecs.size)
+        val outTbls = ArrayList<FetchedGraphic>(keepTbls.size)
 
-        for (sec in pickedSecs) {
-            val remaining = secBudgetTotal - usedChars
-            if (remaining < 400 && outSecs.isNotEmpty()) break
-            val cap = minOf(maxSectionChars, remaining.coerceAtLeast(400))
-            val (snippet, trimmed) = trimAtBoundary(sec.contentSnippet, cap)
+        for (i in keepSecs.indices) {
+            val (snippet, trimmed) = trimAtBoundary(secTexts[i], caps[i])
             if (trimmed) trimmedSecs++
-            outSecs.add(sec.copy(contentSnippet = snippet))
+            outSecs.add(keepSecs[i].copy(contentSnippet = snippet))
             usedChars += snippet.length
         }
 
-        for (gfx in pickedTbls) {
-            val remaining = maxTotalChars - usedChars
-            if (remaining < 300 && outTbls.isNotEmpty()) break
-            val cap = minOf(maxTableChars, remaining.coerceAtLeast(300))
-            val (md, trimmed) = trimAtBoundary(gfx.markdown, cap)
+        val secCount = keepSecs.size
+        for (i in keepTbls.indices) {
+            val (md, trimmed) = trimAtBoundary(tblTexts[i], caps[secCount + i])
             if (trimmed) trimmedTbls++
-            outTbls.add(gfx.copy(markdown = md))
+            outTbls.add(keepTbls[i].copy(markdown = md))
             usedChars += md.length
         }
 

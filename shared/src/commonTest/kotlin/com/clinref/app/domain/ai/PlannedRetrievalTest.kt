@@ -152,22 +152,52 @@ class PlannedRetrievalTest {
             FetchedGraphic("67943", "DDx", markdown = "Row 1\n".repeat(200))
         )
         val (outS, outT, stats) = PlannedRetrieval.packEvidenceBudget(
-            secs, tbls, maxTotalChars = 3000, maxSectionChars = 1200, maxTableChars = 1000
+            secs, tbls, maxTotalChars = 3000
         )
         assertEquals(1, stats.droppedStubs)
         assertTrue(stats.totalChars <= 3000)
-        assertTrue(outS.isNotEmpty())
+        assertEquals(2, outS.size)
         assertEquals(1, outT.size)
         assertTrue(outS[0].contentSnippet.endsWith("[... truncated for evidence budget ...]"))
-        assertEquals(96_000, PlannedRetrieval.maxEvidenceCharsForIntent("ddx", 56_000))
-        assertEquals(96_000, PlannedRetrieval.maxEvidenceCharsForIntent("treatment", 56_000, queryCount = 4))
-        assertEquals(72_000, PlannedRetrieval.maxEvidenceCharsForIntent("interaction", 56_000, queryCount = 2))
-        assertEquals(56_000, PlannedRetrieval.maxEvidenceCharsForIntent("diagnosis", 56_000, queryCount = 1))
-        assertEquals(24_000, PlannedRetrieval.maxSectionCharsForIntent("interaction"))
-        assertEquals(12_000, PlannedRetrieval.maxSectionCharsForIntent("diagnosis"))
+        assertEquals(256_000, PlannedRetrieval.DEFAULT_MAX_EVIDENCE_CHARS)
         assertEquals(Triple(16, 8, 3), PlannedRetrieval.synthesisCapsForPlan("ddx", queryCount = 2))
         assertEquals(Triple(16, 8, 3), PlannedRetrieval.synthesisCapsForPlan("interaction", queryCount = 4))
         assertEquals(Triple(12, 6, 2), PlannedRetrieval.synthesisCapsForPlan("dosing", queryCount = 2))
+    }
+
+    @Test
+    fun packEvidenceBudgetWaterFillsWithoutWastingFreeSpaceOrStarvingTail() {
+        // 1. Short bundle fits completely — zero truncation even past the old 12 KB cap.
+        val smallBundle = listOf(
+            FetchedSection(topicId = "1", topicTitle = "Drug", sectionId = "F1", sectionTitle = "Dosing", contentSnippet = "A".repeat(25_000)),
+            FetchedSection(topicId = "2", topicTitle = "Topic", sectionId = "H1", sectionTitle = "Summary", contentSnippet = "B".repeat(5_000))
+        )
+        val (fitSecs, _, fitStats) = PlannedRetrieval.packEvidenceBudget(smallBundle, emptyList(), maxTotalChars = 56_000)
+        assertEquals(0, fitStats.sectionsTrimmed)
+        assertEquals(25_000, fitSecs[0].contentSnippet.length)
+        assertEquals(5_000, fitSecs[1].contentSnippet.length)
+
+        // 2. Six equal oversized sections all survive instead of dropping S6.
+        val sixOversized = (1..6).map { i ->
+            FetchedSection(topicId = "$i", topicTitle = "T$i", sectionId = "H1", sectionTitle = "S$i", contentSnippet = "Sentence word ".repeat(1_200))
+        }
+        val (sixOut, _, sixStats) = PlannedRetrieval.packEvidenceBudget(sixOversized, emptyList(), maxTotalChars = 56_000)
+        assertEquals(6, sixOut.size)
+        assertEquals(6, sixStats.sectionsTrimmed)
+        assertTrue(sixStats.totalChars <= 56_000)
+
+        // 3. Mixed sizes keep all short/medium sections untouched and trim only the largest outlier.
+        val mixedSizes = listOf(2_000, 3_000, 4_000, 8_000, 12_000, 20_000, 22_000, 35_000).mapIndexed { idx, len ->
+            FetchedSection(topicId = "$idx", topicTitle = "T$idx", sectionId = "H1", sectionTitle = "S$idx", contentSnippet = "x".repeat(len))
+        }
+        val (mixedOut, _, mixedStats) = PlannedRetrieval.packEvidenceBudget(mixedSizes, emptyList(), maxTotalChars = 96_000)
+        assertEquals(8, mixedOut.size)
+        assertEquals(1, mixedStats.sectionsTrimmed)
+        for (i in 0..6) {
+            assertEquals(mixedSizes[i].contentSnippet.length, mixedOut[i].contentSnippet.length)
+        }
+        assertTrue(mixedOut[7].contentSnippet.length <= 25_000)
+        assertTrue(mixedStats.totalChars <= 96_000)
     }
 
     @Test

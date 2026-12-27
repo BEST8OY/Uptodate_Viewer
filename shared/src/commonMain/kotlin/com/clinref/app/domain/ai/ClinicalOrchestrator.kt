@@ -25,7 +25,7 @@ import kotlinx.coroutines.flow.Flow
  * - Stage 0: Small-talk classifier (immediate canned reply; zero LLM calls).
  * - Stage 1: Plan -> Subtype-Aware Parallel Hybrid/Lexical Fan-Out -> Fast-Path (single-entity
  *   exact match) OR Opaque-Key Listwise Selector (`S1..Sn` / `T1..Tm`) + optional 1-pass Gap-Fill.
- * - Stage 2: Budget-capped (`56 KB` default, `72 KB` for `ddx`) closed-book clinical synthesis
+ * - Stage 2: Budget-capped (`256 KB` flat water-filling) closed-book clinical synthesis
  *   with live word-by-word streaming, transient-error retry, and strictly synced UI citations.
  */
 class ClinicalOrchestrator(
@@ -285,7 +285,7 @@ class ClinicalOrchestrator(
             return ExecutionResult(abstention, emptyList(), emptyList(), usage)
         }
 
-        // 5. Hard Stage 2 Evidence Budget (56 KB default, 72 KB drug intents, 96 KB ddx / >=4 queries)
+        // 5. Stage 2 Evidence Budget (flat 256 KB water-filling across all selected items)
         val knownTopicTitles = HashMap<String, String>(pickedSections.size)
         pickedSections.forEach { s ->
             if (s.topicId.isNotBlank() && s.topicTitle.isNotBlank()) {
@@ -318,13 +318,10 @@ class ClinicalOrchestrator(
                 relevanceScore = t.score.toDouble()
             )
         }
-        val effMaxChars = PlannedRetrieval.maxEvidenceCharsForIntent(plan.intent, maxEvidenceChars, plan.queries.size)
-        val effMaxSecChars = PlannedRetrieval.maxSectionCharsForIntent(plan.intent)
         val (cappedSecs, cappedTbls, budgetStats) = PlannedRetrieval.packEvidenceBudget(
             sections = rawSections,
             graphics = rawGraphics,
-            maxTotalChars = effMaxChars,
-            maxSectionChars = effMaxSecChars,
+            maxTotalChars = maxEvidenceChars,
             maxSections = effMaxSections,
             maxTables = effMaxTables
         )

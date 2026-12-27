@@ -21,6 +21,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 
 from clinref.agent.planner import (
+    DEFAULT_MAX_EVIDENCE_CHARS,
     PLANNER_SYSTEM_PROMPT,
     SELECTOR_SYSTEM_PROMPT,
     PlannedQuery,
@@ -29,8 +30,6 @@ from clinref.agent.planner import (
     format_recent_history,
     format_selector_user_prompt,
     invoke_llm_resilient,
-    max_evidence_chars_for_plan,
-    max_section_chars_for_intent,
     pack_evidence_budget,
     parse_retrieval_plan,
     parse_selection_decision,
@@ -95,7 +94,7 @@ def create_clinical_agent(
     hybrid_retriever: Any = None,
     llm_planner: Any = None,
     rate_pacer: Any = None,
-    max_evidence_chars: int = 56_000,
+    max_evidence_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
     max_synthesis_sections: int = 12,
     max_synthesis_tables: int = 6,
 ):
@@ -486,13 +485,10 @@ def create_clinical_agent(
         eff_max_secs, eff_max_tbls, _ = synthesis_caps_for_plan(
             plan_intent, plan_q_count, max_synthesis_sections, max_synthesis_tables
         )
-        eff_max_chars = max_evidence_chars_for_plan(plan_intent, plan_q_count, max_evidence_chars)
-        eff_max_sec_chars = max_section_chars_for_intent(plan_intent)
         capped_secs, capped_tbls, budget_stats = pack_evidence_budget(
             tc.fetched_sections,
             tc.fetched_graphics,
-            max_total_chars=eff_max_chars,
-            max_section_chars=eff_max_sec_chars,
+            max_total_chars=max_evidence_chars,
             max_sections=eff_max_secs,
             max_tables=eff_max_tbls,
         )

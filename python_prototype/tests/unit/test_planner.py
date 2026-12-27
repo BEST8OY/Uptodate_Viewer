@@ -203,28 +203,56 @@ class TestEvidenceBudgetAndResilience:
             FetchedGraphic(graphic_id="67943", title="DDx", markdown="Row 1\n" * 200),
         ]
         out_s, out_t, stats = pack_evidence_budget(
-            secs, tbls, max_total_chars=3000, max_section_chars=1200, max_table_chars=1000
+            secs, tbls, max_total_chars=3000
         )
         assert stats.dropped_stubs == 1
         assert stats.total_chars <= 3000
-        assert len(out_s) >= 1
+        assert len(out_s) == 2
         assert len(out_t) == 1
         assert out_s[0].content_snippet.endswith("[... truncated for evidence budget ...]")
 
-    def test_dynamic_caps_for_drug_and_complex_plans(self):
+    def test_pack_evidence_budget_water_fills_fairly(self):
+        # 1. Short bundle fits untouched even above the old 12 KB cap.
+        small_secs = [
+            FetchedSection(topic_id="1", section_id="F1", topic_title="Drug", section_title="Dosing", content_snippet="A" * 25_000),
+            FetchedSection(topic_id="2", section_id="H1", topic_title="Topic", section_title="Summary", content_snippet="B" * 5_000),
+        ]
+        fit_s, _, fit_stats = pack_evidence_budget(small_secs, [], max_total_chars=56_000)
+        assert fit_stats.sections_trimmed == 0
+        assert len(fit_s[0].content_snippet) == 25_000
+        assert len(fit_s[1].content_snippet) == 5_000
+
+        # 2. Six equal oversized sections all survive.
+        six_secs = [
+            FetchedSection(topic_id=str(i), section_id="H1", topic_title=f"T{i}", section_title=f"S{i}", content_snippet="Sentence word " * 1_200)
+            for i in range(6)
+        ]
+        six_out, _, six_stats = pack_evidence_budget(six_secs, [], max_total_chars=56_000)
+        assert len(six_out) == 6
+        assert six_stats.sections_trimmed == 6
+        assert six_stats.total_chars <= 56_000
+
+        # 3. Mixed sizes keep all short/medium sections untouched and trim only the largest outlier.
+        sizes = [2_000, 3_000, 4_000, 8_000, 12_000, 20_000, 22_000, 35_000]
+        mixed_secs = [
+            FetchedSection(topic_id=str(i), section_id="H1", topic_title=f"T{i}", section_title=f"S{i}", content_snippet="x" * sz)
+            for i, sz in enumerate(sizes)
+        ]
+        mixed_out, _, mixed_stats = pack_evidence_budget(mixed_secs, [], max_total_chars=96_000)
+        assert len(mixed_out) == 8
+        assert mixed_stats.sections_trimmed == 1
+        for i in range(7):
+            assert len(mixed_out[i].content_snippet) == sizes[i]
+        assert len(mixed_out[7].content_snippet) <= 25_000
+        assert mixed_stats.total_chars <= 96_000
+
+    def test_synthesis_caps_for_complex_plans(self):
         from clinref.agent.planner import (
-            max_evidence_chars_for_plan,
-            max_section_chars_for_intent,
+            DEFAULT_MAX_EVIDENCE_CHARS,
             synthesis_caps_for_plan,
         )
 
-        assert max_evidence_chars_for_plan("ddx", 2) == 96_000
-        assert max_evidence_chars_for_plan("treatment", 4) == 96_000
-        assert max_evidence_chars_for_plan("interaction", 2) == 72_000
-        assert max_evidence_chars_for_plan("diagnosis", 1) == 56_000
-        assert max_evidence_chars_for_plan("ddx", 5, configured_max_chars=40_000) == 40_000
-        assert max_section_chars_for_intent("interaction") == 24_000
-        assert max_section_chars_for_intent("diagnosis") == 12_000
+        assert DEFAULT_MAX_EVIDENCE_CHARS == 256_000
         assert synthesis_caps_for_plan("ddx", 2) == (16, 8, 3)
         assert synthesis_caps_for_plan("interaction", 4) == (16, 8, 3)
         assert synthesis_caps_for_plan("dosing", 2) == (12, 6, 2)

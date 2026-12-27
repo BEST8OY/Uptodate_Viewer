@@ -25,6 +25,7 @@ from clinref.data.database import ClinRefDatabase
 from clinref.data.html_parser import extract_outline_sections
 from clinref.core.models import PatientProfile, ToolCallRecord, TurnContext
 from clinref.agent.prompts import build_system_prompt, extract_patient_context
+from clinref.agent.planner import DEFAULT_MAX_EVIDENCE_CHARS
 from clinref.data.tools import init_tools
 
 # ---------------------------------------------------------------------------
@@ -135,7 +136,7 @@ def create_llm(
     """Create a LangChain chat model with standardized clinical defaults.
 
     Applies max_tokens=16384 (cloud) / 4096 (Ollama).
-    Sampling parameters (temperature, top_p, top_k) are omitted to use provider defaults.
+    Sampling parameters are omitted to use provider defaults.
     """
     if max_tokens is None:
         max_tokens = DEFAULT_MAX_OUTPUT_TOKENS_OLLAMA if provider == "ollama" else DEFAULT_MAX_OUTPUT_TOKENS_CLOUD
@@ -384,7 +385,7 @@ def _create_runtime_session(
     embed_runtime: str = "litert",
     thinking_level: Optional[str] = None,
     min_call_interval: float = 0.0,
-    max_evidence_chars: int = 56_000,
+    max_evidence_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
 ):
     """Initialize DB tools, LLM, optional local embeddings, and planned agent graph."""
     db = ClinRefDatabase(db_dir=Path(db_path))
@@ -437,7 +438,7 @@ def run_interactive(
     embed_runtime: str = "litert",
     thinking_level: Optional[str] = None,
     min_call_interval: float = 0.0,
-    max_evidence_chars: int = 56_000,
+    max_evidence_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
 ):
     """Run interactive chat loop."""
     patient_profile = collect_patient_profile()
@@ -506,7 +507,7 @@ def run_single_query(
     embed_runtime: str = "litert",
     thinking_level: Optional[str] = None,
     min_call_interval: float = 0.0,
-    max_evidence_chars: int = 56_000,
+    max_evidence_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
 ):
     """Run a single query and print the result with structured step logs."""
     if patient_profile is None and sys.stdin.isatty():
@@ -639,8 +640,8 @@ def main():
     parser.add_argument(
         "--max-evidence-chars",
         type=int,
-        default=56_000,
-        help="Hard character budget for Stage 2 <retrieved_evidence> (72 KB auto for ddx)",
+        default=DEFAULT_MAX_EVIDENCE_CHARS,
+        help="Character budget for Stage 2 <retrieved_evidence> (water-filled fairly when exceeded)",
     )
     args = parser.parse_args()
 

@@ -39,13 +39,7 @@ VALID_INTENTS = frozenset({
 SUBSUMED_MARKER = "(Content included in section ["
 CODE_FENCE_RE = re.compile(r"(?is)```(?:json)?\s*([\s\S]*?)\s*```")
 
-DRUG_INTENTS = frozenset({"interaction", "dosing", "adverse_effect", "contraindication", "monitoring"})
-DEFAULT_MAX_EVIDENCE_CHARS = 56_000
-DRUG_MAX_EVIDENCE_CHARS = 72_000
-COMPLEX_MAX_EVIDENCE_CHARS = 96_000
-DEFAULT_MAX_SECTION_CHARS = 12_000
-DRUG_MAX_SECTION_CHARS = 24_000
-DEFAULT_MAX_TABLE_CHARS = 10_000
+DEFAULT_MAX_EVIDENCE_CHARS = 256_000
 DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
 COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
 DEFAULT_MAX_SYNTHESIS_TABLES = 6
@@ -56,25 +50,6 @@ COMPLEX_MAX_GAPS = 3
 
 def is_complex_query(intent: str, query_count: int) -> bool:
     return (intent or "").strip().lower() == "ddx" or query_count >= 4
-
-
-def max_evidence_chars_for_plan(
-    intent: str,
-    query_count: int = 1,
-    configured_max_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
-) -> int:
-    if configured_max_chars != DEFAULT_MAX_EVIDENCE_CHARS:
-        return configured_max_chars
-    low = (intent or "").strip().lower()
-    if is_complex_query(low, query_count):
-        return COMPLEX_MAX_EVIDENCE_CHARS
-    if low in DRUG_INTENTS:
-        return DRUG_MAX_EVIDENCE_CHARS
-    return configured_max_chars
-
-
-def max_section_chars_for_intent(intent: str) -> int:
-    return DRUG_MAX_SECTION_CHARS if (intent or "").strip().lower() in DRUG_INTENTS else DEFAULT_MAX_SECTION_CHARS
 
 
 def synthesis_caps_for_plan(
@@ -482,17 +457,46 @@ def _trim_at_boundary(text: str, limit: int) -> tuple[str, bool]:
     return head[:cut].rstrip() + sp_marker, True
 
 
+def _water_fill_caps(lengths: Sequence[int], max_total_chars: int) -> list[int]:
+    caps = [0] * len(lengths)
+    if not lengths or max_total_chars <= 0:
+        return caps
+    if sum(lengths) <= max_total_chars:
+        return list(lengths)
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    remaining_budget = max_total_chars
+    remaining_count = len(order)
+    k = 0
+    while k < len(order):
+        idx = order[k]
+        fair_share = remaining_budget // remaining_count
+        if lengths[idx] <= fair_share:
+            caps[idx] = lengths[idx]
+            remaining_budget -= lengths[idx]
+            remaining_count -= 1
+            k += 1
+        else:
+            break
+    if remaining_count > 0:
+        base, extra = divmod(remaining_budget, remaining_count)
+        while k < len(order):
+            idx = order[k]
+            caps[idx] = base + (1 if extra > 0 else 0)
+            if extra > 0:
+                extra -= 1
+            k += 1
+    return caps
+
+
 def pack_evidence_budget(
     sections: Sequence[FetchedSection],
     graphics: Sequence[FetchedGraphic],
     *,
-    max_total_chars: int = 56_000,
-    max_section_chars: int = 12_000,
-    max_table_chars: int = 10_000,
+    max_total_chars: int = DEFAULT_MAX_EVIDENCE_CHARS,
     max_sections: int = 12,
     max_tables: int = 6,
 ) -> tuple[list[FetchedSection], list[FetchedGraphic], EvidenceBudgetStats]:
-    """Cap Stage 2 evidence size while preserving priority order and facet diversity."""
+    """Pack Stage 2 evidence under `max_total_chars` via equal max-min fair (water-filling) allocation."""
     has_real_sections = any(
         not (s.content_snippet or "").strip().startswith(SUBSUMED_MARKER)
         for s in sections
@@ -505,36 +509,29 @@ def pack_evidence_budget(
             continue
         candidate_secs.append(s)
 
-    # Interleave budget so tables always keep reserved headroom (~30% max or actual need).
-    picked_secs = candidate_secs[:max_sections]
-    picked_tbls = list(graphics)[:max_tables]
+    keep_secs = candidate_secs[:max_sections]
+    keep_tbls = list(graphics)[:max_tables]
+
+    sec_texts = [(s.content_snippet or "").strip() for s in keep_secs]
+    tbl_texts = [(g.markdown or "").strip() for g in keep_tbls]
+    caps = _water_fill_caps([len(t) for t in sec_texts] + [len(t) for t in tbl_texts], max_total_chars)
 
     trimmed_secs = 0
     trimmed_tbls = 0
     out_secs: list[FetchedSection] = []
     out_tbls: list[FetchedGraphic] = []
-
-    table_reserve = min(int(max_total_chars * 0.35), sum(min(len((g.markdown or "").strip()), max_table_chars) for g in picked_tbls))
-    sec_budget_total = max(0, max_total_chars - table_reserve)
     used_chars = 0
 
-    for sec in picked_secs:
-        remaining = sec_budget_total - used_chars
-        if remaining < 400 and out_secs:
-            break
-        cap = min(max_section_chars, max(400, remaining))
-        snippet, was_trimmed = _trim_at_boundary(sec.content_snippet or "", cap)
+    for i, sec in enumerate(keep_secs):
+        snippet, was_trimmed = _trim_at_boundary(sec_texts[i], caps[i])
         if was_trimmed:
             trimmed_secs += 1
         out_secs.append(sec.model_copy(update={"content_snippet": snippet}))
         used_chars += len(snippet)
 
-    for gfx in picked_tbls:
-        remaining = max_total_chars - used_chars
-        if remaining < 300 and out_tbls:
-            break
-        cap = min(max_table_chars, max(300, remaining))
-        md, was_trimmed = _trim_at_boundary(gfx.markdown or "", cap)
+    sec_count = len(keep_secs)
+    for i, gfx in enumerate(keep_tbls):
+        md, was_trimmed = _trim_at_boundary(tbl_texts[i], caps[sec_count + i])
         if was_trimmed:
             trimmed_tbls += 1
         out_tbls.append(gfx.model_copy(update={"markdown": md}))
