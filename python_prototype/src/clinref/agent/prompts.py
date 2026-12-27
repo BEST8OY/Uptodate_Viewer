@@ -126,13 +126,17 @@ def evidence_summary_from(
     return "\n---\n".join(parts)
 
 
-def format_synthesis_prompt(user_question: str, tc: TurnContext) -> str:
+def format_synthesis_prompt(user_question: str, tc: TurnContext, followup_context: str = "") -> str:
     """Stage 2 User Prompt: Wraps <retrieved_evidence>, <active_patient_profile>, and inquiry.
 
     Mirrors Kotlin SystemPrompt.formatSynthesisPrompt().
     """
     evidence_summary = evidence_summary_from(tc.fetched_sections, tc.fetched_graphics)
     patient_block = tc.patient_profile.to_system_block() if tc.patient_profile else ""
+    clean_question = user_question.strip()
+    clean_followup = followup_context.strip()
+    if clean_followup.lower() == clean_question.lower():
+        clean_followup = ""
 
     parts = [
         "<retrieved_evidence>",
@@ -144,10 +148,18 @@ def format_synthesis_prompt(user_question: str, tc: TurnContext) -> str:
     parts.extend([
         "",
         "<clinical_inquiry>",
-        user_question.strip(),
+        clean_question,
         "</clinical_inquiry>",
-        "Start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**` followed by `---` and `###` sections only if the evidence adds actionable detail.",
     ])
+    if clean_followup:
+        parts.extend([
+            "<followup_context>",
+            clean_followup,
+            "</followup_context>",
+        ])
+    parts.append(
+        "Start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**` followed by `---` and `###` sections only if the evidence adds actionable detail."
+    )
     return "\n".join(parts)
 
 

@@ -202,7 +202,7 @@ class SemanticRetrievalService(
         maxCandidateSections: Int = 36,
         maxCandidateTables: Int = 16,
         maxSectionsPerTopic: Int = if (queries.size > 1) 2 else 3,
-        excerptChars: Int = 260
+        excerptChars: Int = 560
     ): PlannedCandidatePool {
         val mark = TimeSource.Monotonic.markNow()
         val dedupedQueries = normalizeQueries(queries)
@@ -531,7 +531,7 @@ class SemanticRetrievalService(
             maxCandidateSections: Int = 36,
             maxCandidateTables: Int = 16,
             maxSectionsPerTopic: Int = if (queries.size > 1) 2 else 3,
-            excerptChars: Int = 260
+            excerptChars: Int = 560
         ): PlannedCandidatePool {
             val mark = TimeSource.Monotonic.markNow()
             val deduped = normalizeQueries(queries)

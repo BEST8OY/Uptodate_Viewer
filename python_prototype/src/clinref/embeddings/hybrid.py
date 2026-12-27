@@ -759,7 +759,7 @@ class LocalHybridRetriever:
         max_candidate_sections: int = 36,
         max_candidate_tables: int = 16,
         max_sections_per_topic: int = 2,
-        excerpt_chars: int = 260,
+        excerpt_chars: int = 560,
         tools_mod: Any = None,
     ) -> PlannedCandidatePool:
         """Execute decomposed subqueries via subtype-aware hybrid retrieval & facet-balanced merge.
@@ -1244,7 +1244,7 @@ def _materialize_candidates(
     topic_title_by_id: Mapping[str, str],
     topic_subtype_by_id: Mapping[str, str],
     m1_parent_by_gid: Mapping[str, str],
-    excerpt_chars: int = 260,
+    excerpt_chars: int = 560,
     want_inline_tables: bool = True,
     allow_drugs: bool = True,
     need_calculator: bool = False,
@@ -1483,7 +1483,7 @@ def fanout_lexical_only(
     max_candidate_sections: int = 36,
     max_candidate_tables: int = 16,
     max_sections_per_topic: int = 2,
-    excerpt_chars: int = 260,
+    excerpt_chars: int = 560,
     tools_mod: Any = None,
 ) -> PlannedCandidatePool:
     """Fallback planned fan-out using FTS5/unidex alone when `clinref_embeddings.db` is absent."""

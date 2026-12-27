@@ -124,6 +124,7 @@ def create_clinical_agent(
         need_calculator: bool,
         max_secs: int,
         max_tbls: int,
+        max_per_topic_override: Optional[int] = None,
     ):
         import clinref.data.tools as tools_mod
         from clinref.embeddings.hybrid import fanout_lexical_only
@@ -131,6 +132,7 @@ def create_clinical_agent(
         active_db = tools_mod._db
         if active_db is None:
             return None
+        max_per_topic = max_per_topic_override if max_per_topic_override is not None else (2 if len(queries) > 1 else 3)
         if hybrid_retriever is not None and bool(getattr(hybrid_retriever, "is_ready", False)):
             return hybrid_retriever.search_hybrid_batch(
                 queries,
@@ -139,7 +141,7 @@ def create_clinical_agent(
                 need_calculator=need_calculator,
                 max_candidate_sections=max_secs,
                 max_candidate_tables=max_tbls,
-                max_sections_per_topic=2 if len(queries) > 1 else 3,
+                max_sections_per_topic=max_per_topic,
                 tools_mod=tools_mod,
             )
         return fanout_lexical_only(
@@ -149,7 +151,7 @@ def create_clinical_agent(
             need_calculator=need_calculator,
             max_candidate_sections=max_secs,
             max_candidate_tables=max_tbls,
-            max_sections_per_topic=2 if len(queries) > 1 else 3,
+            max_sections_per_topic=max_per_topic,
             tools_mod=tools_mod,
         )
 
@@ -256,6 +258,7 @@ def create_clinical_agent(
             "facets": list(plan.facets),
             "queries": [{"q": q.q, "scope": q.scope, "want_tables": q.want_tables} for q in plan.queries],
             "need_calculator": plan.need_calculator,
+            "resolved_question": plan.resolved_question,
         }
         return {"telemetry": telemetry}
 
@@ -330,12 +333,19 @@ def create_clinical_agent(
             plan_intent, plan_q_count, max_synthesis_sections, max_synthesis_tables
         )
         plan = RetrievalPlan(intent=plan_intent, facets=tuple(plan_dict.get("facets") or ()))
+        def _sec_tag(sec: Any) -> str:
+            if sec.query_origin == "relatedCalculator":
+                return " [linked_calc]"
+            if str(sec.topic_subtype).startswith("calc_") or sec.section_id == "FULL":
+                return " [calc]"
+            return ""
+
         sec_entries = [
-            (s.key, f"{s.topic_title} ({s.topic_subtype}) > {s.heading} [score={s.score:.3f}] | {s.excerpt}")
+            (s.key, f"{s.topic_title} ({s.topic_subtype}) > {s.heading}{_sec_tag(s)} | {s.excerpt}")
             for s in pool.sections
         ]
         tbl_entries = [
-            (t.key, f"{t.title} [score={t.score:.3f}{', M1' if t.from_m1 else ''}] | {t.excerpt}")
+            (t.key, f"{t.title}{' [linked_in_text]' if t.from_m1 else ''} | {t.excerpt}")
             for t in pool.tables
         ]
         config = {"callbacks": callbacks} if callbacks else {}
@@ -350,6 +360,9 @@ def create_clinical_agent(
                     tbl_entries,
                     patient_block=_patient_block_from_tc(tc),
                     history_block=history_block,
+                    max_sections=eff_max_secs,
+                    max_tables=eff_max_tbls,
+                    max_gaps=eff_max_gaps,
                 )
             ),
         ]
@@ -420,14 +433,17 @@ def create_clinical_agent(
             gap_queries,
             intent=plan_intent,
             need_calculator=bool(plan_dict.get("need_calculator", False)),
-            max_secs=8,
-            max_tbls=4,
+            max_secs=eff_max_gaps * 2,
+            max_tbls=min(eff_max_gaps, 2),
+            max_per_topic_override=1,
         )
         added_secs: list[str] = []
         added_tbls: list[str] = []
         if pool is not None:
             _record_pool_search_meta(pool, tc)
-            if len(tc.fetched_sections) >= eff_max_secs:
+            existing_topics = {sec.topic_id for sec in tc.fetched_sections}
+            new_topic_secs = [s for s in pool.sections if s.topic_id not in existing_topics]
+            if len(tc.fetched_sections) >= eff_max_secs and new_topic_secs:
                 seen_topics: dict[str, int] = {}
                 for sec in tc.fetched_sections:
                     seen_topics[sec.topic_id] = seen_topics.get(sec.topic_id, 0) + 1
@@ -435,18 +451,24 @@ def create_clinical_agent(
                     idx for idx in range(len(tc.fetched_sections) - 1, -1, -1)
                     if seen_topics.get(tc.fetched_sections[idx].topic_id, 0) > 1
                 ]
-                for idx in removable_idxs[: min(eff_max_gaps, len(pool.sections))]:
+                for idx in removable_idxs[: min(eff_max_gaps, len(new_topic_secs))]:
                     dropped_tid = tc.fetched_sections[idx].topic_id
                     if seen_topics.get(dropped_tid, 0) > 1:
                         tc.fetched_sections.pop(idx)
                         seen_topics[dropped_tid] -= 1
-            eff_rem_secs = max(0, eff_max_secs - len(tc.fetched_sections))
+            eff_rem_secs = min(eff_max_gaps * 2, max(0, eff_max_secs - len(tc.fetched_sections)))
             eff_rem_tbls = max(0, eff_max_tbls - len(tc.fetched_graphics))
-            for s in pool.sections:
+            for s in new_topic_secs:
                 if len(added_secs) >= eff_rem_secs:
                     break
                 if _promote_section_candidate(s, tc):
                     added_secs.append(f"{s.topic_id}#{s.section_id} ({s.heading[:40]})")
+            if len(added_secs) < eff_rem_secs:
+                for s in pool.sections:
+                    if len(added_secs) >= eff_rem_secs:
+                        break
+                    if _promote_section_candidate(s, tc):
+                        added_secs.append(f"{s.topic_id}#{s.section_id} ({s.heading[:40]})")
             for t in pool.tables:
                 if len(added_tbls) >= eff_rem_tbls:
                     break
@@ -506,9 +528,16 @@ def create_clinical_agent(
             "dropped_stubs": budget_stats.dropped_stubs,
         }
 
+        history_block = format_recent_history(state.get("messages") or [], current_question=user_question, max_turns=4)
+        resolved_q = str(plan_dict.get("resolved_question") or "").strip()
+        followup_context = (
+            resolved_q
+            if history_block and resolved_q and resolved_q.lower() != user_question.lower()
+            else ""
+        )
         synthesis_messages = [
             SystemMessage(content=SYNTHESIS_SYSTEM_PROMPT),
-            HumanMessage(content=format_synthesis_prompt(user_question, synth_tc)),
+            HumanMessage(content=format_synthesis_prompt(user_question, synth_tc, followup_context=followup_context)),
         ]
         config = {"callbacks": callbacks} if callbacks else {}
         response = invoke_llm_resilient(
@@ -590,28 +619,6 @@ def _auto_populate_refs(tc: TurnContext) -> None:
             TopicRef(topic_id=sec.topic_id, section_id=clean_sec_id, label=label, topic_title=sec.topic_title, is_graphic=False)
         )
 
-    existing_topic_ids = {r.topic_id for r in auto_topic_refs}
-    for gid in tc.graphic_ids:
-        clean_gid = _clean_graphic_id(gid)
-        parent_topic_id = tc.graphic_to_topic.get(gid) or tc.graphic_to_topic.get(clean_gid)
-        if parent_topic_id and parent_topic_id not in existing_topic_ids:
-            resolved_title = tc.topic_titles.get(parent_topic_id, "")
-            if not resolved_title or resolved_title == parent_topic_id:
-                try:
-                    import clinref.data.tools as tools_mod
-                    if tools_mod._db is not None:
-                        db_title = tools_mod._db.get_topic_title(parent_topic_id)
-                        if isinstance(db_title, str) and db_title.strip():
-                            resolved_title = db_title.strip()
-                            tc.topic_titles[parent_topic_id] = resolved_title
-                except Exception:
-                    pass
-            resolved_title = resolved_title or parent_topic_id
-            existing_topic_ids.add(parent_topic_id)
-            auto_topic_refs.append(
-                TopicRef(topic_id=parent_topic_id, section_id="", label=resolved_title, topic_title=resolved_title, is_graphic=False)
-            )
-
     auto_graphic_refs: list[GraphicRef] = []
     seen_gids: set[str] = set()
     for gid in tc.graphic_ids:
@@ -621,6 +628,15 @@ def _auto_populate_refs(tc: TurnContext) -> None:
         seen_gids.add(clean_gid)
         title = tc.graphic_titles.get(clean_gid) or tc.graphic_titles.get(gid) or f"Table {clean_gid}"
         parent_topic_id = tc.graphic_to_topic.get(gid) or tc.graphic_to_topic.get(clean_gid)
+        if parent_topic_id and not tc.topic_titles.get(parent_topic_id):
+            try:
+                import clinref.data.tools as tools_mod
+                if tools_mod._db is not None:
+                    db_title = tools_mod._db.get_topic_title(parent_topic_id)
+                    if isinstance(db_title, str) and db_title.strip():
+                        tc.topic_titles[parent_topic_id] = db_title.strip()
+            except Exception:
+                pass
         auto_graphic_refs.append(GraphicRef(graphic_id=clean_gid, label=title, topic_id=parent_topic_id))
 
     tc.structured_topic_refs = auto_topic_refs

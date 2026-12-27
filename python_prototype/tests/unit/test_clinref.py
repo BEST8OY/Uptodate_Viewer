@@ -1135,7 +1135,7 @@ class TestAutoPopulateRefs:
         assert ctx.structured_topic_refs[0].topic_title == "Laboratory assessment of thyroid function"
 
     def test_attributes_parent_topic_when_graphic_table_fetched(self):
-        """When a graphic table is fetched, its parent topic from outline is attributed."""
+        """Table-only parent topics stay on GraphicRef instead of duplicating as TopicRef articles."""
         from clinref.agent.orchestrator import _auto_populate_refs
         from clinref.core.models import TurnContext
 
@@ -1146,13 +1146,11 @@ class TestAutoPopulateRefs:
             topic_titles={"7891": "Laboratory assessment of thyroid function"},
         )
         _auto_populate_refs(ctx)
-        assert len(ctx.structured_topic_refs) == 1
-        assert ctx.structured_topic_refs[0].topic_id == "7891"
-        assert ctx.structured_topic_refs[0].topic_title == "Laboratory assessment of thyroid function"
-        assert ctx.structured_topic_refs[0].label == "Laboratory assessment of thyroid function"
+        assert ctx.structured_topic_refs == []
         assert len(ctx.structured_graphic_refs) == 1
         assert ctx.structured_graphic_refs[0].graphic_id == "67935"
         assert ctx.structured_graphic_refs[0].label == "Assessment of thyroid function"
+        assert ctx.structured_graphic_refs[0].topic_id == "7891"
 
     def test_graphic_id_prefix_does_not_create_duplicate_refs(self):
         """Clean graphic ID prevents duplicate refs when graphic_id has 'graphic-' prefix."""

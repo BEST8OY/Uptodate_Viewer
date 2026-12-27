@@ -78,8 +78,8 @@ class RetrievalPlan:
     intent: str = "general"
     facets: tuple[str, ...] = ()
     queries: tuple[PlannedQuery, ...] = ()
-    need_drug_monographs: bool = False
     need_calculator: bool = False
+    resolved_question: str = ""
     raw_ok: bool = True
 
 
@@ -109,6 +109,7 @@ Do NOT answer the medical question. Return STRICT JSON ONLY (no prose, no markdo
 Schema:
 {
   "intent": "ddx|diagnosis|workup|treatment|dosing|interaction|adverse_effect|contraindication|monitoring|calculator|general",
+  "resolved_question": "",
   "facets": ["2-6 concise clinical facets covering key findings, risk factors, life stage, constraints, and must-not-miss exclusions"],
   "queries": [
     {"q": "2-5 canonical UpToDate English keywords", "scope": "medical|drug|both", "want_tables": true}
@@ -120,12 +121,13 @@ Rules:
 1. Normalize abbreviations, lay wording, typos, and non-English queries into canonical English UpToDate keywords. Strip filler words ("pt", "yo", "ddx", "please", "what is") and irrelevant exact ages/sex—KEEP qualifiers that change topics or guidelines (e.g., neonate, pediatric, adolescent, pregnant, postpartum, lactation, elderly, immunocompromised, renal/hepatic impairment).
 2. Emit 1 to 5 targeted subqueries—NEVER combine unrelated entities or paste a full vignette into one query:
    - Single-entity disease, drug, or score question: 1 focused query.
-   - Drug-drug interaction or multi-drug question: 1 query per drug with scope="drug".
+   - Drug-drug interaction or standalone multi-drug lookup: 1 query per drug with scope="drug".
+   - Comparing or selecting among multiple drugs for a condition: 1 scope="medical" query for the condition's selection/management guideline plus 1 scope="drug" query per drug (within the 5-query limit; drop lower-priority duplicates before dropping the condition guideline).
    - When the inquiry also asks for a clinical score, calculator, or formula alongside a drug or condition, include 1 dedicated calculator/formula subquery (want_tables=false).
    - Broad DDx, multi-system, or complex management vignette: 3-5 distinct queries covering the primary presentation, key organ/etiologic buckets, relevant population context, and classic must-not-miss mimics or urgent exclusions.
 3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for standalone drug-monograph lookups and drug-drug interactions (boxed warnings, contraindications, renal/hepatic monograph dosing). Use scope="both" when a drug is paired with a disease/condition or when unsure.
 4. Set need_calculator=true when the inquiry asks for a clinical scoring tool, risk calculator, severity score, or clinical equation/formula (e.g., CrCl, corrected calcium, anion gap, eGFR, MAP).
-5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
+5. If <recent_conversation> is present and <clinical_inquiry> relies on prior context, rewrite it into a self-contained standalone question in `resolved_question` (in the SAME language as <clinical_inquiry>, carrying forward only prior patient constraints/diagnoses/medications needed to resolve references). Otherwise leave `resolved_question` as "".
 6. Output valid JSON only."""
 
 
@@ -142,10 +144,10 @@ Schema:
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, and dosing/adjustments. Drop off-topic or duplicate noise ruthlessly.
-2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
+1. Rank `keep_sections` most-relevant first (respect `max_sections` in `<limits>`). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, dosing/adjustments, and matching clinical calculators/formulas. Drop off-topic or duplicate noise ruthlessly.
+2. Rank `keep_tables` most-relevant first (respect `max_tables` in `<limits>`). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
 3. Cover ALL clinical facets, including life-stage constraints, key differential categories (when DDx), and critical/must-not-miss exclusions implied by the presentation.
-4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+4. Emit `gap_queries` (0 to `max_gaps` from `<limits>`; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
 5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
 
 
@@ -282,12 +284,14 @@ def parse_retrieval_plan(
     if not queries and fallback:
         queries = [PlannedQuery(q=fallback, scope=default_scope, want_tables=True)]
 
+    raw_resolved = obj.get("resolved_question", obj.get("resolvedQuestion", ""))
+    resolved_question = " ".join(str(raw_resolved or "").split()).strip()
     return RetrievalPlan(
         intent=intent,
         facets=tuple(facets),
         queries=tuple(queries),
-        need_drug_monographs=bool(obj.get("need_drug_monographs", obj.get("needDrugMonographs", False))),
         need_calculator=bool(obj.get("need_calculator", obj.get("needCalculator", False))),
+        resolved_question=resolved_question,
         raw_ok=True,
     )
 
@@ -402,6 +406,10 @@ def format_selector_user_prompt(
     table_entries: Sequence[tuple[str, str]],
     patient_block: str = "",
     history_block: str = "",
+    *,
+    max_sections: int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+    max_tables: int = DEFAULT_MAX_SYNTHESIS_TABLES,
+    max_gaps: int = DEFAULT_MAX_GAPS,
 ) -> str:
     """Format compact candidate manifest with opaque keys (`S1..Sn`, `T1..Tm`)."""
     parts: list[str] = []
@@ -415,6 +423,7 @@ def format_selector_user_prompt(
         "</clinical_inquiry>",
         "",
         f"<intent>{plan.intent}</intent>",
+        f"<limits>max_sections={max_sections}, max_tables={max_tables}, max_gaps={max_gaps}</limits>",
         "<facets>",
         *(f"- {f}" for f in plan.facets),
         "</facets>",

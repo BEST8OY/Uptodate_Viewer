@@ -180,12 +180,18 @@ class ClinicalOrchestrator(
             pool.tables.take(minOf(4, effMaxTables)).forEach(::addTable)
             Log.i(TAG, "[planned] fast-path skipped selector -> ${pickedSections.size}s/${pickedTables.size}t")
         } else if (pool.sections.isNotEmpty() || pool.tables.isNotEmpty()) {
-            // 3. Listwise Selector (opaque keys S1..Sn / T1..Tm)
+            // 3. Listwise Selector (opaque keys S1..Sn / T1..Tm; factual tags instead of raw cosine floats)
             val secEntries = pool.sections.map { s ->
-                s.key to "${s.topicTitle} (${s.topicSubtype}) > ${s.heading} [score=${"%.3f".format(s.score)}] | ${s.excerpt}"
+                val tag = when {
+                    s.queryOrigin == "relatedCalculator" -> " [linked_calc]"
+                    s.topicSubtype.startsWith("calc_") || s.sectionId == "FULL" -> " [calc]"
+                    else -> ""
+                }
+                s.key to "${s.topicTitle} (${s.topicSubtype}) > ${s.heading}$tag | ${s.excerpt}"
             }
             val tblEntries = pool.tables.map { t ->
-                t.key to "${t.title} [score=${"%.3f".format(t.score)}${if (t.fromM1) ", M1" else ""}] | ${t.excerpt}"
+                val tag = if (t.fromM1) " [linked_in_text]" else ""
+                t.key to "${t.title}$tag | ${t.excerpt}"
             }
             val selectorPrompt = prompt(id = "clinref-selector", params = effPlannerParams ?: LLMParams()) {
                 system(PlannedRetrieval.SELECTOR_SYSTEM_PROMPT, cache = cache)
@@ -196,7 +202,10 @@ class ClinicalOrchestrator(
                         sectionEntries = secEntries,
                         tableEntries = tblEntries,
                         patientBlock = patientBlock,
-                        historyBlock = historyBlock
+                        historyBlock = historyBlock,
+                        maxSections = effMaxSections,
+                        maxTables = effMaxTables,
+                        maxGaps = effMaxGaps
                     )
                 )
             }
@@ -243,18 +252,27 @@ class ClinicalOrchestrator(
                     liveStatus = "Checking missing details…",
                     turnId = turnId
                 )
-                val gapPool = runFanOut(decision.gapQueries, plan.intent, plan.needCalculator, maxSecs = 8, maxTbls = 4)
+                val gapPool = runFanOut(
+                    queries = decision.gapQueries,
+                    intent = plan.intent,
+                    needCalculator = plan.needCalculator,
+                    maxSecs = effMaxGaps * 2,
+                    maxTbls = minOf(effMaxGaps, 2),
+                    maxPerTopicOverride = 1
+                )
                 streamingManager.onPlannedStepCompleted(
                     stepId = "step_gap",
                     detail = evidenceCountsLabel(gapPool.sections.size, gapPool.tables.size, emptyLabel = "No additions"),
                     turnId = turnId
                 )
 
-                if (pickedSections.size >= effMaxSections && gapPool.sections.isNotEmpty()) {
+                val existingTopics = pickedSections.mapTo(HashSet()) { it.topicId }
+                val newTopicGapSecs = gapPool.sections.filter { it.topicId !in existingTopics }
+                if (pickedSections.size >= effMaxSections && newTopicGapSecs.isNotEmpty()) {
                     val counts = HashMap<String, Int>()
                     pickedSections.forEach { counts[it.topicId] = (counts[it.topicId] ?: 0) + 1 }
                     var replaced = 0
-                    val maxReplace = minOf(effMaxGaps, gapPool.sections.size)
+                    val maxReplace = minOf(effMaxGaps, newTopicGapSecs.size)
                     for (idx in pickedSections.lastIndex downTo 0) {
                         if (replaced >= maxReplace) break
                         val tid = pickedSections[idx].topicId
@@ -266,9 +284,17 @@ class ClinicalOrchestrator(
                         }
                     }
                 }
-                for (gs in gapPool.sections) {
-                    if (pickedSections.size >= effMaxSections) break
-                    addSection(gs)
+                val gapSecBudget = effMaxGaps * 2
+                var addedGapSecs = 0
+                for (gs in newTopicGapSecs) {
+                    if (pickedSections.size >= effMaxSections || addedGapSecs >= gapSecBudget) break
+                    if (addSection(gs)) addedGapSecs++
+                }
+                if (pickedSections.size < effMaxSections && addedGapSecs < gapSecBudget) {
+                    for (gs in gapPool.sections) {
+                        if (pickedSections.size >= effMaxSections || addedGapSecs >= gapSecBudget) break
+                        if (addSection(gs)) addedGapSecs++
+                    }
                 }
                 for (gt in gapPool.tables) {
                     if (pickedTables.size >= effMaxTables) break
@@ -341,7 +367,12 @@ class ClinicalOrchestrator(
             fetchedGraphics = cappedTbls,
             graphicIds = cappedTbls.map { it.graphicId }.toSet()
         )
-        val synthesisDirective = SystemPrompt.formatSynthesisPrompt(trimmedQuestion, budgetedCtx)
+        val followupContext = if (historyBlock.isNotBlank()) {
+            plan.resolvedQuestion.trim().takeIf { it.isNotEmpty() && !it.equals(trimmedQuestion, ignoreCase = true) }.orEmpty()
+        } else {
+            ""
+        }
+        val synthesisDirective = SystemPrompt.formatSynthesisPrompt(trimmedQuestion, budgetedCtx, followupContext)
         val synthesisPrompt = prompt(id = "clinref-synthesis", params = providerParams ?: LLMParams()) {
             system(SystemPrompt.SYNTHESIS_SYSTEM_PROMPT, cache = cache)
             user(synthesisDirective)
@@ -382,7 +413,8 @@ class ClinicalOrchestrator(
         intent: String,
         needCalculator: Boolean,
         maxSecs: Int,
-        maxTbls: Int
+        maxTbls: Int,
+        maxPerTopicOverride: Int? = null
     ) = if (semanticRetrievalService?.isTier1Ready == true) {
         semanticRetrievalService.searchHybridBatch(
             queries = queries,
@@ -391,7 +423,7 @@ class ClinicalOrchestrator(
             needCalculator = needCalculator,
             maxCandidateSections = maxSecs,
             maxCandidateTables = maxTbls,
-            maxSectionsPerTopic = if (queries.size > 1) 2 else 3
+            maxSectionsPerTopic = maxPerTopicOverride ?: if (queries.size > 1) 2 else 3
         )
     } else {
         SemanticRetrievalService.fanoutLexicalOnly(
@@ -401,7 +433,7 @@ class ClinicalOrchestrator(
             needCalculator = needCalculator,
             maxCandidateSections = maxSecs,
             maxCandidateTables = maxTbls,
-            maxSectionsPerTopic = if (queries.size > 1) 2 else 3
+            maxSectionsPerTopic = maxPerTopicOverride ?: if (queries.size > 1) 2 else 3
         )
     }
 

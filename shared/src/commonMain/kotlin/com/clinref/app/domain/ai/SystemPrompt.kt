@@ -147,10 +147,14 @@ Formatting Rules:
      */
     fun formatSynthesisPrompt(
         userQuestion: String,
-        turnContext: TurnContext
+        turnContext: TurnContext,
+        followupContext: String = ""
     ): String {
         val evidenceSummary = evidenceSummaryFrom(turnContext.fetchedSections, turnContext.fetchedGraphics)
         val patientBlock = turnContext.patientProfile?.toSystemBlock().orEmpty()
+        val cleanQuestion = userQuestion.trim()
+        val cleanFollowup = followupContext.trim()
+            .takeIf { it.isNotEmpty() && !it.equals(cleanQuestion, ignoreCase = true) }
 
         return buildString {
             appendLine("<retrieved_evidence>")
@@ -164,8 +168,13 @@ Formatting Rules:
             }
             appendLine()
             appendLine("<clinical_inquiry>")
-            appendLine(userQuestion.trim())
+            appendLine(cleanQuestion)
             appendLine("</clinical_inquiry>")
+            if (cleanFollowup != null) {
+                appendLine("<followup_context>")
+                appendLine(cleanFollowup)
+                appendLine("</followup_context>")
+            }
             append("Start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**` followed by `---` and `###` sections only if the evidence adds actionable detail.")
         }
     }

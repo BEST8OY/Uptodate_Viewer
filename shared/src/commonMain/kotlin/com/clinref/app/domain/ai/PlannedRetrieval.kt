@@ -40,8 +40,8 @@ data class RetrievalPlan(
     val intent: String = "general",
     val facets: List<String> = emptyList(),
     val queries: List<PlannedQuery> = emptyList(),
-    val needDrugMonographs: Boolean = false,
     val needCalculator: Boolean = false,
+    val resolvedQuestion: String = "",
     val rawOk: Boolean = true
 )
 
@@ -121,6 +121,7 @@ Do NOT answer the medical question. Return STRICT JSON ONLY (no prose, no markdo
 Schema:
 {
   "intent": "ddx|diagnosis|workup|treatment|dosing|interaction|adverse_effect|contraindication|monitoring|calculator|general",
+  "resolved_question": "",
   "facets": ["2-6 concise clinical facets covering key findings, risk factors, life stage, constraints, and must-not-miss exclusions"],
   "queries": [
     {"q": "2-5 canonical UpToDate English keywords", "scope": "medical|drug|both", "want_tables": true}
@@ -132,12 +133,13 @@ Rules:
 1. Normalize abbreviations, lay wording, typos, and non-English queries into canonical English UpToDate keywords. Strip filler words ("pt", "yo", "ddx", "please", "what is") and irrelevant exact ages/sex—KEEP qualifiers that change topics or guidelines (e.g., neonate, pediatric, adolescent, pregnant, postpartum, lactation, elderly, immunocompromised, renal/hepatic impairment).
 2. Emit 1 to 5 targeted subqueries—NEVER combine unrelated entities or paste a full vignette into one query:
    - Single-entity disease, drug, or score question: 1 focused query.
-   - Drug-drug interaction or multi-drug question: 1 query per drug with scope="drug".
+   - Drug-drug interaction or standalone multi-drug lookup: 1 query per drug with scope="drug".
+   - Comparing or selecting among multiple drugs for a condition: 1 scope="medical" query for the condition's selection/management guideline plus 1 scope="drug" query per drug (within the 5-query limit; drop lower-priority duplicates before dropping the condition guideline).
    - When the inquiry also asks for a clinical score, calculator, or formula alongside a drug or condition, include 1 dedicated calculator/formula subquery (want_tables=false).
    - Broad DDx, multi-system, or complex management vignette: 3-5 distinct queries covering the primary presentation, key organ/etiologic buckets, relevant population context, and classic must-not-miss mimics or urgent exclusions.
 3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for standalone drug-monograph lookups and drug-drug interactions (boxed warnings, contraindications, renal/hepatic monograph dosing). Use scope="both" when a drug is paired with a disease/condition or when unsure.
 4. Set need_calculator=true when the inquiry asks for a clinical scoring tool, risk calculator, severity score, or clinical equation/formula (e.g., CrCl, corrected calcium, anion gap, eGFR, MAP).
-5. If <recent_conversation> is present, use it ONLY to resolve follow-up references/pronouns in <clinical_inquiry>.
+5. If <recent_conversation> is present and <clinical_inquiry> relies on prior context, rewrite it into a self-contained standalone question in `resolved_question` (in the SAME language as <clinical_inquiry>, carrying forward only prior patient constraints/diagnoses/medications needed to resolve references). Otherwise leave `resolved_question` as "".
 6. Output valid JSON only."""
 
     val SELECTOR_SYSTEM_PROMPT: String = """You are ClinRef's clinical evidence selector. Given the clinician's inquiry, clinical facets, and candidate sections (S1..Sn) / tables (T1..Tm) retrieved from UpToDate, select the MOST relevant, non-redundant evidence bundle for synthesis.
@@ -153,10 +155,10 @@ Schema:
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (max 12 normally, up to 16 for broad DDx/multi-drug queries). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, and dosing/adjustments. Drop off-topic or duplicate noise ruthlessly.
-2. Rank `keep_tables` most-relevant first (max 6 normally, up to 8 for broad DDx/multi-drug queries). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
+1. Rank `keep_sections` most-relevant first (respect `max_sections` in `<limits>`). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, dosing/adjustments, and matching clinical calculators/formulas. Drop off-topic or duplicate noise ruthlessly.
+2. Rank `keep_tables` most-relevant first (respect `max_tables` in `<limits>`). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
 3. Cover ALL clinical facets, including life-stage constraints, key differential categories (when DDx), and critical/must-not-miss exclusions implied by the presentation.
-4. Emit `gap_queries` (0 to 2 normally, up to 3 for broad DDx/multi-drug queries; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
+4. Emit `gap_queries` (0 to `max_gaps` from `<limits>`; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
 5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
 
     private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -302,19 +304,21 @@ Rules:
                 if (fallback.isNotEmpty()) listOf(PlannedQuery(fallback, defaultScope, true)) else emptyList()
             }
 
-        val needDrug = (obj["need_drug_monographs"] as? JsonPrimitive)?.booleanOrNull
-            ?: (obj["needDrugMonographs"] as? JsonPrimitive)?.booleanOrNull
-            ?: false
         val needCalc = (obj["need_calculator"] as? JsonPrimitive)?.booleanOrNull
             ?: (obj["needCalculator"] as? JsonPrimitive)?.booleanOrNull
             ?: false
+        val resolvedQuestion = ((obj["resolved_question"] as? JsonPrimitive)?.contentOrNull
+            ?: (obj["resolvedQuestion"] as? JsonPrimitive)?.contentOrNull)
+            ?.trim()
+            ?.replace(WHITESPACE_REGEX, " ")
+            .orEmpty()
 
         return RetrievalPlan(
             intent = intent,
             facets = facets,
             queries = queries,
-            needDrugMonographs = needDrug,
             needCalculator = needCalc,
+            resolvedQuestion = resolvedQuestion,
             rawOk = true
         )
     }
@@ -415,7 +419,10 @@ Rules:
         sectionEntries: List<Pair<String, String>>,
         tableEntries: List<Pair<String, String>>,
         patientBlock: String = "",
-        historyBlock: String = ""
+        historyBlock: String = "",
+        maxSections: Int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+        maxTables: Int = DEFAULT_MAX_SYNTHESIS_TABLES,
+        maxGaps: Int = DEFAULT_MAX_GAPS
     ): String = buildString {
         if (patientBlock.isNotBlank()) {
             appendLine("<active_patient_profile>")
@@ -434,6 +441,7 @@ Rules:
         appendLine("</clinical_inquiry>")
         appendLine()
         appendLine("<intent>${plan.intent}</intent>")
+        appendLine("<limits>max_sections=$maxSections, max_tables=$maxTables, max_gaps=$maxGaps</limits>")
         appendLine("<facets>")
         plan.facets.forEach { appendLine("- $it") }
         appendLine("</facets>")

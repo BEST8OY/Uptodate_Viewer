@@ -90,11 +90,12 @@ class PlannedRetrievalTest {
     @Test
     fun parseRetrievalPlanValidAndFallback() {
         val plan = PlannedRetrieval.parseRetrievalPlan(
-            """{"intent":"ddx","facets":["immunosuppression","lung"],"queries":[{"q":"nocardia","scope":"medical"},{"q":"nocardia","scope":"medical"},{"q":"gpa","scope":"invalid"}]}""",
+            """{"intent":"ddx","resolved_question":"What is the DDx in a pregnant patient?","facets":["immunosuppression","lung"],"queries":[{"q":"nocardia","scope":"medical"},{"q":"nocardia","scope":"medical"},{"q":"gpa","scope":"invalid"}]}""",
             fallbackQuery = "raw vignette"
         )
         assertTrue(plan.rawOk)
         assertEquals("ddx", plan.intent)
+        assertEquals("What is the DDx in a pregnant patient?", plan.resolvedQuestion)
         assertEquals(2, plan.queries.size)
         assertEquals(QueryScope.MEDICAL, plan.queries[1].scope)
 
@@ -282,6 +283,9 @@ class PlannedRetrievalTest {
         )
 
         assertEquals(2, plannerExec.prompts.size)
+        val selectorPromptText = plannerExec.prompts[1].messages.joinToString("\n") { it.textContent() }
+        assertTrue("<limits>max_sections=16, max_tables=8, max_gaps=3</limits>" in selectorPromptText)
+        assertFalse("[score=" in selectorPromptText)
         assertEquals(1, synthExec.prompts.size)
         val synthPromptText = synthExec.prompts.single().messages.joinToString("\n") { it.textContent() }
         assertTrue("[Topic: GPA and MPA]" in synthPromptText)
@@ -486,5 +490,48 @@ class PlannedRetrievalTest {
             needCalculator = false
         )
         assertFalse(poolNoCalc.sections.any { it.topicId == "13496" })
+    }
+
+    @Test
+    fun followUpResolvedQuestionReachesSynthesisWithoutHistoryLeak() = runTest {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.searchTopics("community-acquired pneumonia pregnancy", any()) } returns SearchTopicsResponse(
+            query = "community-acquired pneumonia pregnancy",
+            matchType = "exact",
+            results = listOf(SearchResultTopicItem("1001", "CAP in pregnancy", "medical")),
+            matchedSections = listOf(MatchedSectionHint("1001", "CAP in pregnancy", "H1", "Empiric therapy"))
+        )
+        every { tools.getTopicSectionsText("1001", any()) } returns TopicSectionsResponse(
+            topicId = "1001",
+            topicTitle = "CAP in pregnancy",
+            sectionTitles = mapOf("H1" to "Empiric therapy"),
+            markdown = "=== Section: H1 ===\nUse beta-lactam plus azithromycin."
+        )
+        val history = listOf(
+            MessageEntity(id = "1", conversationId = "c", role = "user", content = "CAP treatment with penicillin allergy?", timestamp = 1L),
+            MessageEntity(id = "2", conversationId = "c", role = "assistant", content = "OLD_ASSISTANT_HALLUCINATION_MARKER", timestamp = 2L)
+        )
+        val plannerExec = ScriptedExecutor(
+            mutableListOf(
+                """{"intent":"treatment","resolved_question":"What about CAP treatment in pregnancy with penicillin allergy?","facets":["pregnancy","penicillin allergy"],"queries":[{"q":"community-acquired pneumonia pregnancy","scope":"medical"}]}"""
+            )
+        )
+        val synthExec = ScriptedExecutor(mutableListOf("**Use aztreonam-based alternatives per retrieved guidance.**"))
+        val orchestrator = ClinicalOrchestrator(medicalDatabaseTools = tools, semanticRetrievalService = null)
+        orchestrator.runTurn(
+            question = "what about in pregnancy?",
+            patientProfile = PatientProfile(),
+            chatHistory = history,
+            executor = synthExec,
+            model = testModel,
+            providerParams = null,
+            streamingManager = StreamingManager(),
+            plannerExecutor = plannerExec,
+            plannerModel = testModel
+        )
+        val synthPromptText = synthExec.prompts.single().messages.joinToString("\n") { it.textContent() }
+        assertTrue("<clinical_inquiry>\nwhat about in pregnancy?\n</clinical_inquiry>" in synthPromptText)
+        assertTrue("<followup_context>\nWhat about CAP treatment in pregnancy with penicillin allergy?\n</followup_context>" in synthPromptText)
+        assertFalse("OLD_ASSISTANT_HALLUCINATION_MARKER" in synthPromptText)
     }
 }

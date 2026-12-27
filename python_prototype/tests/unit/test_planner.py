@@ -129,19 +129,20 @@ class TestPlannerParsing:
         plan = parse_retrieval_plan(
             json.dumps({
                 "intent": "ddx",
+                "resolved_question": "DDx in a pregnant patient?",
                 "facets": ["immunosuppression", "brain lesions", "lung masses"],
                 "queries": [
                     {"q": "opportunistic CNS infection", "scope": "medical", "want_tables": True},
                     {"q": "opportunistic CNS infection", "scope": "medical"},  # dedup
                     {"q": "pulmonary nodules differential diagnosis", "scope": "invalid"},
                 ],
-                "need_drug_monographs": False,
                 "need_calculator": False,
             }),
             fallback_query="raw vignette",
         )
         assert plan.raw_ok is True
         assert plan.intent == "ddx"
+        assert plan.resolved_question == "DDx in a pregnant patient?"
         assert len(plan.queries) == 2
         assert plan.queries[1].scope == "medical"  # clamped to ddx default
 
@@ -331,8 +332,46 @@ class TestPlannedOrchestratorMode:
         assert "9999" not in sec_ids  # selector successfully evicted noise!
         assert out["turn_context"]["graphic_ids"] == ["67943"]
         assert len(planner_llm.calls) == 2  # plan + select
+        selector_user_text = planner_llm.calls[1][1].content
+        assert "<limits>max_sections=16, max_tables=8, max_gaps=3</limits>" in selector_user_text
+        assert "[score=" not in selector_user_text
         assert len(synth_llm.calls) == 1  # synthesis only
         assert out["telemetry"]["budget"]["total_chars"] > 0
+
+    def test_followup_resolved_question_reaches_synthesis_without_history_leak(self, monkeypatch):
+        from langchain_core.messages import AIMessage, HumanMessage
+        import clinref.data.tools as tools_mod
+
+        monkeypatch.setattr(tools_mod, "_db", object())
+        pool = _sample_pool(match_type="exact", max_sim=0.88)
+        retriever = _FakePoolRetriever([pool])
+        planner_llm = _ScriptedLLM([
+            json.dumps({
+                "intent": "treatment",
+                "resolved_question": "What about CAP treatment in pregnancy with penicillin allergy?",
+                "facets": ["pregnancy", "penicillin allergy"],
+                "queries": [{"q": "community-acquired pneumonia pregnancy", "scope": "medical", "want_tables": False}],
+            }),
+        ])
+        synth_llm = _ScriptedLLM(["**Use retrieved alternatives.**"])
+        agent = create_clinical_agent(
+            llm=synth_llm,
+            llm_tool_free=synth_llm,
+            llm_planner=planner_llm,
+            tools=[],
+            hybrid_retriever=retriever,
+        )
+        state = create_initial_state("what about in pregnancy?", "sys")
+        state["messages"] = [
+            HumanMessage(content="CAP treatment with penicillin allergy?"),
+            AIMessage(content="OLD_ASSISTANT_HALLUCINATION_MARKER"),
+            HumanMessage(content="what about in pregnancy?"),
+        ]
+        agent.invoke(state)
+        synth_user_text = synth_llm.calls[0][1].content
+        assert "<clinical_inquiry>\nwhat about in pregnancy?\n</clinical_inquiry>" in synth_user_text
+        assert "<followup_context>\nWhat about CAP treatment in pregnancy with penicillin allergy?\n</followup_context>" in synth_user_text
+        assert "OLD_ASSISTANT_HALLUCINATION_MARKER" not in synth_user_text
 
     def test_single_entity_exact_fast_path_skips_selector(self, monkeypatch):
         import clinref.data.tools as tools_mod
