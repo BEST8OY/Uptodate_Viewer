@@ -52,18 +52,36 @@ def is_complex_query(intent: str, query_count: int) -> bool:
     return (intent or "").strip().lower() == "ddx" or query_count >= 4
 
 
+def default_scope_for_intent(intent: str) -> QueryScope:
+    """Return default query scope implied by a planner intent."""
+    clean = (intent or "").strip().lower()
+    if clean in {"ddx", "diagnosis", "workup"}:
+        return "medical"
+    if clean in {"dosing", "interaction"}:
+        return "drug"
+    return "both"
+
+
 def synthesis_caps_for_plan(
     intent: str,
     query_count: int = 1,
-    configured_max_sections: int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
-    configured_max_tables: int = DEFAULT_MAX_SYNTHESIS_TABLES,
+    configured_max_sections: Optional[int] = None,
+    configured_max_tables: Optional[int] = None,
 ) -> tuple[int, int, int]:
     """Return `(max_sections, max_tables, max_gaps)` scaled for complex DDx / multi-query plans."""
-    if is_complex_query(intent, query_count):
-        secs = COMPLEX_MAX_SYNTHESIS_SECTIONS if configured_max_sections == DEFAULT_MAX_SYNTHESIS_SECTIONS else configured_max_sections
-        tbls = COMPLEX_MAX_SYNTHESIS_TABLES if configured_max_tables == DEFAULT_MAX_SYNTHESIS_TABLES else configured_max_tables
-        return secs, tbls, COMPLEX_MAX_GAPS
-    return configured_max_sections, configured_max_tables, DEFAULT_MAX_GAPS
+    complex_q = is_complex_query(intent, query_count)
+    secs = (
+        configured_max_sections
+        if configured_max_sections is not None
+        else (COMPLEX_MAX_SYNTHESIS_SECTIONS if complex_q else DEFAULT_MAX_SYNTHESIS_SECTIONS)
+    )
+    tbls = (
+        configured_max_tables
+        if configured_max_tables is not None
+        else (COMPLEX_MAX_SYNTHESIS_TABLES if complex_q else DEFAULT_MAX_SYNTHESIS_TABLES)
+    )
+    gaps = COMPLEX_MAX_GAPS if complex_q else DEFAULT_MAX_GAPS
+    return secs, tbls, gaps
 
 
 @dataclass(frozen=True)
@@ -103,52 +121,52 @@ class EvidenceBudgetStats:
     dropped_stubs: int
 
 
-PLANNER_SYSTEM_PROMPT = """You are ClinRef's clinical retrieval planner for an offline UpToDate database (~22k topics, 457k sections, 11k tables).
-Do NOT answer the medical question. Return STRICT JSON ONLY (no prose, no markdown outside JSON).
+PLANNER_SYSTEM_PROMPT = """You are ClinRef's clinical retrieval planner for an offline UpToDate database.
+Do NOT answer the medical question. Return strict JSON only (no prose or markdown outside JSON).
 
 Schema:
 {
   "intent": "ddx|diagnosis|workup|treatment|dosing|interaction|adverse_effect|contraindication|monitoring|calculator|general",
   "resolved_question": "",
-  "facets": ["2-6 concise clinical facets covering key findings, risk factors, life stage, constraints, and must-not-miss exclusions"],
+  "facets": ["2-6 concise clinical facets covering key findings, risk factors, life stage, constraints, and urgent exclusions"],
   "queries": [
-    {"q": "2-5 canonical UpToDate English keywords", "scope": "medical|drug|both", "want_tables": true}
+    {"q": "1-5 canonical English UpToDate keywords", "scope": "medical|drug|both", "want_tables": true}
   ],
   "need_calculator": false
 }
 
 Rules:
-1. Normalize abbreviations, lay wording, typos, and non-English queries into canonical English UpToDate keywords. Strip filler words ("pt", "yo", "ddx", "please", "what is") and irrelevant exact ages/sex—KEEP qualifiers that change topics or guidelines (e.g., neonate, pediatric, adolescent, pregnant, postpartum, lactation, elderly, immunocompromised, renal/hepatic impairment).
-2. Emit 1 to 5 targeted subqueries—NEVER combine unrelated entities or paste a full vignette into one query:
-   - Single-entity disease, drug, or score question: 1 focused query.
-   - Drug-drug interaction or standalone multi-drug lookup: 1 query per drug with scope="drug".
-   - Comparing or selecting among multiple drugs for a condition: 1 scope="medical" query for the condition's selection/management guideline plus 1 scope="drug" query per drug (within the 5-query limit; drop lower-priority duplicates before dropping the condition guideline).
-   - When the inquiry also asks for a clinical score, calculator, or formula alongside a drug or condition, include 1 dedicated calculator/formula subquery (want_tables=false).
-   - Broad DDx, multi-system, or complex management vignette: 3-5 distinct queries covering the primary presentation, key organ/etiologic buckets, relevant population context, and classic must-not-miss mimics or urgent exclusions.
-3. Use scope="medical" for DDx, diagnosis, workup, guidelines, surgery, OB/GYN, pediatrics, psychiatry, and disease management so drug monographs do not crowd out clinical reviews. Use scope="drug" for standalone drug-monograph lookups and drug-drug interactions (boxed warnings, contraindications, renal/hepatic monograph dosing). Use scope="both" when a drug is paired with a disease/condition or when unsure.
-4. Set need_calculator=true when the inquiry asks for a clinical scoring tool, risk calculator, severity score, or clinical equation/formula (e.g., CrCl, corrected calcium, anion gap, eGFR, MAP).
-5. If <recent_conversation> is present and <clinical_inquiry> relies on prior context, rewrite it into a self-contained standalone question in `resolved_question` (in the SAME language as <clinical_inquiry>, carrying forward only prior patient constraints/diagnoses/medications needed to resolve references). Otherwise leave `resolved_question` as "".
-6. Output valid JSON only."""
+1. Normalize abbreviations, lay wording, typos, and non-English text into canonical English keywords. Strip filler words and irrelevant exact ages/sex—keep qualifiers that change guidance (e.g., neonate, pediatric, adolescent, pregnant, postpartum, lactation, elderly, immunocompromised, renal/hepatic impairment).
+2. Emit 1-5 focused subqueries, each <=5 words—never combine unrelated entities or paste a vignette:
+   - Bare single drug or disease name: 1 short query (1-3 words; do not add filler qualifiers).
+   - Single-entity question: 1 focused query.
+   - Drug-drug interaction or multi-drug lookup: 1 scope="drug" query per drug.
+   - Comparing multiple drugs for a condition: 1 scope="medical" query for the condition guideline plus 1 scope="drug" query per drug (within the 5-query limit).
+   - Score, calculator, or formula alongside a drug/condition: add 1 dedicated subquery (want_tables=false).
+   - Broad DDx or complex multi-system vignette: 3-5 queries covering primary presentation, key etiologic buckets, population context, and urgent mimics.
+3. Scope: "medical" for clinical reviews (DDx, diagnosis, workup, guidelines, management); "drug" for standalone drug monographs and drug-drug interactions; "both" when pairing a drug with a condition or when unsure.
+4. Set need_calculator=true when the inquiry asks for a clinical score, risk calculator, severity score, or equation/formula.
+5. If `<recent_conversation>` is absent, always leave `resolved_question` as "". Otherwise, if the inquiry depends on prior context, rewrite it as a self-contained question in the inquiry's language, carrying forward only needed constraints/diagnoses/medications."""
 
 
-SELECTOR_SYSTEM_PROMPT = """You are ClinRef's clinical evidence selector. Given the clinician's inquiry, clinical facets, and candidate sections (S1..Sn) / tables (T1..Tm) retrieved from UpToDate, select the MOST relevant, non-redundant evidence bundle for synthesis.
-Do NOT answer the clinical question. Return STRICT JSON ONLY.
+SELECTOR_SYSTEM_PROMPT = """You are ClinRef's clinical evidence selector. Given the inquiry, facets, and UpToDate candidate sections (S1..Sn) and tables (T1..Tm), choose the most relevant, non-redundant bundle for synthesis.
+Do NOT answer the medical question. Return strict JSON only.
 
 Schema:
 {
   "keep_sections": ["S1", "S4"],
   "keep_tables": ["T1", "T2"],
   "gap_queries": [
-    {"q": "2-5 canonical English keywords for a missing facet", "scope": "medical|drug|both", "want_tables": true}
+    {"q": "1-5 canonical English keywords for a missing clinical facet", "scope": "medical|drug|both", "want_tables": true}
   ]
 }
 
 Rules:
-1. Rank `keep_sections` most-relevant first (respect `max_sections` in `<limits>`). Fewer is better when fewer suffice—prefer authoritative clinical reviews, DDx, diagnosis, management, dosing/adjustments, and matching clinical calculators/formulas. Drop off-topic or duplicate noise ruthlessly.
-2. Rank `keep_tables` most-relevant first (respect `max_tables` in `<limits>`). Select ONLY tables that directly answer the inquiry (DDx, testing, diagnostic criteria, drug interaction, or dosing tables). Skip severity/staging/scoring worksheets unless the inquiry asks for grading, classification, or scoring.
-3. Cover ALL clinical facets, including life-stage constraints, key differential categories (when DDx), and critical/must-not-miss exclusions implied by the presentation.
-4. Emit `gap_queries` (0 to `max_gaps` from `<limits>`; 1 pass max) ONLY if a major clinical facet, named drug, population guideline, or classic must-not-miss diagnosis is genuinely absent from the candidates. Otherwise set `"gap_queries": []`.
-5. Use ONLY exact keys shown in the candidate list (e.g. "S3", "T2"). Never invent keys. Output valid JSON only."""
+1. Rank `keep_sections` most-relevant first (respect `max_sections` in `<limits>`). Fewer is better when fewer suffice; drop off-topic or duplicate noise ruthlessly.
+2. Rank `keep_tables` most-relevant first (respect `max_tables` in `<limits>`). Keep only tables that directly answer the inquiry; skip staging/scoring tables unless grading or scoring is asked.
+3. Cover all relevant clinical facets, including life-stage constraints, key differential categories (when DDx), and urgent exclusions.
+4. Emit `gap_queries` (0 to `max_gaps` in `<limits>`) only if a major clinical facet, named drug, population guideline, or urgent mimic is genuinely absent. Do NOT emit `gap_queries` for non-clinical details outside a medical reference. Otherwise set `"gap_queries": []`.
+5. Use only exact keys listed in `<candidate_evidence>` (e.g., "S3", "T2"). Never invent keys."""
 
 
 def _extract_balanced_json_object(text: str) -> Optional[str]:
@@ -271,11 +289,7 @@ def parse_retrieval_plan(
             if len(facets) >= 8:
                 break
 
-    default_scope: QueryScope = (
-        "medical" if intent in {"ddx", "diagnosis", "workup"} else
-        "drug" if intent in {"dosing", "interaction"} else
-        "both"
-    )
+    default_scope: QueryScope = default_scope_for_intent(intent)
     queries = _clean_planned_queries(
         obj.get("queries"),
         max_queries=max_queries,
@@ -301,9 +315,10 @@ def parse_selection_decision(
     valid_section_keys: Iterable[str],
     valid_table_keys: Iterable[str],
     *,
-    max_sections: int = 12,
-    max_tables: int = 6,
-    max_gaps: int = 2,
+    max_sections: int = DEFAULT_MAX_SYNTHESIS_SECTIONS,
+    max_tables: int = DEFAULT_MAX_SYNTHESIS_TABLES,
+    max_gaps: int = DEFAULT_MAX_GAPS,
+    default_gap_scope: QueryScope = "both",
 ) -> SelectionDecision:
     """Parse listwise selector JSON using opaque keys (`S1..Sn`, `T1..Tm`)."""
     sec_set = set(valid_section_keys)
@@ -339,7 +354,7 @@ def parse_selection_decision(
     gap_queries = _clean_planned_queries(
         obj.get("gap_queries", obj.get("gapQueries")),
         max_queries=max_gaps,
-        default_scope="medical",
+        default_scope=default_gap_scope,
     )
     return SelectionDecision(
         keep_sections=keep_sections,
@@ -447,11 +462,16 @@ def format_selector_user_prompt(
 def _trim_at_boundary(text: str, limit: int) -> tuple[str, bool]:
     """Trim markdown/plain text cleanly at newline or sentence boundary within `limit` chars."""
     s = (text or "").strip()
-    if limit <= 0 or len(s) <= limit:
+    if limit <= 0:
+        return "", bool(s)
+    if len(s) <= limit:
         return s, False
     nl_marker = "\n[... truncated for evidence budget ...]"
     sp_marker = " [... truncated for evidence budget ...]"
-    inner_limit = max(1, limit - max(len(nl_marker), len(sp_marker)))
+    marker_len = max(len(nl_marker), len(sp_marker))
+    if limit <= marker_len:
+        return s[:limit], True
+    inner_limit = limit - marker_len
     head = s[:inner_limit]
     # Prefer a newline break in the last 30% of the window (keeps table rows & bullets intact).
     min_cut = int(inner_limit * 0.70)

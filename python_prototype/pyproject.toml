@@ -40,7 +40,7 @@ clinref = "clinref.cli:main"
 clinref-build-embeddings = "clinref.embeddings.builder:main"
 clinref-verify-embeddings = "clinref.embeddings.verify:main"
 clinref-eval-embeddings = "clinref.evals.embeddings.runner:main"
-clinref-eval-prompt = "clinref.evals.prompt:main"
+clinref-eval-live = "clinref.evals.live:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/clinref"]

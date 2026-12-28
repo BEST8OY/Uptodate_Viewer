@@ -29,8 +29,6 @@ MAX_SECTIONS_PER_CALL = 20
 _MAX_PARENT_LEAD_IN_CHARS = 2000
 _MIN_PARENT_LEAD_IN_PROSE_CHARS = 20
 DEFAULT_SEARCH_RESULTS = 12
-RERANK_SEARCH_RESULTS = 8
-RERANK_SEARCH_POOL_SIZE = 25
 
 
 def infer_topic_type(title: str) -> str:
@@ -629,11 +627,6 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
         message=message,
         matchType="empty",
     )
-
-
-def search_topics_pool(query: str, limit: int = RERANK_SEARCH_POOL_SIZE) -> SearchTopicsResponse:
-    """Internal searchTopics helper returning up to `limit` candidates for Decision API reranking."""
-    return _search_topics_impl((query or "").strip(), limit=limit)
 
 
 @tool(args_schema=SearchTopicsArgs)

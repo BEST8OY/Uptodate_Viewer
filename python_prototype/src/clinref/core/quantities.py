@@ -11,7 +11,7 @@ NUM_PATTERN = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?"
 CLINICAL_QUANTITY_REGEX = re.compile(
     r"(?<![\w.,])(" + NUM_PATTERN + r")(?:\s*(?:-|–|—|to)\s*(" + NUM_PATTERN + r"))?\s*"
     r"((?:[μµ]g|ug|mcg|mg|g|mEq|mmol|mOsm|mU|IU|units?|mL|L|ng|pg)(?:\s*/\s*(?:kg|m2|m²|dL|L|mL|min|hr|h|day|d|1\.73\s*m[2²]))+(?:\s*/\s*(?:min|hr|h|day|d|1\.73\s*m[2²]))?|"
-    r"[μµ]g|ug|mcg|mg|mEq|mmol|mOsm|mU|mL|m2|m²|IU|ng|pg|kg|dL|mmHg|cmH2O|g|L|%|percent|units?|years?|months?|weeks?|days?|hours?|minutes?|q\d+h?)(?![\w/])",
+    r"[μµ]g|ug|mcg|mg|mEq|mmol|mOsm|mU|mL|m2|m²|IU|ng|pg|kg|dL|mmHg|cmH2O|g|L|%|percent|units?|years?|months?|weeks?|wks?|days?|hours?|hrs?|minutes?|q\d+h?)(?![\w/])",
     re.IGNORECASE,
 )
 THOUSAND_COMMA_REGEX = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
@@ -22,9 +22,13 @@ _UNIT_ALIASES = {
     "day": "days",
     "hour": "hours",
     "week": "weeks",
+    "wk": "weeks",
+    "wks": "weeks",
     "year": "years",
     "month": "months",
     "minute": "minutes",
+    "hr": "hours",
+    "hrs": "hours",
 }
 
 _VARIANT_UNIT_ALIASES = {
@@ -65,8 +69,10 @@ def extract_quantities(text: str) -> dict[str, str]:
     """Canonical '<number> <unit>' value -> the form first encountered in the text."""
     if not text:
         return {}
+    # Strip inline markdown emphasis so bolded units like `5.1 mg/kg/**day**` parse cleanly.
+    cleaned = text.replace("**", "").replace("*", "").replace("`", "")
     out: dict[str, str] = {}
-    for match in CLINICAL_QUANTITY_REGEX.finditer(text):
+    for match in CLINICAL_QUANTITY_REGEX.finditer(cleaned):
         unit = canonical_unit(match.group(3))
         display = match.group(0).strip()
         out.setdefault(f"{canonical_number(match.group(1))} {unit}", display)

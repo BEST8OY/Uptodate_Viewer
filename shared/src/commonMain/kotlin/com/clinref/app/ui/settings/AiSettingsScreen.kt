@@ -609,7 +609,8 @@ private fun ProviderAccessGroup(
 ) {
     val showBaseUrl = configuration.provider == AiProvider.OLLAMA ||
         configuration.provider == AiProvider.OPENROUTER ||
-        configuration.provider == AiProvider.MISTRAL
+        configuration.provider == AiProvider.MISTRAL ||
+        configuration.provider == AiProvider.NVIDIA
     val showApiKeyField = configuration.provider != AiProvider.OLLAMA
     val itemCount = 1 + (if (showBaseUrl || showApiKeyField) 1 else 0)
 
@@ -658,6 +659,7 @@ private fun ProviderAccessGroup(
                                     when (configuration.provider) {
                                         AiProvider.OLLAMA -> "http://localhost:11434"
                                         AiProvider.MISTRAL -> "https://api.mistral.ai"
+                                        AiProvider.NVIDIA -> "https://integrate.api.nvidia.com/v1/chat/completions"
                                         else -> "https://openrouter.ai/api/v1"
                                     }
                                 )
@@ -693,7 +695,8 @@ private fun ProviderConnectedGrid(
 ) {
     val adaptiveInfo = LocalWindowAdaptiveInfo.current
     val columns = if (adaptiveInfo.isCompact) 2 else 3
-    val rows = remember(columns) { AiProvider.entries.chunked(columns) }
+    val cloudProviders = remember { AiProvider.entries.filter { it != AiProvider.OLLAMA } }
+    val rows = remember(cloudProviders, columns) { cloudProviders.chunked(columns) }
     val colors = ToggleButtonDefaults.colors(
         containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -708,62 +711,88 @@ private fun ProviderConnectedGrid(
                 horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
             ) {
                 rowProviders.forEachIndexed { colIndex, provider ->
-                    val isSelected = selectedProvider == provider
                     val shapes = when {
                         rowProviders.size == 1 -> ToggleButtonDefaults.shapesFor(ToggleButtonDefaults.size)
                         colIndex == 0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
                         colIndex == rowProviders.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
                         else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
                     }
-                    ToggleButton(
-                        checked = isSelected,
-                        onCheckedChange = { if (it || !isSelected) onProviderSelected(provider) },
+                    ProviderToggleButton(
+                        provider = provider,
+                        isSelected = selectedProvider == provider,
                         shapes = shapes,
                         colors = colors,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .semantics {
-                                role = Role.RadioButton
-                                contentDescription = if (provider == AiProvider.OLLAMA) {
-                                    "${provider.displayName}, private local runtime"
-                                } else {
-                                    provider.displayName
-                                }
-                            }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (isSelected) {
-                                Icon(
-                                    imageVector = ClinRefIcons.Filled.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            } else if (provider == AiProvider.OLLAMA) {
-                                Icon(
-                                    imageVector = ClinRefIcons.Filled.Security,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Text(
-                                text = provider.displayName,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                        onProviderSelected = onProviderSelected,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
                 repeat(columns - rowProviders.size) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
+        }
+        ProviderToggleButton(
+            provider = AiProvider.OLLAMA,
+            isSelected = selectedProvider == AiProvider.OLLAMA,
+            shapes = ToggleButtonDefaults.shapesFor(ToggleButtonDefaults.size),
+            colors = colors,
+            onProviderSelected = onProviderSelected,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ProviderToggleButton(
+    provider: AiProvider,
+    isSelected: Boolean,
+    shapes: androidx.compose.material3.ToggleButtonShapes,
+    colors: androidx.compose.material3.ToggleButtonColors,
+    onProviderSelected: (AiProvider) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    ToggleButton(
+        checked = isSelected,
+        onCheckedChange = { if (it || !isSelected) onProviderSelected(provider) },
+        shapes = shapes,
+        colors = colors,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+        modifier = modifier
+            .pointerHoverIcon(PointerIcon.Hand)
+            .semantics {
+                role = Role.RadioButton
+                contentDescription = if (provider == AiProvider.OLLAMA) {
+                    "${provider.displayName}, private local runtime"
+                } else {
+                    provider.displayName
+                }
+            }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (isSelected) {
+                Icon(
+                    imageVector = ClinRefIcons.Filled.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else if (provider == AiProvider.OLLAMA) {
+                Icon(
+                    imageVector = ClinRefIcons.Filled.Security,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            Text(
+                text = provider.displayName,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

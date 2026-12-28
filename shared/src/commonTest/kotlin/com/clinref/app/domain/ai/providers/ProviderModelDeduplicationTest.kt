@@ -132,6 +132,90 @@ class ProviderModelDeduplicationTest {
     }
 
     @Test
+    fun nvidiaProviderDeduplicatesModels() {
+        val provider = NvidiaProvider(httpClientFactory)
+
+        provider.resolveModel(AiConfiguration(provider = AiProvider.NVIDIA, model = NvidiaProvider.DEFAULT_MODEL))
+        provider.resolveModel(AiConfiguration(provider = AiProvider.NVIDIA, model = "qwen/qwen4-35b-a3b"))
+
+        val available = provider.getAvailableModels()
+        assertEquals("NVIDIA models must have no duplicates", available.distinct().size, available.size)
+        assertTrue(NvidiaProvider.DEFAULT_MODEL in available)
+        assertTrue("qwen/qwen4-35b-a3b" in available)
+        assertTrue("moonshotai/kimi-k3.1-pro" in available)
+        assertTrue("meta/llama-3.3-70b-instruct" !in available)
+        assertTrue("nvidia/nemotron-3.5-decision-8b" !in available)
+        assertTrue("nvidia/embed-qa-4" !in available)
+    }
+
+    @Test
+    fun nvidiaProviderOmitsTemperatureAndStore() {
+        val provider = NvidiaProvider(httpClientFactory)
+
+        val config = AiConfiguration(
+            provider = AiProvider.NVIDIA,
+            model = NvidiaProvider.DEFAULT_MODEL,
+            providerSettings = com.clinref.app.domain.ai.ProviderSettings.Nvidia(maxTokens = 8192)
+        )
+        val params = provider.createParams(config) as OpenAIChatParams
+        assertEquals(8192, params.maxTokens)
+        assertNull("Temperature must be omitted for NVIDIA models", params.temperature)
+        assertNull("Store must be omitted for NVIDIA models", params.store)
+    }
+
+    @Test
+    fun nvidiaProviderNormalizesAllEndpointVariants() {
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("   ")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://integrate.api.nvidia.com")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://integrate.api.nvidia.com/")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://integrate.api.nvidia.com/v1")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://integrate.api.nvidia.com/v1/")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://integrate.api.nvidia.com/v1/chat/completions")
+        )
+        assertEquals(
+            "https://integrate.api.nvidia.com" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://integrate.api.nvidia.com/V1/CHAT/COMPLETIONS/")
+        )
+        assertEquals(
+            "http://nim-host:8000" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("http://nim-host:8000/v1")
+        )
+        assertEquals(
+            "http://nim-host:8000" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("http://nim-host:8000/v1/chat/completions")
+        )
+        assertEquals(
+            "https://proxy.example.com/nim" to "v1/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://proxy.example.com/nim/v1/chat/completions")
+        )
+        assertEquals(
+            "https://proxy.example.com" to "api/chat/completions",
+            NvidiaProvider.normalizeEndpoint("https://proxy.example.com/api/chat/completions")
+        )
+    }
+
+    @Test
     fun openAIProviderOmitsTemperatureForAllModels() {
         val provider = OpenAIProvider(httpClientFactory)
 

@@ -76,7 +76,8 @@ object HybridSearchRanker {
         priorityHits: List<Pair<String, VectorHit>>,
         perQueryHits: List<List<Pair<String, VectorHit>>>,
         maxTotal: Int,
-        maxPerTopic: Int
+        maxPerTopic: Int,
+        allowDeferredBackfill: Boolean = true
     ): List<Pair<String, VectorHit>> {
         val selected = ArrayList<Pair<String, VectorHit>>(maxTotal)
         val seenKeys = HashSet<Pair<String, String>>()
@@ -109,10 +110,12 @@ object HybridSearchRanker {
                 if (depth < lst.size) tryAdd(lst[depth].first, lst[depth].second)
             }
         }
-        for ((q, h) in deferred) {
-            if (selected.size >= maxTotal) break
-            val key = h.topicId to h.sectionId?.trim().orEmpty()
-            if (seenKeys.add(key)) selected.add(q to h)
+        if (allowDeferredBackfill) {
+            for ((q, h) in deferred) {
+                if (selected.size >= maxTotal) break
+                val key = h.topicId to h.sectionId?.trim().orEmpty()
+                if (seenKeys.add(key)) selected.add(q to h)
+            }
         }
         return selected
     }

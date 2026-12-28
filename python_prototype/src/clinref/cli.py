@@ -109,7 +109,25 @@ _API_KEY_ENV = {
     "mistral": "MISTRAL_API_KEY",
     "google": "GOOGLE_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "nvidia": "NVIDIA_API_KEY",
 }
+
+DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+
+def normalize_nvidia_base_url(raw_url: Optional[str]) -> str:
+    """Normalize NVIDIA / self-hosted NIM endpoint URLs to the base_url expected by ChatOpenAI."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_NVIDIA_BASE_URL
+    lower = cleaned.lower()
+    if lower.endswith("/chat/completions"):
+        base = cleaned[: -len("/chat/completions")].rstrip("/")
+        return base or DEFAULT_NVIDIA_BASE_URL
+    if lower.endswith("/v1"):
+        return cleaned
+    return f"{cleaned}/v1"
 
 
 def resolve_api_key(provider: str, api_key: str = None) -> str | None:
@@ -147,6 +165,7 @@ def create_llm(
             model=model or "gpt-4o",
             api_key=api_key,
             max_tokens=max_tokens,
+            timeout=timeout,
         )
     elif provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
@@ -154,6 +173,7 @@ def create_llm(
             model=model or "claude-sonnet-4-20250514",
             api_key=api_key,
             max_tokens=max_tokens,
+            timeout=timeout,
         )
     elif provider == "mistral":
         from langchain_mistralai import ChatMistralAI
@@ -161,6 +181,7 @@ def create_llm(
             model=model or "mistral-large-latest",
             api_key=api_key,
             max_tokens=max_tokens,
+            timeout=timeout,
         )
     elif provider == "google":
         from langchain_google_genai import ChatGoogleGenerativeAI
@@ -181,7 +202,20 @@ def create_llm(
             api_key=api_key or os.environ.get("OPENROUTER_API_KEY"),
             base_url=os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
             max_tokens=max_tokens,
+            timeout=timeout,
         )
+    elif provider == "nvidia":
+        from langchain_openai import ChatOpenAI
+        kwargs: dict = {
+            "model": model or DEFAULT_NVIDIA_MODEL,
+            "api_key": api_key or os.environ.get("NVIDIA_API_KEY"),
+            "base_url": normalize_nvidia_base_url(os.environ.get("NVIDIA_BASE_URL")),
+            "max_tokens": max_tokens,
+            "timeout": timeout,
+        }
+        if thinking_level and thinking_level.lower() != "none":
+            kwargs["reasoning_effort"] = thinking_level.lower()
+        return ChatOpenAI(**kwargs)
     elif provider == "agy":
         from clinref.agent.agy_model import AgyChatModel
         return AgyChatModel(model_name=model)
@@ -192,6 +226,7 @@ def create_llm(
                 model=model or "llama3.2",
                 base_url="http://localhost:11434",
                 num_predict=max_tokens,
+                timeout=timeout,
             )
         except ImportError:
             from langchain_openai import ChatOpenAI
@@ -200,6 +235,7 @@ def create_llm(
                 api_key="ollama",
                 base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
                 max_tokens=max_tokens,
+                timeout=timeout,
             )
     else:
         # Use litellm if langchain_community is present, otherwise fallback to OpenAI-compatible ChatOpenAI
@@ -210,6 +246,7 @@ def create_llm(
                 model=model_name,
                 api_key=api_key,
                 max_tokens=max_tokens,
+                timeout=timeout,
             )
         except ImportError:
             from langchain_openai import ChatOpenAI
@@ -217,6 +254,7 @@ def create_llm(
                 model=model or "gpt-4o",
                 api_key=api_key,
                 max_tokens=max_tokens,
+                timeout=timeout,
             )
 
 
@@ -393,14 +431,12 @@ def _create_runtime_session(
     api_key = resolve_api_key(provider)
     eff_thinking = thinking_level if thinking_level and thinking_level.lower() != "none" else None
     llm = create_llm(provider, model, api_key, thinking_level=eff_thinking)
-    planner_thinking = eff_thinking or ("low" if provider == "google" else None)
     llm_planner = (
         create_llm(
             provider,
             model,
             api_key,
-            max_tokens=2048,
-            thinking_level=planner_thinking,
+            thinking_level=eff_thinking,
             timeout=90.0,
         )
         if provider == "google"
@@ -607,7 +643,7 @@ def run_tests(db_path: str):
 
 def main():
     parser = argparse.ArgumentParser(description="ClinRef Python Prototype")
-    parser.add_argument("--provider", default="openai", help="LLM provider (openai, anthropic, google, mistral, ollama, openrouter, agy)")
+    parser.add_argument("--provider", default="openai", help="LLM provider (openai, anthropic, google, mistral, ollama, openrouter, nvidia, agy)")
     parser.add_argument("--model", default=None, help="Model name override")
     parser.add_argument("--query", default=None, help="Single query mode")
     parser.add_argument("--test", action="store_true", help="Run test suite")
@@ -629,7 +665,7 @@ def main():
         "--thinking-level",
         choices=["none", "minimal", "low", "medium", "high"],
         default="none",
-        help="Optional Gemini thinking_level override (default: none/provider default; planner uses low on google)",
+        help="Optional thinking override (Gemini thinking_level / NVIDIA reasoning_effort; default: none/provider default)",
     )
     parser.add_argument(
         "--min-call-interval",

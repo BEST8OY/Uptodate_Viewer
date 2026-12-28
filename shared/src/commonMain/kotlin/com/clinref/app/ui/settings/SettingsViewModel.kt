@@ -93,6 +93,7 @@ class SettingsViewModel(
     fun updateProvider(provider: AiProvider) {
         val defaultModel = when (provider) {
             AiProvider.OPENROUTER -> com.clinref.app.domain.ai.providers.OpenRouterProvider.DEFAULT_MODEL
+            AiProvider.NVIDIA -> com.clinref.app.domain.ai.providers.NvidiaProvider.DEFAULT_MODEL
             AiProvider.GOOGLE -> "gemini-2.5-flash"
             AiProvider.OPENAI -> "gpt-4o"
             AiProvider.ANTHROPIC -> "claude-3-5-sonnet-latest"

@@ -22,7 +22,3 @@ DEFAULT_ONNX_DIR = MODELS_DIR / "onnx"
 ARTIFACTS_DIR = PROTOTYPE_ROOT / "artifacts"
 CACHES_DIR = ARTIFACTS_DIR / "caches"
 GOLDEN_VECTORS_PATH = ARTIFACTS_DIR / "golden_vectors.json"
-
-# Checked-in evaluation fixtures
-EVAL_DATA_DIR = PACKAGE_ROOT / "evals" / "data"
-EVAL_CASES_PATH = EVAL_DATA_DIR / "eval_cases.jsonl"

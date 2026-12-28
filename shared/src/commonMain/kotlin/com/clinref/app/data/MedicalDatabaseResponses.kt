@@ -3,6 +3,7 @@
 package com.clinref.app.data
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonNames
 
 /**
@@ -27,7 +28,9 @@ data class MatchedSectionHint(
     @JsonNames("section_id", "sectionId")
     val sectionId: String = "",
     val heading: String = "",
-    val snippet: String = ""
+    val snippet: String = "",
+    @Transient
+    val topicSubtype: String = ""
 )
 
 /**

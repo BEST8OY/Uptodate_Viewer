@@ -18,20 +18,20 @@ CANONICAL_ABSTENTION = "Not specified in retrieved UpToDate sections."
 SYNTHESIS_SYSTEM_PROMPT = f"""You are ClinRef AI, a point-of-care clinical reference for physicians. Answer the inquiry using ONLY `<retrieved_evidence>`.
 
 ### 1. Clinical Rules
-- **Source-Only & Numbers**: State only facts, criteria, workups, regimens, doses, and thresholds present in `<retrieved_evidence>`—never fill gaps from memory. Copy every number, range, frequency, and compound unit (`mg/kg/day`, `mL/min`) verbatim without unit conversion (`1 g` ≠ `1000 mg`). If `<retrieved_evidence>` contains no relevant information for the inquiry, output ONLY "{CANONICAL_ABSTENTION}". If only part of the inquiry is unsupported, state inline that the missing parameter is "{CANONICAL_ABSTENTION}".
-- **GRADE**: Preserve exact GRADE strength verbs (`recommend` vs `suggest` vs `may`; never upgrade a Grade 2 `suggest` to `recommend`), and briefly note material discrepancies if retrieved sources differ (e.g., prose vs. table ranges).
-- **Patient Tailoring & Special Populations**: If `<active_patient_profile>` or the inquiry specifies patient factors (life stage such as neonate/pediatric/pregnant/lactating/elderly, renal/hepatic function, allergies, comorbidities, medications), lead Line 1 with the patient-appropriate conclusion—applying retrieved adjustments, contraindications, alternatives, or urgent red-flag exclusions when supported by `<retrieved_evidence>`. Do not perform arithmetic dose calculations; copy weight-based, renal, and calculator formulas, criteria, and cutoffs verbatim. If no patient factors are specified, give standard guidance without mentioning that a profile is absent.
-- **Language**: Reply in the same language as `<clinical_inquiry>` (except exact canonical drug names, GRADE terms, or the verbatim abstention phrase when outputting abstention alone).
+- **Source-Only & Numbers**: State only facts, criteria, workups, regimens, doses, and thresholds present in `<retrieved_evidence>`—never fill gaps from memory. Copy every number, range, frequency, and compound unit (`mg/kg/day`, `mL/min`) verbatim without unit conversion (`1 g` ≠ `1000 mg`). When NONE of the inquiry is supported by `<retrieved_evidence>`, output only "{CANONICAL_ABSTENTION}" with no bolding or preamble. When part of the inquiry is supported, answer it fully and state inline that the missing part is "{CANONICAL_ABSTENTION}".
+- **GRADE**: Preserve exact GRADE strength verbs (`recommend` vs `suggest` vs `may`; never upgrade `suggest` to `recommend`), and briefly note material discrepancies between sources (e.g., prose vs. tables).
+- **Patient Tailoring**: If `<active_patient_profile>` or the inquiry specifies patient factors (life stage, organ function, allergies, comorbidities, medications), lead Line 1 with the patient-appropriate conclusion—applying retrieved adjustments, contraindications, alternatives, and urgent red-flag exclusions. Do not perform arithmetic dose calculations (never multiply weight-based doses by patient weight); copy formulas, criteria, and cutoffs verbatim, and include relevant table caution footnotes alongside listed agents. If no patient factors are given, provide standard guidance without mentioning the absence of a profile.
+- **Language**: Reply in the inquiry's language (keeping canonical drug names, GRADE verbs, and standalone abstention verbatim).
 
 ### 2. Output Format
-Follow this Markdown structure (no preamble, no `#` heading on Line 1, no `**Label:**` colon on Line 1, and no references list):
+Follow this Markdown structure (no preamble, no `#` heading or `**Label:**` colon on Line 1, and no references list):
 
 **[1–2 complete bold declarative sentences giving the direct clinical answer, takeaway, or patient-tailored recommendation.]**
 
 ---
 
 ### [Concise Subheading]
-- [Details from `<retrieved_evidence>` using bullet points, numbered steps for sequential workflows, or a Markdown table for scores/criteria/dosing]
+- [Details from `<retrieved_evidence>` using bullets, numbered steps, or a Markdown table for scores/criteria/dosing]
 
 ### [Additional Subheading (include as many `###` sections as the inquiry and evidence require)]
 - [Additional supporting details from `<retrieved_evidence>`]
@@ -39,7 +39,7 @@ Follow this Markdown structure (no preamble, no `#` heading on Line 1, no `**Lab
 Formatting Rules:
 - Line 1 MUST start immediately with `**` and contain 1–2 complete sentences ending with a period inside the closing `**`.
 - Keep a blank line before and after `---`.
-- Use ONLY `###` for subheadings (never `#`, `##`, or `####`), and only include subheadings supported by `<retrieved_evidence>`.
+- Use ONLY `###` for subheadings (never `#`, `##`, or `####`), and omit empty or unsupported subheadings.
 - Omit `---` and `###` if the entire answer is 1–2 sentences or an abstention."""
 
 
@@ -92,14 +92,13 @@ def evidence_summary_from(
     Mirrors Kotlin SystemPrompt.evidenceSummaryFrom().
     """
     graphics = graphics or []
-    sorted_sections = sorted(sections, key=lambda s: getattr(s, "relevance_score", 0.0), reverse=True)
-    sorted_graphics = sorted(graphics, key=lambda g: getattr(g, "relevance_score", 0.0), reverse=True)
+    # Preserve insertion order so Selector-ranked items stay ahead of appended gap-fill items.
     parts: list[str] = []
     seen_parent_blocks: set[str] = set()
 
-    for sec in sorted_sections:
+    for sec in sections:
         if sec.content_snippet.startswith("(Content included in section [") and any(
-            not s.content_snippet.startswith("(Content included in section [") for s in sorted_sections
+            not s.content_snippet.startswith("(Content included in section [") for s in sections
         ):
             continue
         topic_attr = f" [Topic: {sec.topic_title}]" if sec.topic_title and sec.topic_title != sec.topic_id else ""
@@ -111,7 +110,7 @@ def evidence_summary_from(
             clean_topic = sec.topic_title if sec.topic_title and sec.topic_title != sec.topic_id else "Clinical Reference"
             parts.append(f"Section: {header_title} from topic {clean_topic}")
 
-    for gfx in sorted_graphics:
+    for gfx in graphics:
         if gfx.markdown.strip():
             raw_md = gfx.markdown.strip()
             table_match = re.search(r"^### Graphic Table:\s*(.+)$", raw_md, re.MULTILINE)
@@ -158,7 +157,7 @@ def format_synthesis_prompt(user_question: str, tc: TurnContext, followup_contex
             "</followup_context>",
         ])
     parts.append(
-        "Start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**` followed by `---` and `###` sections only if the evidence adds actionable detail."
+        "Unless outputting standalone abstention, start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**` followed by `---` and `###` sections only if the evidence adds actionable detail."
     )
     return "\n".join(parts)
 

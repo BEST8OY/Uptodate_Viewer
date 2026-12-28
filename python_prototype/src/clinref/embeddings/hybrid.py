@@ -760,6 +760,8 @@ class LocalHybridRetriever:
         max_candidate_tables: int = 16,
         max_sections_per_topic: int = 2,
         excerpt_chars: int = 560,
+        allow_deferred_backfill: bool = True,
+        strict_table_cap: bool = False,
         tools_mod: Any = None,
     ) -> PlannedCandidatePool:
         """Execute decomposed subqueries via subtype-aware hybrid retrieval & facet-balanced merge.
@@ -866,7 +868,7 @@ class LocalHybridRetriever:
                     scope=scope,
                     filter_subtypes=True,
                 )
-                if (want_tables or intent == "ddx")
+                if want_tables
                 else []
             )
 
@@ -952,7 +954,7 @@ class LocalHybridRetriever:
             q_tbl_hits: list[tuple[str, VectorHit, bool]] = []
             for th in sem_tables:
                 q_tbl_hits.append((q_text, th, False))
-            if want_tables or intent == "ddx":
+            if want_tables:
                 for mt in m1_tables[:8]:
                     gid = str(mt.get("graphicId") or mt.get("graphic_id") or "").strip()
                     if not gid:
@@ -1042,6 +1044,7 @@ class LocalHybridRetriever:
             per_q_sections,
             max_total=max_candidate_sections,
             max_per_topic=max_sections_per_topic,
+            allow_deferred_backfill=allow_deferred_backfill,
         )
         chosen_tbl_hits = _round_robin_tables(
             m1_tbl_candidates,
@@ -1050,7 +1053,10 @@ class LocalHybridRetriever:
         )
 
         t_f = time.perf_counter()
-        want_inline_tables = any(wt for _, _, wt in normalized_queries) or intent == "ddx"
+        want_tables_by_query: dict[str, bool] = {}
+        for q_text, _, wt in normalized_queries:
+            want_tables_by_query[q_text] = want_tables_by_query.get(q_text, False) or wt
+        want_inline_tables = any(wt for _, _, wt in normalized_queries)
         allow_drugs = any(sc != "medical" for _, sc, _ in normalized_queries)
         sections, tables, enrich_stats = _materialize_candidates(
             chosen_sec_hits,
@@ -1061,9 +1067,11 @@ class LocalHybridRetriever:
             m1_parent_by_gid={gid: meta["parent_topic_id"] for gid, meta in m1_table_meta.items()},
             excerpt_chars=excerpt_chars,
             want_inline_tables=want_inline_tables,
+            want_tables_by_query=want_tables_by_query,
             allow_drugs=allow_drugs,
             need_calculator=need_calculator,
             max_inline_tables=4,
+            max_total_tables=max_candidate_tables if strict_table_cap else None,
         )
         fetch_ms = (time.perf_counter() - t_f) * 1000.0
         total_ms = (time.perf_counter() - t_total) * 1000.0
@@ -1137,6 +1145,7 @@ def _round_robin_sections(
     *,
     max_total: int,
     max_per_topic: int,
+    allow_deferred_backfill: bool = True,
 ) -> list[tuple[str, VectorHit]]:
     """Merge section candidates round-robin across subqueries with per-topic cap & backfill."""
     selected: list[tuple[str, VectorHit]] = []
@@ -1174,7 +1183,7 @@ def _round_robin_sections(
                 if depth < len(lst):
                     _try_add(lst[depth][0], lst[depth][1])
 
-    if len(selected) < max_total and deferred:
+    if allow_deferred_backfill and len(selected) < max_total and deferred:
         for q_origin, hit in deferred:
             if len(selected) >= max_total:
                 break
@@ -1246,10 +1255,12 @@ def _materialize_candidates(
     m1_parent_by_gid: Mapping[str, str],
     excerpt_chars: int = 560,
     want_inline_tables: bool = True,
+    want_tables_by_query: Optional[Mapping[str, bool]] = None,
     allow_drugs: bool = True,
     need_calculator: bool = False,
     max_inline_tables: int = 4,
     max_linked_calcs: int = 2,
+    max_total_tables: Optional[int] = None,
 ) -> tuple[list[PlannedCandidateSection], list[PlannedCandidateTable], dict[str, int]]:
     """Fetch section/table markdown once per unique entity and apply zero-rebuild DB hints:
     - Inline `graphic_table` backfill/boost from kept sections (`#3`).
@@ -1353,7 +1364,7 @@ def _materialize_candidates(
                 ok=True,
             )
         )
-        if want_inline_tables and raw is not None:
+        if want_inline_tables and (want_tables_by_query is None or want_tables_by_query.get(q_origin, True)) and raw is not None:
             for gid in (getattr(raw, "_inline_table_ids", None) or {}).get(sid, ()):
                 inline_tbl_citers.setdefault(gid, set()).add(hit.topic_id)
                 prev = inline_tbl_cite.get(gid)
@@ -1436,7 +1447,7 @@ def _materialize_candidates(
             key=lambda item: (-item[1][0], item[0]),
         )
         for gid, (citing_score, parent_tid, q_origin) in missing:
-            if inline_tables_added >= max_inline_tables:
+            if inline_tables_added >= max_inline_tables or (max_total_tables is not None and len(out_tbls) >= max_total_tables):
                 break
             raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
                 tools_mod.get_graphic_content,
@@ -1484,6 +1495,8 @@ def fanout_lexical_only(
     max_candidate_tables: int = 16,
     max_sections_per_topic: int = 2,
     excerpt_chars: int = 560,
+    allow_deferred_backfill: bool = True,
+    strict_table_cap: bool = False,
     tools_mod: Any = None,
 ) -> PlannedCandidatePool:
     """Fallback planned fan-out using FTS5/unidex alone when `clinref_embeddings.db` is absent."""
@@ -1575,7 +1588,7 @@ def fanout_lexical_only(
                         ),
                     ))
 
-        # Backfill top 2 lexical topics if FTS matched fewer than 4 sections.
+        # Backfill top 3 lexical topics if FTS matched fewer than 4 sections (parity with Kotlin).
         for item in raw_lex[:5]:
             tid = str(item.get("id") or "").strip()
             title = str(item.get("title") or "").strip()
@@ -1584,10 +1597,22 @@ def fanout_lexical_only(
             if tid not in seen_tids:
                 seen_tids.add(tid)
                 topic_records.append({"id": tid, "title": title, "type": tools_mod.infer_topic_type(title)})
-            if len(q_secs) < 4 and hasattr(db, "get_topic_outline"):
+        if len(q_secs) < 4 and hasattr(db, "get_topic_outline"):
+            from clinref.data.html_parser import extract_outline_sections
+            for item in raw_lex[:3]:
+                if len(q_secs) >= 6:
+                    break
+                tid = str(item.get("id") or "").strip()
+                title = str(item.get("title") or "").strip()
+                if not tid or not title:
+                    continue
+                item_sub = str(item.get("subtype") or "").strip().lower()
+                if item_sub and not _subtype_allowed(item_sub, scope):
+                    continue
+                if scope == "medical" and tools_mod.infer_topic_type(title) == "drug":
+                    continue
                 outline = db.get_topic_outline(tid)
                 if outline:
-                    from clinref.data.html_parser import extract_outline_sections
                     for osec in extract_outline_sections(outline)[:2]:
                         osid = str(osec.get("id") or "").strip()
                         if osid and (tid, osid) not in seen_s:
@@ -1606,7 +1631,7 @@ def fanout_lexical_only(
                             ))
 
         q_tbls: list[tuple[str, VectorHit, bool]] = []
-        if want_tables or intent == "ddx":
+        if want_tables:
             for mt in m1_tables[:8]:
                 gid = str(mt.get("graphicId") or mt.get("graphic_id") or "").strip()
                 if not gid:
@@ -1635,9 +1660,18 @@ def fanout_lexical_only(
         per_q_secs.append(q_secs)
         per_q_tbls.append(q_tbls)
 
-    chosen_secs = _round_robin_sections(calc_candidates, per_q_secs, max_total=max_candidate_sections, max_per_topic=max_sections_per_topic)
+    chosen_secs = _round_robin_sections(
+        calc_candidates,
+        per_q_secs,
+        max_total=max_candidate_sections,
+        max_per_topic=max_sections_per_topic,
+        allow_deferred_backfill=allow_deferred_backfill,
+    )
     chosen_tbls = _round_robin_tables((), per_q_tbls, max_total=max_candidate_tables)
-    want_inline_tables = any(wt for _, _, wt in normalized) or intent == "ddx"
+    want_tables_by_query: dict[str, bool] = {}
+    for q_text, _, wt in normalized:
+        want_tables_by_query[q_text] = want_tables_by_query.get(q_text, False) or wt
+    want_inline_tables = any(wt for _, _, wt in normalized)
     allow_drugs = any(sc != "medical" for _, sc, _ in normalized)
     sections, tables, enrich_stats = _materialize_candidates(
         chosen_secs,
@@ -1648,9 +1682,11 @@ def fanout_lexical_only(
         m1_parent_by_gid=m1_parent_by_gid,
         excerpt_chars=excerpt_chars,
         want_inline_tables=want_inline_tables,
+        want_tables_by_query=want_tables_by_query,
         allow_drugs=allow_drugs,
         need_calculator=need_calculator,
         max_inline_tables=4,
+        max_total_tables=max_candidate_tables if strict_table_cap else None,
     )
     return PlannedCandidatePool(
         sections=sections,

@@ -10,6 +10,29 @@ from typing import Optional
 from bs4 import BeautifulSoup, Tag
 import html2text
 
+_ADJACENT_BOLD_RE = re.compile(r"</(?:strong|b)>\s*<(?:strong|b)\b[^>]*>", re.IGNORECASE)
+
+
+def _merge_adjacent_bold_tags(html: str) -> str:
+    """Merge adjacent `</b><b>` / `</strong><strong>` tags (common Lexidrug artifact)."""
+    if not html or ("</b" not in html.lower() and "</strong" not in html.lower()):
+        return html
+
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        ws = raw[raw.find(">") + 1 : raw.rfind("<")]
+        if not ws:
+            return ""
+        prev_ch = html[match.start() - 1] if match.start() > 0 else ""
+        next_ch = html[match.end()] if match.end() < len(html) else ""
+        if prev_ch.isspace() or next_ch.isspace():
+            return ""
+        if prev_ch in "([/" or (prev_ch == "." and next_ch.isdigit()) or next_ch in ":,;.)]%":
+            return ""
+        return " "
+
+    return _ADJACENT_BOLD_RE.sub(_repl, html)
+
 
 def extract_outline_sections(outline_html: str) -> list[dict]:
     """Parse outlineHtml to extract section IDs and titles.
@@ -261,9 +284,14 @@ def html_to_markdown(html: str, title_lookup: Optional[dict] = None) -> str:
 
     soup = BeautifulSoup(html, "html.parser")
 
-    # Remove inline script, style, and iframe elements
+    # Remove inline script, style, iframe, and calculator lookup/SDI zip-code tables
     for element in soup(["script", "style", "iframe", "noscript"]):
         element.decompose()
+    for element in list(soup.find_all(["td", "div", "p"])):
+        el_id = str(element.get("id") or "")
+        el_cls = " ".join(element.get("class") or [])
+        if re.fullmatch(r"sdi\d+", el_id, re.I) or "sditable" in el_cls.lower():
+            element.decompose()
 
     # Convert UpToDate heading spans to native heading tags using natural levels
     # (h1 -> #, h2 -> ##, ..., h6 -> ######), matching Kotlin MedicalDatabaseTools.htmlToMarkdown().
@@ -303,7 +331,9 @@ def html_to_markdown(html: str, title_lookup: Optional[dict] = None) -> str:
     h.protect_links = True
     h.mark_code = False
 
-    markdown = h.handle(str(soup))
+    # Merge adjacent bold tags before markdown conversion so Lexidrug seams don't split decimals/units.
+    cleaned_html = _merge_adjacent_bold_tags(str(soup))
+    markdown = h.handle(cleaned_html)
     return clean_markdown_content(markdown)
 
 

@@ -50,6 +50,12 @@ sealed class ProviderSettings {
     ) : ProviderSettings()
 
     @Serializable
+    @SerialName("Nvidia")
+    data class Nvidia(
+        override val maxTokens: Int = 16384
+    ) : ProviderSettings()
+
+    @Serializable
     @SerialName("Ollama")
     data class Ollama(
         override val maxTokens: Int = 4096
@@ -63,6 +69,7 @@ sealed class ProviderSettings {
         is Anthropic -> copy(maxTokens = maxTokens ?: this.maxTokens)
         is MistralAI -> copy(maxTokens = maxTokens ?: this.maxTokens)
         is OpenRouter -> copy(maxTokens = maxTokens ?: this.maxTokens)
+        is Nvidia -> copy(maxTokens = maxTokens ?: this.maxTokens)
         is Ollama -> copy(maxTokens = maxTokens ?: this.maxTokens)
     }
 }
@@ -76,5 +83,6 @@ fun defaultSettingsForProvider(provider: AiProvider): ProviderSettings = when (p
     AiProvider.ANTHROPIC -> ProviderSettings.Anthropic()
     AiProvider.MISTRAL -> ProviderSettings.MistralAI()
     AiProvider.OPENROUTER -> ProviderSettings.OpenRouter()
+    AiProvider.NVIDIA -> ProviderSettings.Nvidia()
     AiProvider.OLLAMA -> ProviderSettings.Ollama()
 }

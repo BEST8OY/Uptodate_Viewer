@@ -60,8 +60,8 @@ class ClinicalOrchestrator(
         plannerModel: LLModel? = null,
         plannerParams: LLMParams? = null,
         maxEvidenceChars: Int = PlannedRetrieval.DEFAULT_MAX_EVIDENCE_CHARS,
-        maxSynthesisSections: Int = PlannedRetrieval.DEFAULT_MAX_SYNTHESIS_SECTIONS,
-        maxSynthesisTables: Int = PlannedRetrieval.DEFAULT_MAX_SYNTHESIS_TABLES
+        maxSynthesisSections: Int? = null,
+        maxSynthesisTables: Int? = null
     ): ExecutionResult {
         val trimmedQuestion = question.trim()
 
@@ -165,15 +165,13 @@ class ClinicalOrchestrator(
             return true
         }
 
-        // Fast-path for single-entity exact hits (skips Selector -> 2 LLM calls total)
+        // Fast-path for high-confidence single-query lookups (skips Selector -> 2 LLM calls total)
         val pq0 = pool.perQuery.firstOrNull()
         val isExact0 = pq0?.matchType?.lowercase() in EXACT_MATCH_TYPES
         val fastPath = plan.queries.size == 1 &&
-            plan.facets.size <= 2 &&
             !plan.intent.equals("ddx", ignoreCase = true) &&
             pool.sections.isNotEmpty() &&
-            isExact0 &&
-            (pool.mode != "hybrid" || (pq0?.maxTopicSim ?: 0f) >= 0.80f)
+            if (pool.mode == "hybrid") (pq0?.maxTopicSim ?: 0f) >= 0.86f else isExact0
 
         if (fastPath) {
             pool.sections.take(minOf(8, effMaxSections)).forEach(::addSection)
@@ -226,16 +224,24 @@ class ClinicalOrchestrator(
                 validTableKeys = tblByKey.keys,
                 maxSections = effMaxSections,
                 maxTables = effMaxTables,
-                maxGaps = effMaxGaps
+                maxGaps = effMaxGaps,
+                defaultGapScope = PlannedRetrieval.defaultScopeForIntent(plan.intent)
             )
-            if (!decision.rawOk || (decision.keepSections.isEmpty() && decision.keepTables.isEmpty())) {
+            val plannedQueryKeys = plan.queries.mapTo(HashSet()) { it.q.trim().lowercase() to it.scope }
+            val dedupedGapQueries = decision.gapQueries.filter {
+                (it.q.trim().lowercase() to it.scope) !in plannedQueryKeys
+            }
+            val shouldFallback = !decision.rawOk ||
+                (decision.keepSections.isEmpty() && decision.keepTables.isEmpty() &&
+                    decision.gapQueries.isNotEmpty() && dedupedGapQueries.isEmpty())
+            if (shouldFallback) {
                 pool.sections.take(effMaxSections).forEach(::addSection)
                 pool.tables.take(effMaxTables).forEach(::addTable)
                 Log.w(TAG, "[planned] selector fallback -> ${pickedSections.size}s/${pickedTables.size}t")
             } else {
                 decision.keepSections.mapNotNull { secByKey[it] }.forEach(::addSection)
                 decision.keepTables.mapNotNull { tblByKey[it] }.forEach(::addTable)
-                Log.i(TAG, "[planned] select ok=true kept=${pickedSections.size}s/${pickedTables.size}t gaps=${decision.gapQueries.size}")
+                Log.i(TAG, "[planned] select ok=true kept=${pickedSections.size}s/${pickedTables.size}t gaps=${dedupedGapQueries.size}")
             }
             streamingManager.onPlannedStepCompleted(
                 stepId = "step_select",
@@ -243,63 +249,47 @@ class ClinicalOrchestrator(
                 turnId = turnId
             )
 
-            // 4. Optional 1-Pass Gap-Fill (replaces duplicate-topic tail slots when full)
-            if (decision.gapQueries.isNotEmpty()) {
+            // 4. Optional 1-Pass Gap-Fill (strictly bounded append; never evicts Selector picks)
+            if (dedupedGapQueries.isNotEmpty()) {
                 streamingManager.onPlannedStepStarting(
                     stepId = "step_gap",
                     title = "Follow-up Search",
-                    detail = pluralize(decision.gapQueries.size, "query", "queries"),
+                    detail = pluralize(dedupedGapQueries.size, "query", "queries"),
                     liveStatus = "Checking missing details…",
                     turnId = turnId
                 )
                 val gapPool = runFanOut(
-                    queries = decision.gapQueries,
+                    queries = dedupedGapQueries,
                     intent = plan.intent,
-                    needCalculator = plan.needCalculator,
-                    maxSecs = effMaxGaps * 2,
-                    maxTbls = minOf(effMaxGaps, 2),
-                    maxPerTopicOverride = 1
-                )
-                streamingManager.onPlannedStepCompleted(
-                    stepId = "step_gap",
-                    detail = evidenceCountsLabel(gapPool.sections.size, gapPool.tables.size, emptyLabel = "No additions"),
-                    turnId = turnId
+                    needCalculator = false,
+                    maxSecs = dedupedGapQueries.size * 2,
+                    maxTbls = dedupedGapQueries.size,
+                    maxPerTopicOverride = 1,
+                    allowDeferredBackfill = false,
+                    strictTableCap = true
                 )
 
                 val existingTopics = pickedSections.mapTo(HashSet()) { it.topicId }
-                val newTopicGapSecs = gapPool.sections.filter { it.topicId !in existingTopics }
-                if (pickedSections.size >= effMaxSections && newTopicGapSecs.isNotEmpty()) {
-                    val counts = HashMap<String, Int>()
-                    pickedSections.forEach { counts[it.topicId] = (counts[it.topicId] ?: 0) + 1 }
-                    var replaced = 0
-                    val maxReplace = minOf(effMaxGaps, newTopicGapSecs.size)
-                    for (idx in pickedSections.lastIndex downTo 0) {
-                        if (replaced >= maxReplace) break
-                        val tid = pickedSections[idx].topicId
-                        if ((counts[tid] ?: 0) > 1) {
-                            val removed = pickedSections.removeAt(idx)
-                            seenSecPairs.remove(removed.topicId to removed.sectionId)
-                            counts[tid] = (counts[tid] ?: 1) - 1
-                            replaced++
-                        }
-                    }
-                }
-                val gapSecBudget = effMaxGaps * 2
+                val sameTopicAdded = HashSet<String>()
                 var addedGapSecs = 0
-                for (gs in newTopicGapSecs) {
-                    if (pickedSections.size >= effMaxSections || addedGapSecs >= gapSecBudget) break
-                    if (addSection(gs)) addedGapSecs++
+                var addedGapTbls = 0
+                for (gs in gapPool.sections) {
+                    if (gs.topicId !in existingTopics && addSection(gs)) addedGapSecs++
                 }
-                if (pickedSections.size < effMaxSections && addedGapSecs < gapSecBudget) {
-                    for (gs in gapPool.sections) {
-                        if (pickedSections.size >= effMaxSections || addedGapSecs >= gapSecBudget) break
-                        if (addSection(gs)) addedGapSecs++
+                for (gs in gapPool.sections) {
+                    if (gs.topicId in existingTopics && gs.topicId !in sameTopicAdded && addSection(gs)) {
+                        sameTopicAdded.add(gs.topicId)
+                        addedGapSecs++
                     }
                 }
                 for (gt in gapPool.tables) {
-                    if (pickedTables.size >= effMaxTables) break
-                    addTable(gt)
+                    if (addTable(gt)) addedGapTbls++
                 }
+                streamingManager.onPlannedStepCompleted(
+                    stepId = "step_gap",
+                    detail = evidenceCountsLabel(addedGapSecs, addedGapTbls, emptyLabel = "No additions"),
+                    turnId = turnId
+                )
             }
         }
 
@@ -348,8 +338,8 @@ class ClinicalOrchestrator(
             sections = rawSections,
             graphics = rawGraphics,
             maxTotalChars = maxEvidenceChars,
-            maxSections = effMaxSections,
-            maxTables = effMaxTables
+            maxSections = maxOf(effMaxSections, rawSections.size),
+            maxTables = maxOf(effMaxTables, rawGraphics.size)
         )
         Log.i(TAG, "[planned] budget ${budgetStats.sectionsOut}/${budgetStats.sectionsIn}s ${budgetStats.tablesOut}/${budgetStats.tablesIn}t ${budgetStats.totalChars} chars")
 
@@ -414,7 +404,9 @@ class ClinicalOrchestrator(
         needCalculator: Boolean,
         maxSecs: Int,
         maxTbls: Int,
-        maxPerTopicOverride: Int? = null
+        maxPerTopicOverride: Int? = null,
+        allowDeferredBackfill: Boolean = true,
+        strictTableCap: Boolean = false
     ) = if (semanticRetrievalService?.isTier1Ready == true) {
         semanticRetrievalService.searchHybridBatch(
             queries = queries,
@@ -423,7 +415,9 @@ class ClinicalOrchestrator(
             needCalculator = needCalculator,
             maxCandidateSections = maxSecs,
             maxCandidateTables = maxTbls,
-            maxSectionsPerTopic = maxPerTopicOverride ?: if (queries.size > 1) 2 else 3
+            maxSectionsPerTopic = maxPerTopicOverride ?: if (queries.size > 1) 2 else 3,
+            allowDeferredBackfill = allowDeferredBackfill,
+            strictTableCap = strictTableCap
         )
     } else {
         SemanticRetrievalService.fanoutLexicalOnly(
@@ -433,7 +427,9 @@ class ClinicalOrchestrator(
             needCalculator = needCalculator,
             maxCandidateSections = maxSecs,
             maxCandidateTables = maxTbls,
-            maxSectionsPerTopic = maxPerTopicOverride ?: if (queries.size > 1) 2 else 3
+            maxSectionsPerTopic = maxPerTopicOverride ?: if (queries.size > 1) 2 else 3,
+            allowDeferredBackfill = allowDeferredBackfill,
+            strictTableCap = strictTableCap
         )
     }
 
@@ -585,7 +581,7 @@ class ClinicalOrchestrator(
         turnId: String? = null
     ): Pair<String, StreamingManager.TokenUsage> {
         streamingManager.onSynthesisStarting(turnId = turnId)
-        val assistantResponse: Message.Assistant = executor.execute(prompt, model, emptyList())
+        val assistantResponse: Message.Assistant = executeWithRetry(executor, prompt, model)
         val rawContent = assistantResponse.textContent()
         val p = assistantResponse.metaInfo.inputTokensCount ?: 0
         val c = assistantResponse.metaInfo.outputTokensCount ?: 0

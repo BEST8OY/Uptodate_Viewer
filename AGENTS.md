@@ -8,7 +8,7 @@
 
 ## Project Structure & Architecture
 - **Shared Multiplatform Library (`:shared`)**: Package `com.clinref.app` / `com.clinref.shared` targeting **Android** and **Desktop (JVM 17)** via Compose Multiplatform (CMP):
-  - `commonMain`: Compose M3 Expressive UI & adaptive layouts, Navigation 3 runtime & peer roots (`NavGraph`, unified `BackHandler.kt` via `NavigationBackHandler`), ViewModels (MVI StateFlows), planned clinical AI orchestrator (`ClinicalOrchestrator`, `PlannedRetrieval`), optional offline EmbeddingGemma 2 hybrid retrieval (`EmbeddingDao`, `HybridSearchRanker`, `SemanticRetrievalService`, `LiteRtQueryEmbedder` via LiteRT-LM 0.21.0, `clinref_embeddings.db`), optional `plannerModel` fast-retrieval override & 6 LLM providers (via Koog `PromptExecutor`), domain entities, Room 3 `AppDatabase` & DAOs, raw SQLite query engine via `BundledSQLiteDriver`, pure KMP `kzstd` decompression, and Koin DI modules (`commonModules`).
+  - `commonMain`: Compose M3 Expressive UI & adaptive layouts, Navigation 3 runtime & peer roots (`NavGraph`, unified `BackHandler.kt` via `NavigationBackHandler`), ViewModels (MVI StateFlows), planned clinical AI orchestrator (`ClinicalOrchestrator`, `PlannedRetrieval`), optional offline EmbeddingGemma 2 hybrid retrieval (`EmbeddingDao`, `HybridSearchRanker`, `SemanticRetrievalService`, `LiteRtQueryEmbedder` via LiteRT-LM 0.21.0, `clinref_embeddings.db`), optional `plannerModel` fast-retrieval override & 7 LLM providers (via Koog `PromptExecutor`), domain entities, Room 3 `AppDatabase` & DAOs, raw SQLite query engine via `BundledSQLiteDriver`, pure KMP `kzstd` decompression, and Koin DI modules (`commonModules`).
   - `desktopMain`: Desktop JVM runtime (`DesktopApp.kt`), AES-256 encrypted secure preferences (`DesktopSecurePreferences`), Swing/AWT `ArticleWebView.desktop.kt` (`SwingPanel`) & `SwingHtmlPane.kt` (`JEditorPane` + `JScrollPane`), desktop platform logger, and desktop Koin DI (`desktopAppModules`).
   - `androidMain`: Android-specific implementations, hardware-accelerated Chrome `WebView` (`ArticleWebView.android.kt`, `ArticleScrollWebView`, `JsBridge`), Android setup/theme actuals, and Android platform logger.
 - **Android App Launcher (`:androidApp`)**: Package `com.clinref.app` hosting `ClinRefApp`, `MainActivity` (rendering `:shared`'s Compose M3 / Navigation 3 `NavGraph`), `androidPlatformModule` Koin DI, `SecurePreferences`, and foreground `ChatGenerationService`.
@@ -57,8 +57,8 @@ uv run pytest tests/unit/test_clinref.py        # Unit tests (ONLY when python_p
 uv run pytest tests/integration                 # Integration tests against root SQLite DBs
 uv run pytest                                   # Full suite across all 8 test files (unit + integration + e2e)
 uv run clinref                                  # Interactive CLI agent (`clinref --query ...`)
-uv run clinref-eval-prompt                      # Score prompt conformance on Gemini via local agy bridge
-uv run clinref-eval-prompt --mode agent --provider mistral # Full agentic retrieval over SQLite
+uv run clinref-eval-live                        # Live instrumented evaluator over SQLite + embeddings
+uv run clinref-eval-live --provider gemini --model gemini-3.5-flash-lite --max-calls 300
 ./scripts/package_kaggle.sh                     # Build clean clinref_m2.zip for Kaggle rebuilds
 ```
 

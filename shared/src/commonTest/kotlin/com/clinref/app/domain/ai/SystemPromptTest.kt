@@ -22,7 +22,7 @@ class SystemPromptTest {
         assertTrue(prompt.contains("Line 1 MUST start immediately with `**`"))
         assertTrue(prompt.contains("Keep a blank line before and after `---`."))
         assertTrue(prompt.contains("Use ONLY `###` for subheadings"))
-        assertTrue(prompt.contains("contains no relevant information for the inquiry"))
+        assertTrue(prompt.contains("When NONE of the inquiry is supported"))
         assertFalse(prompt.contains("state \"Not specified in retrieved sections\" for any uncovered part"))
     }
 
@@ -53,7 +53,7 @@ class SystemPromptTest {
         assertTrue(formatted.contains("</retrieved_evidence>"))
         assertFalse(formatted.contains("<active_patient_profile>"))
         assertTrue(formatted.contains("<clinical_inquiry>\nWhat anticoagulation is recommended?\n</clinical_inquiry>"))
-        assertTrue(formatted.contains("Start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**`"))
+        assertTrue(formatted.contains("start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**`"))
     }
 
     @Test
@@ -89,7 +89,7 @@ class SystemPromptTest {
         assertTrue(formatted.contains("CKD stage 3"))
         assertTrue(formatted.contains("</active_patient_profile>"))
         assertTrue(formatted.contains("<clinical_inquiry>\nDose of apixaban?\n</clinical_inquiry>"))
-        assertTrue(formatted.contains("Start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**`"))
+        assertTrue(formatted.contains("start Line 1 immediately with your `**1–2 sentence bold direct clinical conclusion.**`"))
     }
 
     @Test
@@ -166,50 +166,49 @@ class SystemPromptTest {
     }
 
     @Test
-    fun `evidenceSummaryFrom orders sections and graphics by relevanceScore descending without truncating content`() {
-        val secLow = FetchedSection(
+    fun `evidenceSummaryFrom preserves insertion order for sections and graphics without truncating content`() {
+        val secFirst = FetchedSection(
             topicId = "1",
-            sectionId = "S_LOW",
+            sectionId = "S_FIRST",
             topicTitle = "Cardiology",
             sectionTitle = "General Background",
             contentSnippet = "Background epidemiology information.",
             relevanceScore = 1.2
         )
-        val secHigh = FetchedSection(
+        val secSecond = FetchedSection(
             topicId = "1",
-            sectionId = "S_HIGH",
+            sectionId = "S_SECOND",
             topicTitle = "Cardiology",
             sectionTitle = "Dosing and Administration",
             contentSnippet = "Primary first-line dosing is 5 mg daily.",
             relevanceScore = 2.9
         )
-        val gfxLow = FetchedGraphic(
-            graphicId = "G_LOW",
-            title = "Secondary monitoring table",
-            markdown = "| Param | Value |\n| --- | --- |\n| Lab | Normal |",
-            relevanceScore = 1.5
-        )
-        val gfxHigh = FetchedGraphic(
-            graphicId = "G_HIGH",
+        val gfxFirst = FetchedGraphic(
+            graphicId = "G_FIRST",
             title = "Primary Dosing Table",
             markdown = "| Drug | Dose |\n| --- | --- |\n| DrugA | 100 mg |",
+            relevanceScore = 1.5
+        )
+        val gfxSecond = FetchedGraphic(
+            graphicId = "G_SECOND",
+            title = "Secondary monitoring table",
+            markdown = "| Param | Value |\n| --- | --- |\n| Lab | Normal |",
             relevanceScore = 2.8
         )
 
         val summary = SystemPrompt.evidenceSummaryFrom(
-            sections = listOf(secLow, secHigh),
-            graphics = listOf(gfxLow, gfxHigh)
+            sections = listOf(secFirst, secSecond),
+            graphics = listOf(gfxFirst, gfxSecond)
         )
 
-        // Verify high-relevance section appears before low-relevance section
-        val posHighSec = summary.indexOf("Dosing and Administration")
-        val posLowSec = summary.indexOf("General Background")
-        assertTrue("High relevance section must appear before low relevance section", posHighSec in 0 until posLowSec)
+        // Insertion order (Selector rank first, appended gap-fill after) must be preserved
+        val posFirstSec = summary.indexOf("General Background")
+        val posSecondSec = summary.indexOf("Dosing and Administration")
+        assertTrue("First section must stay ahead of second regardless of raw score", posFirstSec in 0 until posSecondSec)
 
-        // Verify high-relevance graphic appears before low-relevance graphic
-        val posHighGfx = summary.indexOf("Primary Dosing Table")
-        val posLowGfx = summary.indexOf("Secondary monitoring table")
-        assertTrue("High relevance graphic must appear before low relevance graphic", posHighGfx in 0 until posLowGfx)
+        val posFirstGfx = summary.indexOf("Primary Dosing Table")
+        val posSecondGfx = summary.indexOf("Secondary monitoring table")
+        assertTrue("First graphic must stay ahead of second regardless of raw score", posFirstGfx in 0 until posSecondGfx)
 
         // Verify full untruncated content is preserved (no context cap)
         assertTrue(summary.contains("Primary first-line dosing is 5 mg daily."))
@@ -243,7 +242,7 @@ class SystemPromptTest {
     }
 
     @Test
-    fun `evidenceSummaryFrom orders calculator section ahead of lower-scored sections`() {
+    fun `evidenceSummaryFrom preserves insertion order even when a later calculator section has a higher raw score`() {
         val calcSec = FetchedSection(
             topicId = "calc-crcl",
             topicTitle = "CrCl Cockcroft-Gault Calculator",
@@ -268,7 +267,7 @@ class SystemPromptTest {
 
         val posCalc = summary.indexOf("Cockcroft-Gault")
         val posMed = summary.indexOf("Atrial Fibrillation")
-        assertTrue("Calculator with score 3.0 must appear before section with score 2.8", posCalc in 0 until posMed)
+        assertTrue("Insertion order must be preserved over synthetic raw score", posMed in 0 until posCalc)
     }
 
     @Test

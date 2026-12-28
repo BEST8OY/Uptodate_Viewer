@@ -6,6 +6,7 @@ Connects to the same SQLite databases used by the Android app:
 - unidex.en.sqlite: Curated clinical search index & titles
 """
 
+from collections import OrderedDict
 import json
 import re
 import sqlite3
@@ -1151,6 +1152,7 @@ class ClinRefDatabase:
                     "sectionId": h["section_id"],
                     "heading": h["heading"],
                     "snippet": h["snippet"],
+                    "topicSubtype": h.get("topic_subtype", ""),
                 }
                 for h in selected_secs[: self._FTS_MAX_SECTION_HITS]
             ]
@@ -1541,8 +1543,29 @@ class ClinRefDatabase:
             except (zstandard.ZstdError, json.JSONDecodeError):
                 return None
 
+    def _get_cached_asset(self, cache_key: tuple[str, str], loader) -> Optional[dict]:
+        with self._lock:
+            lru = getattr(self, "_asset_lru", None)
+            if lru is None:
+                lru = OrderedDict()
+                self._asset_lru = lru
+            cached = lru.get(cache_key)
+            if cached is not None:
+                lru.move_to_end(cache_key)
+                return dict(cached)
+        data = loader()
+        if data is None:
+            return None
+        with self._lock:
+            lru = self._asset_lru
+            lru[cache_key] = data
+            lru.move_to_end(cache_key)
+            while len(lru) > 64:
+                lru.popitem(last=False)
+            return dict(data)
+
     def get_topic_asset(self, topic_id: str) -> Optional[dict]:
-        """Load and decompress a topic asset from utdasset.sqlite.
+        """Load and decompress a topic asset from utdasset.sqlite (64-entry LRU).
 
         Returns dict with keys: topicInfo, bodyHtml, outlineHtml, etc.
         """
@@ -1551,17 +1574,21 @@ class ClinRefDatabase:
         num_id = self._extract_numeric_id(topic_id)
         if num_id is None:
             return None
-        data = self._decompress_asset_json("topic_asset", num_id)
-        if data and "whatsNewInfo" in data and "bodyHtml" in data:
-            data["bodyHtml"] = inject_whats_new_html(data["bodyHtml"], data.get("whatsNewInfo"))
-        return data
+
+        def _load() -> Optional[dict]:
+            data = self._decompress_asset_json("topic_asset", num_id)
+            if data and "whatsNewInfo" in data and "bodyHtml" in data:
+                data["bodyHtml"] = inject_whats_new_html(data["bodyHtml"], data.get("whatsNewInfo"))
+            return data
+
+        return self._get_cached_asset(("topic_asset", num_id), _load)
 
     def get_graphic_asset(self, graphic_id: str) -> Optional[dict]:
-        """Load and decompress a graphic asset."""
+        """Load and decompress a graphic asset (64-entry LRU)."""
         if not graphic_id:
             return None
         raw_id = re.sub(r"(?i)^graphic-", "", str(graphic_id).strip())
-        return self._decompress_asset_json("graphic_asset", raw_id)
+        return self._get_cached_asset(("graphic_asset", raw_id), lambda: self._decompress_asset_json("graphic_asset", raw_id))
 
     def get_topic_title(self, topic_id: str) -> Optional[str]:
         """Get English title for a topic ID: indexed unidex lookup -> utdasset ground truth."""

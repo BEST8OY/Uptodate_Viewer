@@ -567,6 +567,30 @@ class MedicalDatabaseToolsTest {
     }
 
     @Test
+    fun `getTopicSectionsText merges adjacent bold tags across Lexidrug seams`() {
+        val bodyHtml = """
+            <div>
+                <p>Vasomotor symptoms (<b>0.</b>
+                  <b>025 mg tablet [</b>
+                  <b>Canadian product]</b>): Relief.</p>
+                <p><b>Oral</b>
+                  <b>:</b> Immediate release. <b>If usual</b>
+                  <b>dose is 20</b>
+                  <b>mg every</b> 6 hours.</p>
+            </div>
+        """.trimIndent()
+
+        every { contentRepository.getTopicContent("9285") } returns ContentRepository.TopicContent(outlineHtml = "", bodyHtml = bodyHtml)
+        every { contentRepository.getTopicTitle("9285") } returns "Clonidine"
+
+        val md = tools.getTopicSectionsText("9285", listOf("FULL")).markdown
+
+        assertTrue("Expected merged decimal, got:\n$md", md.contains("**0.025 mg tablet [Canadian product]**"))
+        assertTrue("Expected merged colon, got:\n$md", md.contains("**Oral:** Immediate"))
+        assertTrue("Expected preserved space between words, got:\n$md", md.contains("**If usual dose is 20 mg every** 6 hours."))
+    }
+
+    @Test
     fun `getTopicOverview returns outline and graphics for articles`() {
         val outlineHtml = """
             <ul id="innerOutline">

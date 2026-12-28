@@ -110,12 +110,14 @@ class PlannedRetrievalTest {
             """{"keep_sections":["S2","S999","S2","S1"],"keep_tables":["T1","T404"],"gap_queries":[{"q":"aspergillus"},{"q":"sarcoidosis"},{"q":"extra"}]}""",
             validSectionKeys = setOf("S1", "S2"),
             validTableKeys = setOf("T1"),
-            maxGaps = 2
+            maxGaps = 2,
+            defaultGapScope = PlannedRetrieval.defaultScopeForIntent("dosing")
         )
         assertTrue(dec.rawOk)
         assertEquals(listOf("S2", "S1"), dec.keepSections)
         assertEquals(listOf("T1"), dec.keepTables)
         assertEquals(2, dec.gapQueries.size)
+        assertEquals(QueryScope.DRUG, dec.gapQueries[0].scope)
     }
 
     @Test
@@ -162,8 +164,18 @@ class PlannedRetrievalTest {
         assertTrue(outS[0].contentSnippet.endsWith("[... truncated for evidence budget ...]"))
         assertEquals(256_000, PlannedRetrieval.DEFAULT_MAX_EVIDENCE_CHARS)
         assertEquals(Triple(16, 8, 3), PlannedRetrieval.synthesisCapsForPlan("ddx", queryCount = 2))
+        assertEquals(Triple(12, 6, 3), PlannedRetrieval.synthesisCapsForPlan("ddx", queryCount = 2, configuredMaxSections = 12, configuredMaxTables = 6))
         assertEquals(Triple(16, 8, 3), PlannedRetrieval.synthesisCapsForPlan("interaction", queryCount = 4))
         assertEquals(Triple(12, 6, 2), PlannedRetrieval.synthesisCapsForPlan("dosing", queryCount = 2))
+
+        // Tiny budgets <= marker length must never overflow maxTotalChars.
+        val tinySecs = listOf(
+            FetchedSection(topicId = "1", topicTitle = "T", sectionId = "H1", sectionTitle = "S1", contentSnippet = "X".repeat(100))
+        )
+        val (tinyOut, _, tinyStats) = PlannedRetrieval.packEvidenceBudget(tinySecs, emptyList(), maxTotalChars = 20)
+        assertEquals(20, tinyOut[0].contentSnippet.length)
+        assertEquals(20, tinyStats.totalChars)
+        assertEquals(1, tinyStats.sectionsTrimmed)
     }
 
     @Test
@@ -312,6 +324,209 @@ class PlannedRetrievalTest {
         assertTrue("DDx cavitary lung lesions" in discoveredTitles)
         assertFalse("Pulmonary nodule" in discoveredTitles)
         assertFalse("H1" in discoveredTitles)
+        val gapStep = uiState.steps.firstOrNull { it.id == "step_gap" }
+        assertNotNull(gapStep)
+        assertEquals("1 section", gapStep.detail)
+    }
+
+    @Test
+    fun gapFillDedupesAgainstPlanAppendsWithoutEvictionAndRespectsEmptyKeepAbstention() = runTest {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.searchTopics("alpha", any()) } returns SearchTopicsResponse(
+            query = "alpha",
+            matchType = "multi_token",
+            results = (1..12).map { SearchResultTopicItem(id = "T$it", title = "Topic $it", type = "medical") },
+            matchedSections = listOf(
+                MatchedSectionHint(topicId = "T1", topicTitle = "Topic 1", sectionId = "H1", heading = "First", topicSubtype = "medical_review"),
+                MatchedSectionHint(topicId = "T1", topicTitle = "Topic 1", sectionId = "H2", heading = "Second", topicSubtype = "medical_review"),
+                MatchedSectionHint(topicId = "T2", topicTitle = "Topic 2", sectionId = "H1", heading = "Noise", topicSubtype = "medical_review"),
+                MatchedSectionHint(topicId = "P1", topicTitle = "Handout", sectionId = "H1", heading = "Basics", topicSubtype = "medical_patient"),
+                MatchedSectionHint(topicId = "D1", topicTitle = "Drug", sectionId = "H1", heading = "Dose", topicSubtype = "drug_general")
+            )
+        )
+        every { tools.searchTopics("missing-facet", any()) } returns SearchTopicsResponse(
+            query = "missing-facet",
+            matchType = "multi_token",
+            results = listOf(SearchResultTopicItem(id = "T99", title = "Gap Topic", type = "medical")),
+            matchedSections = listOf(
+                MatchedSectionHint(topicId = "T99", topicTitle = "Gap Topic", sectionId = "H1", heading = "Gap A", topicSubtype = "medical_review"),
+                MatchedSectionHint(topicId = "T99", topicTitle = "Gap Topic", sectionId = "H2", heading = "Gap B", topicSubtype = "medical_review")
+            )
+        )
+        every { tools.getTopicSectionsText(any(), any()) } answers {
+            val tid = firstArg<String>()
+            val sids = secondArg<List<String>>()
+            TopicSectionsResponse(
+                topicId = tid,
+                topicTitle = "Title $tid",
+                sectionTitles = sids.associateWith { "Heading $it" },
+                markdown = sids.joinToString("\n\n") { "=== Section: $it ===\nBody $tid $it." }
+            )
+        }
+
+        // 1. Handout & medical-scope drug filtered in lexical mode; duplicate gap query skipped.
+        val lexPool = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("alpha", QueryScope.MEDICAL, wantTables = false)),
+            tools = tools,
+            intent = "ddx",
+            allowDeferredBackfill = false,
+            strictTableCap = true
+        )
+        assertFalse(lexPool.sections.any { it.topicId == "P1" || it.topicId == "D1" })
+        assertTrue("topicSubtype" !in Json.encodeToString(MatchedSectionHint(topicId = "T1", topicSubtype = "medical_review")))
+
+        // 2. Duplicate gap query skips step_gap entirely; non-duplicate appends without evicting rank #2 (T1#H2).
+        val plannerDup = ScriptedExecutor(
+            mutableListOf(
+                """{"intent":"general","facets":["f1"],"queries":[{"q":"alpha","scope":"medical"}]}""",
+                """{"keep_sections":["S1","S2"],"keep_tables":[],"gap_queries":[{"q":"alpha","scope":"medical"}]}"""
+            )
+        )
+        val synthDup = ScriptedExecutor(mutableListOf("**Done.**"))
+        val smDup = StreamingManager()
+        val orch = ClinicalOrchestrator(medicalDatabaseTools = tools, semanticRetrievalService = null)
+        orch.runTurn(
+            question = "alpha question",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = synthDup,
+            model = testModel,
+            providerParams = null,
+            streamingManager = smDup,
+            plannerExecutor = plannerDup,
+            plannerModel = testModel
+        )
+        assertTrue(smDup.uiState.value.steps.none { it.id == "step_gap" })
+
+        val plannerNoEvict = ScriptedExecutor(
+            mutableListOf(
+                """{"intent":"general","facets":["f1"],"queries":[{"q":"alpha","scope":"medical"}]}""",
+                """{"keep_sections":["S1","S2"],"keep_tables":[],"gap_queries":[{"q":"missing-facet","scope":"medical","want_tables":false}]}"""
+            )
+        )
+        val synthNoEvict = ScriptedExecutor(mutableListOf("**Done.**"))
+        val smNoEvict = StreamingManager()
+        val resNoEvict = orch.runTurn(
+            question = "alpha plus gap",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = synthNoEvict,
+            model = testModel,
+            providerParams = null,
+            streamingManager = smNoEvict,
+            plannerExecutor = plannerNoEvict,
+            plannerModel = testModel,
+            maxSynthesisSections = 2
+        )
+        // S1 (T1#H1) and S2 (T1#H2) MUST survive; strict per-topic cap admits only 1 section from T99.
+        val refKeys = resNoEvict.topicRefs.map { "${it.topicId}#${it.sectionId}" }
+        assertEquals(listOf("T1#H1", "T1#H2", "T99#H1"), refKeys)
+        assertEquals("1 section", smNoEvict.uiState.value.steps.first { it.id == "step_gap" }.detail)
+
+        // 3. Empty-keep Selector + empty gap-fill abstains instead of dumping Stage 1 noise.
+        every { tools.searchTopics("empty-gap", any()) } returns SearchTopicsResponse(query = "empty-gap", matchType = "empty")
+        val plannerEmptyKeep = ScriptedExecutor(
+            mutableListOf(
+                """{"intent":"general","facets":["f1"],"queries":[{"q":"alpha","scope":"medical"}]}""",
+                """{"keep_sections":[],"keep_tables":[],"gap_queries":[{"q":"empty-gap","scope":"medical","want_tables":false}]}"""
+            )
+        )
+        val synthEmptyKeep = ScriptedExecutor(mutableListOf("SHOULD_NOT_BE_CALLED"))
+        val resAbstain = orch.runTurn(
+            question = "missing",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = synthEmptyKeep,
+            model = testModel,
+            providerParams = null,
+            streamingManager = StreamingManager(),
+            plannerExecutor = plannerEmptyKeep,
+            plannerModel = testModel
+        )
+        assertEquals(SystemPrompt.CANONICAL_ABSTENTION, resAbstain.content)
+        assertTrue(synthEmptyKeep.prompts.isEmpty())
+
+        // 4. Valid empty-keep Selector with NO gap_queries abstains immediately (never dumps 12 random topics).
+        val plannerEmptyNoGap = ScriptedExecutor(
+            mutableListOf(
+                """{"intent":"general","facets":["f1"],"queries":[{"q":"alpha","scope":"medical"}]}""",
+                """{"keep_sections":[],"keep_tables":[],"gap_queries":[]}"""
+            )
+        )
+        val synthEmptyNoGap = ScriptedExecutor(mutableListOf("SHOULD_NOT_BE_CALLED"))
+        val resEmptyNoGap = orch.runTurn(
+            question = "kubernetes hpa yaml",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = synthEmptyNoGap,
+            model = testModel,
+            providerParams = null,
+            streamingManager = StreamingManager(),
+            plannerExecutor = plannerEmptyNoGap,
+            plannerModel = testModel
+        )
+        assertEquals(SystemPrompt.CANONICAL_ABSTENTION, resEmptyNoGap.content)
+        assertTrue(synthEmptyNoGap.prompts.isEmpty())
+
+        // 5. Small-talk closings route to Stage 0 (0 LLM calls) without swallowing clinical prefixes.
+        assertTrue(QuestionRouter.smallTalk("Thanks for your help!"))
+        assertTrue(QuestionRouter.smallTalk("Appreciate it, bye"))
+        assertFalse(QuestionRouter.smallTalk("Good morning, acute pericarditis rx?"))
+        assertFalse(QuestionRouter.smallTalk("HIT workup"))
+    }
+
+    @Test
+    fun roundRobinStrictCapAndStrictTableCapEnforced() {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.searchTopics("query-a", any()) } returns SearchTopicsResponse(
+            query = "query-a",
+            matchType = "multi_token",
+            results = listOf(SearchResultTopicItem("100", "Topic A", "medical")),
+            matchedSections = (1..4).map {
+                MatchedSectionHint("100", "Topic A", "H$it", "S$it", topicSubtype = "medical_review")
+            },
+            matchedTables = listOf(
+                MatchedTableHint("1", "Direct T1", "100")
+            )
+        )
+        every { tools.getTopicSectionsText("100", any()) } returns TopicSectionsResponse(
+            topicId = "100",
+            topicTitle = "Topic A",
+            sectionTitles = (1..4).associate { "H$it" to "S$it" },
+            markdown = (1..4).joinToString("\n\n") { "=== Section: H$it ===\nBody $it." },
+            inlineTableIdsBySection = mapOf("H1" to listOf("2", "3", "4"))
+        )
+        every { tools.getGraphicContent(any()) } answers {
+            val gid = firstArg<String>()
+            GraphicContentResponse(gid, "Table $gid", "| a | b |\n|---|---|")
+        }
+
+        // allowDeferredBackfill = false enforces maxPerTopic = 1 strictly.
+        val pool = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("query-a", QueryScope.MEDICAL, wantTables = true)),
+            tools = tools,
+            intent = "ddx",
+            maxCandidateSections = 4,
+            maxCandidateTables = 2,
+            maxSectionsPerTopic = 1,
+            allowDeferredBackfill = false,
+            strictTableCap = true
+        )
+        assertEquals(1, pool.sections.size)
+        assertEquals(2, pool.tables.size) // 1 direct + 1 inline, strictly capped at maxCandidateTables = 2
+
+        // want_tables = false suppresses both direct and inline tables even on ddx.
+        val noTblPool = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("query-a", QueryScope.MEDICAL, wantTables = false)),
+            tools = tools,
+            intent = "ddx",
+            maxCandidateSections = 4,
+            maxCandidateTables = 2,
+            maxSectionsPerTopic = 1,
+            allowDeferredBackfill = false,
+            strictTableCap = true
+        )
+        assertTrue(noTblPool.tables.isEmpty())
     }
 
     @Test

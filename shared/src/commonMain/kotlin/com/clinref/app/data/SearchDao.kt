@@ -511,7 +511,8 @@ class SearchDao(
                     topicTitle = hit.topicTitle,
                     sectionId = hit.sectionId.orEmpty(),
                     heading = hit.heading,
-                    snippet = hit.snippet
+                    snippet = hit.snippet,
+                    topicSubtype = hit.topicSubtype
                 )
             }
         val linkedTableHints = resolveLinkedTablesForSections(matchedSections)

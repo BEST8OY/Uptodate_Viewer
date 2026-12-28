@@ -155,18 +155,20 @@ class TestPlannerParsing:
             json.dumps({
                 "keep_sections": ["S2", "S999", "S2", "S1"],
                 "keep_tables": ["T1", "T404"],
-                "gap_queries": [{"q": "aspergillosis CNS", "scope": "medical"}, {"q": "sarcoidosis"}, {"q": "extra"}],
+                "gap_queries": [{"q": "aspergillosis CNS"}, {"q": "sarcoidosis"}, {"q": "extra"}],
             }),
             valid_section_keys={"S1", "S2"},
             valid_table_keys={"T1"},
             max_sections=12,
             max_tables=6,
             max_gaps=2,
+            default_gap_scope="drug",
         )
         assert dec.raw_ok is True
         assert dec.keep_sections == ("S2", "S1")
         assert dec.keep_tables == ("T1",)
         assert len(dec.gap_queries) == 2
+        assert dec.gap_queries[0].scope == "drug"
 
 
 class TestSubtypeAndHeadingPriors:
@@ -255,8 +257,19 @@ class TestEvidenceBudgetAndResilience:
 
         assert DEFAULT_MAX_EVIDENCE_CHARS == 256_000
         assert synthesis_caps_for_plan("ddx", 2) == (16, 8, 3)
+        assert synthesis_caps_for_plan("ddx", 2, configured_max_sections=12, configured_max_tables=6) == (12, 6, 3)
         assert synthesis_caps_for_plan("interaction", 4) == (16, 8, 3)
         assert synthesis_caps_for_plan("dosing", 2) == (12, 6, 2)
+
+        # Tiny budgets <= marker length must not overflow max_total_chars.
+        tiny_out, _, tiny_stats = pack_evidence_budget(
+            [FetchedSection(topic_id="1", section_id="H1", topic_title="T", section_title="S1", content_snippet="x" * 100)],
+            [],
+            max_total_chars=20,
+        )
+        assert len(tiny_out[0].content_snippet) == 20
+        assert tiny_stats.total_chars == 20
+        assert tiny_stats.sections_trimmed == 1
 
     def test_invoke_llm_resilient_retries_transient_only(self):
         calls = {"n": 0}
@@ -398,6 +411,149 @@ class TestPlannedOrchestratorMode:
         assert out["telemetry"]["fast_path_skipped_selector"] is True
         assert len(planner_llm.calls) == 1
         assert len(synth_llm.calls) == 1
+
+    def test_gap_fill_dedup_no_eviction_and_empty_keep_abstention(self, monkeypatch):
+        import clinref.data.tools as tools_mod
+        from clinref.agent.prompts import CANONICAL_ABSTENTION
+
+        monkeypatch.setattr(tools_mod, "_db", object())
+
+        # 1. Duplicate gap query skips gap-fill entirely.
+        retriever_dup = _FakePoolRetriever([_sample_pool()])
+        planner_dup = _ScriptedLLM([
+            json.dumps({
+                "intent": "general",
+                "facets": ["vasculitis"],
+                "queries": [{"q": "granulomatosis with polyangiitis", "scope": "medical"}],
+            }),
+            json.dumps({
+                "keep_sections": ["S1"],
+                "keep_tables": [],
+                "gap_queries": [{"q": "granulomatosis with polyangiitis", "scope": "medical"}],
+            }),
+        ])
+        synth_dup = _ScriptedLLM(["**Done.**"])
+        agent_dup = create_clinical_agent(llm=synth_dup, llm_tool_free=synth_dup, llm_planner=planner_dup, tools=[], hybrid_retriever=retriever_dup)
+        out_dup = agent_dup.invoke(create_initial_state("gpa", "sys"))
+        assert "gap_fill" not in out_dup["telemetry"]
+        assert len(retriever_dup.calls) == 1
+
+        # 2. Appends without evicting Selector picks (even when at max_synthesis_sections=2).
+        s1 = PlannedCandidateSection("S1", "T1", "Topic 1", "medical_review", "H1", "First", "a", 0.85, "q", "Body 1", ok=True)
+        s2 = PlannedCandidateSection("S2", "T1", "Topic 1", "medical_review", "H2", "Second", "b", 0.80, "q", "Body 2", ok=True)
+        gap_s = PlannedCandidateSection("S1", "T9", "Gap", "medical_review", "H1", "Gap H1", "g", 0.78, "gap", "Gap body", ok=True)
+        pool_main = PlannedCandidatePool(sections=[s1, s2], tables=[], topics=[], search_records=[], telemetry={"mode": "hybrid", "per_query": [{"match_type": "multi_token", "max_topic_sim": 0.8}]})
+        pool_gap = PlannedCandidatePool(sections=[gap_s], tables=[], topics=[], search_records=[], telemetry={"mode": "hybrid", "total_ms": 1.0})
+
+        class _RecordingRetriever(_FakePoolRetriever):
+            def __init__(self, pools):
+                super().__init__(pools)
+                self.kwargs_log = []
+
+            def search_hybrid_batch(self, queries, db=None, **kwargs):
+                self.kwargs_log.append(kwargs)
+                return super().search_hybrid_batch(queries, db=db, **kwargs)
+
+        rec = _RecordingRetriever([pool_main, pool_gap])
+        planner_ne = _ScriptedLLM([
+            json.dumps({"intent": "general", "facets": ["f"], "queries": [{"q": "q1", "scope": "medical"}]}),
+            json.dumps({"keep_sections": ["S1", "S2"], "keep_tables": [], "gap_queries": [{"q": "q2", "scope": "medical", "want_tables": False}]}),
+        ])
+        synth_ne = _ScriptedLLM(["**Done.**"])
+        agent_ne = create_clinical_agent(
+            llm=synth_ne, llm_tool_free=synth_ne, llm_planner=planner_ne, tools=[], hybrid_retriever=rec, max_synthesis_sections=2
+        )
+        out_ne = agent_ne.invoke(create_initial_state("q", "sys"))
+        assert [(s["topic_id"], s["section_id"]) for s in out_ne["turn_context"]["fetched_sections"]] == [
+            ("T1", "H1"),
+            ("T1", "H2"),
+            ("T9", "H1"),
+        ]
+        gap_kwargs = rec.kwargs_log[1]
+        assert gap_kwargs["need_calculator"] is False
+        assert gap_kwargs["allow_deferred_backfill"] is False
+        assert gap_kwargs["strict_table_cap"] is True
+        assert gap_kwargs["max_candidate_sections"] == 2
+        assert gap_kwargs["max_candidate_tables"] == 1
+
+        # 3. Empty-keep Selector + empty gap-fill abstains instead of dumping Stage 1 noise.
+        pool_empty = PlannedCandidatePool(sections=[], tables=[], topics=[], search_records=[], telemetry={"mode": "hybrid", "total_ms": 1.0})
+        rec_empty = _FakePoolRetriever([_sample_pool(), pool_empty])
+        planner_ek = _ScriptedLLM([
+            json.dumps({"intent": "general", "facets": ["f"], "queries": [{"q": "q1", "scope": "medical"}]}),
+            json.dumps({"keep_sections": [], "keep_tables": [], "gap_queries": [{"q": "missing", "scope": "medical"}]}),
+        ])
+        synth_ek = _ScriptedLLM(["SHOULD_NOT_RUN"])
+        agent_ek = create_clinical_agent(llm=synth_ek, llm_tool_free=synth_ek, llm_planner=planner_ek, tools=[], hybrid_retriever=rec_empty)
+        out_ek = agent_ek.invoke(create_initial_state("missing", "sys"))
+        assert out_ek["messages"][-1].content == CANONICAL_ABSTENTION
+        assert len(synth_ek.calls) == 0
+
+        # 4. Valid empty-keep Selector with NO gap_queries abstains immediately without dumping Stage 1 noise.
+        rec_no_gap = _FakePoolRetriever([_sample_pool()])
+        planner_ng = _ScriptedLLM([
+            json.dumps({"intent": "general", "facets": ["f"], "queries": [{"q": "q1", "scope": "medical"}]}),
+            json.dumps({"keep_sections": [], "keep_tables": [], "gap_queries": []}),
+        ])
+        synth_ng = _ScriptedLLM(["SHOULD_NOT_RUN"])
+        agent_ng = create_clinical_agent(llm=synth_ng, llm_tool_free=synth_ng, llm_planner=planner_ng, tools=[], hybrid_retriever=rec_no_gap)
+        out_ng = agent_ng.invoke(create_initial_state("kubernetes hpa yaml", "sys"))
+        assert out_ng["messages"][-1].content == CANONICAL_ABSTENTION
+        assert len(synth_ng.calls) == 0
+
+    def test_hybrid_fast_path_threshold_and_stage0_closings(self, monkeypatch):
+        import clinref.data.tools as tools_mod
+        from clinref.core.router import small_talk
+        from clinref.core.quantities import extract_quantities
+        from clinref.data.html_parser import html_to_markdown
+
+        monkeypatch.setattr(tools_mod, "_db", object())
+
+        # Hybrid fast-path triggers on high cosine (>=0.86) even with >2 facets and multi_token match.
+        pool_hi = _sample_pool(match_type="multi_token", max_sim=0.88)
+        planner_hi = _ScriptedLLM([
+            json.dumps({"intent": "dosing", "facets": ["a", "b", "c", "d"], "queries": [{"q": "vancomycin dosing", "scope": "drug"}]}),
+        ])
+        synth_hi = _ScriptedLLM(["**Ok.**"])
+        agent_hi = create_clinical_agent(llm=synth_hi, llm_tool_free=synth_hi, llm_planner=planner_hi, tools=[], hybrid_retriever=_FakePoolRetriever([pool_hi]))
+        out_hi = agent_hi.invoke(create_initial_state("vancomycin", "sys"))
+        assert out_hi["telemetry"]["fast_path_skipped_selector"] is True
+        assert len(planner_hi.calls) == 1
+
+        # Hybrid fast-path does NOT trigger below 0.86.
+        pool_lo = _sample_pool(match_type="multi_token", max_sim=0.85)
+        planner_lo = _ScriptedLLM([
+            json.dumps({"intent": "dosing", "facets": ["a", "b", "c"], "queries": [{"q": "amiodarone dose", "scope": "drug"}]}),
+            json.dumps({"keep_sections": ["S1"], "keep_tables": [], "gap_queries": []}),
+        ])
+        synth_lo = _ScriptedLLM(["**Ok.**"])
+        agent_lo = create_clinical_agent(llm=synth_lo, llm_tool_free=synth_lo, llm_planner=planner_lo, tools=[], hybrid_retriever=_FakePoolRetriever([pool_lo]))
+        out_lo = agent_lo.invoke(create_initial_state("amiodarone", "sys"))
+        assert out_lo["telemetry"]["fast_path_skipped_selector"] is False
+        assert len(planner_lo.calls) == 2
+
+        # Stage 0 closings without swallowing clinical prefixes.
+        assert small_talk("Thanks for your help!") is True
+        assert small_talk("Appreciate it, bye") is True
+        assert small_talk("Good morning, acute pericarditis rx?") is False
+        assert small_talk("HIT workup") is False
+
+        # SDI lookup table stripping (prevents 148929 PREVENT zip dump) & bolded-unit / wks quantity normalization.
+        stripped = html_to_markdown('<p>Formula</p><table><tr><td id="sdi1">00501 00544 01005</td></tr></table>')
+        assert "00501" not in stripped and "Formula" in stripped
+        assert "5.1 mg/kg/day" in extract_quantities("max 5.1 mg/kg/**day**")
+        assert "20 weeks" in extract_quantities("pregnant 20 wks")
+
+        # Adjacent bold tag merging (Lexidrug seams like Clonidine 9285 "0.</b>\n<b>025 mg").
+        merged = html_to_markdown(
+            "<p><b>Vasomotor (0.</b>\n  <b>025 mg tablet [</b>\n  <b>Canadian product])</b></p>"
+            "<p><b>Oral</b>\n  <b>:</b> Immediate</p>"
+            "<p><b>dose is 20</b>\n  <b>mg every</b></p>"
+        )
+        assert "0.025 mg tablet [Canadian product]" in merged
+        assert "**Oral:** Immediate" in merged
+        assert "**dose is 20 mg every**" in merged
+        assert "0.025 mg" in extract_quantities(merged)
 
 
 class TestZeroRebuildUtdassetHints:
@@ -611,3 +767,101 @@ class TestZeroRebuildUtdassetHints:
             tools_mod=_FakeTools,
         )
         assert not any(s.topic_id == "13496" for s in pool_no_calc.sections)
+
+    def test_round_robin_strict_cap_strict_table_cap_and_lexical_backfill_parity(self):
+        from clinref.embeddings.hybrid import KIND_SECTION, VectorHit, _round_robin_sections, fanout_lexical_only
+
+        # 1. allow_deferred_backfill=False enforces max_per_topic=1 strictly.
+        hits = [
+            ("q", VectorHit(id=f"100#H{i}", score=0.9 - i * 0.01, topic_id="100", section_id=f"H{i}", kind=KIND_SECTION))
+            for i in range(1, 5)
+        ]
+        strict_picked = _round_robin_sections([], [hits], max_total=4, max_per_topic=1, allow_deferred_backfill=False)
+        assert len(strict_picked) == 1
+
+        # 2. fanout_lexical_only filters handouts/drugs, caps backfill at raw_lex[:3] / len(q_secs) >= 6,
+        # honors want_tables=False even on ddx, and enforces strict_table_cap.
+        class _FakeTools:
+            @staticmethod
+            def infer_topic_type(title: str) -> str:
+                return "drug" if "drug information" in title.lower() else "medical"
+
+            class _Resp:
+                def __init__(self, tid, title, md, inline=None):
+                    self.topicId = tid
+                    self.topicTitle = title
+                    self.sectionTitles = {f"H{i}": f"S{i}" for i in range(1, 5)}
+                    self.markdown = md
+                    self._inline_table_ids = inline or {}
+                    self._related_topics = []
+                    self._related_calc_ids = []
+
+                def model_dump(self):
+                    return {"topicId": self.topicId, "topicTitle": self.topicTitle, "sectionTitles": self.sectionTitles, "markdown": self.markdown}
+
+                def model_dump_json(self):
+                    return json.dumps(self.model_dump())
+
+            class _Tool:
+                def __init__(self, fn):
+                    self.fn = fn
+
+                def invoke(self, args):
+                    return self.fn(**args)
+
+            get_topic_sections_text = _Tool(lambda topic_id, section_ids: _FakeTools._Resp(
+                topic_id,
+                f"Topic {topic_id}",
+                "\n\n".join(f"=== Section: {sid} ===\nBody {sid}" for sid in section_ids),
+                inline={"H1": ["2", "3", "4"]},
+            ))
+            get_graphic_content = _Tool(lambda graphic_id: _FakeTools._Resp(graphic_id, f"Table {graphic_id}", "| a | b |"))
+            get_topic_overview = _Tool(lambda topic_id: _FakeTools._Resp(topic_id, f"Topic {topic_id}", "x"))
+
+        class _FakeDb:
+            def search_topics_detailed(self, query: str, limit: int = 25):
+                return {
+                    "match_type": "multi_token",
+                    "results": [
+                        {"id": "D1", "title": "Aspirin: Drug information"},
+                        {"id": "M1", "title": "Medical 1"},
+                        {"id": "M2", "title": "Medical 2"},
+                        {"id": "M3", "title": "Medical 3"},
+                    ],
+                    "matched_sections": [
+                        {"topicId": "P1", "sectionId": "H1", "topicTitle": "Handout", "heading": "H", "topicSubtype": "medical_patient"},
+                        {"topicId": "D2", "sectionId": "H1", "topicTitle": "Drug", "heading": "H", "topicSubtype": "drug_general"},
+                    ],
+                    "matched_tables": [{"graphicId": "1", "title": "T1", "parentTopicId": "M1"}],
+                }
+
+            def get_topic_outline(self, tid: str) -> str:
+                return f'<a href="javascript:appAction({{&quot;section&quot;:&quot;H1&quot;}})">One</a><a href="javascript:appAction({{&quot;section&quot;:&quot;H2&quot;}})">Two</a>'
+
+        pool = fanout_lexical_only(
+            [{"q": "q", "scope": "medical", "want_tables": True}],
+            _FakeDb(),
+            intent="ddx",
+            max_candidate_sections=4,
+            max_candidate_tables=2,
+            max_sections_per_topic=1,
+            allow_deferred_backfill=False,
+            strict_table_cap=True,
+            tools_mod=_FakeTools,
+        )
+        tids = {s.topic_id for s in pool.sections}
+        assert "D1" not in tids and "D2" not in tids and "P1" not in tids and "M3" not in tids
+        assert len(pool.tables) == 2
+
+        no_tbl = fanout_lexical_only(
+            [{"q": "q", "scope": "medical", "want_tables": False}],
+            _FakeDb(),
+            intent="ddx",
+            max_candidate_sections=4,
+            max_candidate_tables=2,
+            max_sections_per_topic=1,
+            allow_deferred_backfill=False,
+            strict_table_cap=True,
+            tools_mod=_FakeTools,
+        )
+        assert no_tbl.tables == []

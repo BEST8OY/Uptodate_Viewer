@@ -202,7 +202,9 @@ class SemanticRetrievalService(
         maxCandidateSections: Int = 36,
         maxCandidateTables: Int = 16,
         maxSectionsPerTopic: Int = if (queries.size > 1) 2 else 3,
-        excerptChars: Int = 560
+        excerptChars: Int = 560,
+        allowDeferredBackfill: Boolean = true,
+        strictTableCap: Boolean = false
     ): PlannedCandidatePool {
         val mark = TimeSource.Monotonic.markNow()
         val dedupedQueries = normalizeQueries(queries)
@@ -231,7 +233,9 @@ class SemanticRetrievalService(
                     maxCandidateSections = maxCandidateSections,
                     maxCandidateTables = maxCandidateTables,
                     maxSectionsPerTopic = maxSectionsPerTopic,
-                    excerptChars = excerptChars
+                    excerptChars = excerptChars,
+                    allowDeferredBackfill = allowDeferredBackfill,
+                    strictTableCap = strictTableCap
                 )
             qVecs.add(qVec)
             val qTopic = if (qVec.size > topicDim) VectorMath.truncateMrl(qVec, topicDim) else qVec
@@ -269,7 +273,7 @@ class SemanticRetrievalService(
             } else {
                 emptyList()
             }
-            val wantTables = pq.wantTables || intent.equals("ddx", ignoreCase = true)
+            val wantTables = pq.wantTables
             val semTables = if (wantTables) {
                 embeddingDao.searchTables(qVec, limit = 12, subtypeFilter = subtypeFilter)
             } else {
@@ -411,14 +415,18 @@ class SemanticRetrievalService(
             priorityHits = calcCands,
             perQueryHits = perQSec,
             maxTotal = maxCandidateSections,
-            maxPerTopic = maxSectionsPerTopic
+            maxPerTopic = maxSectionsPerTopic,
+            allowDeferredBackfill = allowDeferredBackfill
         )
         val chosenTbls = HybridSearchRanker.roundRobinTables(
             priorityM1 = m1Candidates,
             perQueryTables = perQTbl,
             maxTotal = maxCandidateTables
         )
-        val wantInlineTables = dedupedQueries.any { it.wantTables } || intent.equals("ddx", ignoreCase = true)
+        val wantTablesByQuery = HashMap<String, Boolean>(dedupedQueries.size).apply {
+            dedupedQueries.forEach { pq -> this[pq.q] = (this[pq.q] == true) || pq.wantTables }
+        }
+        val wantInlineTables = dedupedQueries.any { it.wantTables }
         val allowDrugs = dedupedQueries.any { it.scope != QueryScope.MEDICAL }
         val materialized = materializeCandidates(
             chosenSecs = chosenSecs,
@@ -428,8 +436,10 @@ class SemanticRetrievalService(
             m1ParentByGid = m1TableMeta.mapValues { it.value.parentTopicId },
             excerptChars = excerptChars,
             wantInlineTables = wantInlineTables,
+            wantTablesByQuery = wantTablesByQuery,
             allowDrugs = allowDrugs,
-            needCalculator = needCalculator
+            needCalculator = needCalculator,
+            maxTotalTables = if (strictTableCap) maxCandidateTables else null
         )
         return PlannedCandidatePool(
             sections = materialized.sections,
@@ -531,7 +541,9 @@ class SemanticRetrievalService(
             maxCandidateSections: Int = 36,
             maxCandidateTables: Int = 16,
             maxSectionsPerTopic: Int = if (queries.size > 1) 2 else 3,
-            excerptChars: Int = 560
+            excerptChars: Int = 560,
+            allowDeferredBackfill: Boolean = true,
+            strictTableCap: Boolean = false
         ): PlannedCandidatePool {
             val mark = TimeSource.Monotonic.markNow()
             val deduped = normalizeQueries(queries)
@@ -553,6 +565,7 @@ class SemanticRetrievalService(
                 val seenS = HashSet<Pair<String, String>>()
                 for (ms in resp.matchedSections.take(12)) {
                     if (ms.topicId.isBlank() || ms.sectionId.isBlank()) continue
+                    if (ms.topicSubtype.isNotBlank() && !HybridSearchRanker.isSubtypeAllowed(ms.topicSubtype, pq.scope)) continue
                     if (!seenS.add(ms.topicId to ms.sectionId)) continue
                     qSecs.add(
                         pq.q to VectorHit(
@@ -561,7 +574,7 @@ class SemanticRetrievalService(
                             kind = EmbeddingDao.KIND_SECTION,
                             topicId = ms.topicId,
                             sectionId = ms.sectionId,
-                            subtype = "",
+                            subtype = ms.topicSubtype,
                             title = ms.topicTitle,
                             heading = ms.heading
                         )
@@ -619,7 +632,7 @@ class SemanticRetrievalService(
                     }
                 }
                 val qTbls = ArrayList<Triple<String, VectorHit, Boolean>>()
-                if (pq.wantTables || intent.equals("ddx", ignoreCase = true)) {
+                if (pq.wantTables) {
                     for (mt in resp.matchedTables.take(8)) {
                         if (mt.graphicId.isBlank()) continue
                         m1ParentByGid.putIfAbsent(mt.graphicId, mt.parentTopicId.orEmpty())
@@ -646,9 +659,18 @@ class SemanticRetrievalService(
                 perQTel.add(PlannedQueryTelemetry(pq.q, pq.scope, resp.matchType.orEmpty(), 0f))
             }
 
-            val chosenSecs = HybridSearchRanker.roundRobinSections(calcCands, perQSec, maxCandidateSections, maxSectionsPerTopic)
+            val chosenSecs = HybridSearchRanker.roundRobinSections(
+                priorityHits = calcCands,
+                perQueryHits = perQSec,
+                maxTotal = maxCandidateSections,
+                maxPerTopic = maxSectionsPerTopic,
+                allowDeferredBackfill = allowDeferredBackfill
+            )
             val chosenTbls = HybridSearchRanker.roundRobinTables(emptyList(), perQTbl, maxCandidateTables)
-            val wantInlineTables = deduped.any { it.wantTables } || intent.equals("ddx", ignoreCase = true)
+            val wantTablesByQuery = HashMap<String, Boolean>(deduped.size).apply {
+                deduped.forEach { pq -> this[pq.q] = (this[pq.q] == true) || pq.wantTables }
+            }
+            val wantInlineTables = deduped.any { it.wantTables }
             val allowDrugs = deduped.any { it.scope != QueryScope.MEDICAL }
             val materialized = materializeCandidates(
                 chosenSecs = chosenSecs,
@@ -658,8 +680,10 @@ class SemanticRetrievalService(
                 m1ParentByGid = m1ParentByGid,
                 excerptChars = excerptChars,
                 wantInlineTables = wantInlineTables,
+                wantTablesByQuery = wantTablesByQuery,
                 allowDrugs = allowDrugs,
-                needCalculator = needCalculator
+                needCalculator = needCalculator,
+                maxTotalTables = if (strictTableCap) maxCandidateTables else null
             )
             return PlannedCandidatePool(
                 sections = materialized.sections,
@@ -682,10 +706,12 @@ class SemanticRetrievalService(
             m1ParentByGid: Map<String, String>,
             excerptChars: Int,
             wantInlineTables: Boolean = true,
+            wantTablesByQuery: Map<String, Boolean>? = null,
             allowDrugs: Boolean = true,
             needCalculator: Boolean = false,
             maxInlineTables: Int = 4,
-            maxLinkedCalcs: Int = 2
+            maxLinkedCalcs: Int = 2,
+            maxTotalTables: Int? = null
         ): MaterializeResult {
             val sidsByTopic = LinkedHashMap<String, MutableList<String>>()
             for ((_, hit) in chosenSecs) {
@@ -780,7 +806,7 @@ class SemanticRetrievalService(
                         ok = true
                     )
                 )
-                if (wantInlineTables) {
+                if (wantInlineTables && wantTablesByQuery?.get(qOrigin) != false) {
                     for (gid in payload.inlineTableIdsBySection[sid].orEmpty()) {
                         inlineTblCiters.getOrPut(gid) { HashSet() }.add(hit.topicId)
                         val prev = inlineTblCite[gid]
@@ -861,7 +887,7 @@ class SemanticRetrievalService(
                     .filter { it.key !in seenGids }
                     .sortedWith(compareByDescending<Map.Entry<String, Triple<Float, String, String>>> { it.value.first }.thenBy { it.key })
                 for ((gid, meta) in missing) {
-                    if (inlineTablesAdded >= maxInlineTables) break
+                    if (inlineTablesAdded >= maxInlineTables || (maxTotalTables != null && outTbls.size >= maxTotalTables)) break
                     val resp = tools.getGraphicContent(gid)
                     if (!resp.error.isNullOrBlank() || resp.markdown.isBlank()) continue
                     seenGids.add(gid)

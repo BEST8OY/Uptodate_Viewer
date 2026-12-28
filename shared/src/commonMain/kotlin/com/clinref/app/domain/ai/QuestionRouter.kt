@@ -32,9 +32,13 @@ object QuestionRouter {
         "hi there", "hello there", "hey there",
         // How are you
         "how are you", "how are you doing", "hi how are you", "hello how are you",
-        // Thanks
+        // Thanks and closings
         "thanks", "thank you", "thanks a lot", "thanks so much", "many thanks",
         "thank you so much", "thank you very much",
+        "thanks for your help", "thank you for your help",
+        "thanks for the help", "thank you for the help",
+        "appreciate it", "appreciate it bye", "bye", "goodbye",
+        "see you", "see you later", "have a good day", "have a nice day",
         // Capability and help
         "who are you", "what can you do", "what do you do", "what are your capabilities",
         "help", "help me"

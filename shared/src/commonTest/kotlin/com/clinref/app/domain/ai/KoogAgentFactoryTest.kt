@@ -4,6 +4,7 @@ import ai.koog.prompt.executor.clients.google.GoogleParams
 import ai.koog.prompt.executor.clients.google.models.GoogleThinkingLevel
 import ai.koog.prompt.executor.clients.openai.OpenAIChatParams
 import ai.koog.prompt.executor.clients.openai.base.models.ReasoningEffort
+import com.clinref.app.domain.ai.providers.NvidiaProvider
 import com.clinref.app.fakes.FakeSecurePreferences
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonObject
@@ -61,7 +62,7 @@ class KoogAgentFactoryTest {
             assertEquals("MEDIUM", medium.additionalProperties?.get("thinkingConfig")?.jsonObject?.get("thinkingLevel")?.jsonPrimitive?.content)
 
             val low = factory.resolvePlannerRuntime(baseGoogle.copy(plannerThinkingLevel = "low"))!!.third as GoogleParams
-            assertEquals(2048, low.maxTokens)
+            assertEquals(16384, low.maxTokens)
             assertEquals(GoogleThinkingLevel.LOW, low.thinkingConfig?.thinkingLevel)
 
             val openai = factory.resolvePlannerRuntime(
@@ -75,8 +76,34 @@ class KoogAgentFactoryTest {
             assertNotNull(openai.reasoningEffort)
             assertEquals(ReasoningEffort.MEDIUM, openai.reasoningEffort)
             assertEquals(8192, openai.maxTokens)
+
+            prefs.saveApiKey(AiProvider.NVIDIA, "fake-nvidia-key")
+            val nvidia = factory.resolvePlannerRuntime(
+                AiConfiguration(
+                    provider = AiProvider.NVIDIA,
+                    model = NvidiaProvider.DEFAULT_MODEL,
+                    providerSettings = ProviderSettings.Nvidia(maxTokens = 16384)
+                )
+            )!!.third as OpenAIChatParams
+            assertEquals(16384, nvidia.maxTokens)
+            assertNull(nvidia.temperature)
+            assertNull(nvidia.store)
         } finally {
             factory.clearExecutors()
         }
+    }
+
+    @Test
+    fun nvidiaBlankApiKeyReturnsNullRuntimeAndFailsConnectionTest() = runTest {
+        val prefs = FakeSecurePreferences()
+        val factory = KoogAgentFactory(prefs)
+        val config = AiConfiguration(
+            provider = AiProvider.NVIDIA,
+            model = NvidiaProvider.DEFAULT_MODEL,
+            providerSettings = ProviderSettings.Nvidia()
+        )
+
+        assertNull(factory.resolveRuntime(config))
+        assertTrue(factory.testConnection(config, apiKeyOverride = "   ").isFailure)
     }
 }

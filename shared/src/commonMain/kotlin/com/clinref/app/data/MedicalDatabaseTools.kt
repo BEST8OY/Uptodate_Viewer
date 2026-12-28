@@ -10,10 +10,8 @@ internal const val MAX_SECTIONS_PER_CALL = 20
 private const val MAX_PARENT_LEAD_IN_CHARS = 2000
 private const val MIN_PARENT_LEAD_IN_PROSE_CHARS = 20
 
-// SearchTopics result budgets: OFF-mode default (12), post-rerank Stage-1 budget (8), wider rerank pool (25), and refine caps.
+// SearchTopics result budgets: OFF-mode default (12) and refine caps.
 internal const val DEFAULT_SEARCH_RESULTS = 12
-internal const val RERANK_SEARCH_RESULTS = 8
-internal const val RERANK_SEARCH_POOL_SIZE = 25
 private const val MAX_REFINE_SUGGESTIONS = 20
 private const val MAX_PROACTIVE_REFINE_SUGGESTIONS = 8
 
@@ -96,6 +94,7 @@ class MedicalDatabaseTools(
         private val P_REGEX = Regex("</?p\\b[^>]*>", RegexOption.IGNORE_CASE)
         private val BR_REGEX = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
         private val DIV_REGEX = Regex("</?div\\b[^>]*>", RegexOption.IGNORE_CASE)
+        private val ADJACENT_BOLD_REGEX = Regex("</(?:strong|b)>\\s*<(?:strong|b)\\b[^>]*>", RegexOption.IGNORE_CASE)
         private val STRONG_B_REGEX = Regex("</?(?:strong|b)\\b[^>]*>", RegexOption.IGNORE_CASE)
         private val EM_I_REGEX = Regex("</?(?:em|i)\\b[^>]*>", RegexOption.IGNORE_CASE)
 
@@ -881,6 +880,23 @@ class MedicalDatabaseTools(
         s = s.replace(BR_REGEX, "\n")
         s = s.replace(DIV_REGEX, "\n")
 
+        s = ADJACENT_BOLD_REGEX.replace(s) { match ->
+            val raw = match.value
+            val wsStart = raw.indexOf('>') + 1
+            val wsEnd = raw.lastIndexOf('<')
+            if (wsStart >= wsEnd) {
+                ""
+            } else {
+                val prev = s.getOrNull(match.range.first - 1)
+                val next = s.getOrNull(match.range.last + 1)
+                when {
+                    prev == null || next == null -> ""
+                    prev.isWhitespace() || next.isWhitespace() -> ""
+                    prev in "([/" || (prev == '.' && next.isDigit()) || next in ":,;.)]%" -> ""
+                    else -> " "
+                }
+            }
+        }
         s = s.replace(STRONG_B_REGEX, "**")
         s = s.replace(EM_I_REGEX, "*")
 

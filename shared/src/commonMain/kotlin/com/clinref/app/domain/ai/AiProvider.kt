@@ -6,5 +6,6 @@ enum class AiProvider(val displayName: String) {
     GOOGLE("Google"),
     MISTRAL("Mistral AI"),
     OPENROUTER("OpenRouter"),
+    NVIDIA("NVIDIA"),
     OLLAMA("Ollama (Local)")
 }

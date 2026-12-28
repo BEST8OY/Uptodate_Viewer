@@ -1563,43 +1563,38 @@ class TestSystemPromptArchitecture:
         assert "Section: Indications" not in summary
         assert "(Content included in section [H8] above)" not in summary
 
-    def test_evidence_summary_orders_sections_and_graphics_by_relevance_score(self):
-        sec_low = FetchedSection(
+    def test_evidence_summary_preserves_insertion_order_for_sections_and_graphics(self):
+        sec_first = FetchedSection(
             topic_id="1",
-            section_id="S_LOW",
+            section_id="S_FIRST",
             topic_title="Cardiology",
             section_title="General Background",
             content_snippet="Background epidemiology information.",
             relevance_score=1.2,
         )
-        sec_high = FetchedSection(
+        sec_second = FetchedSection(
             topic_id="1",
-            section_id="S_HIGH",
+            section_id="S_SECOND",
             topic_title="Cardiology",
             section_title="Dosing and Administration",
             content_snippet="Primary first-line dosing is 5 mg daily.",
             relevance_score=2.9,
         )
-        gfx_low = FetchedGraphic(
-            graphic_id="G_LOW",
-            title="Secondary monitoring table",
-            markdown="| Param | Value |\n| --- | --- |\n| Lab | Normal |",
-            relevance_score=1.5,
-        )
-        gfx_high = FetchedGraphic(
-            graphic_id="G_HIGH",
+        gfx_first = FetchedGraphic(
+            graphic_id="G_FIRST",
             title="Primary Dosing Table",
             markdown="| Drug | Dose |\n| --- | --- |\n| DrugA | 100 mg |",
+            relevance_score=1.5,
+        )
+        gfx_second = FetchedGraphic(
+            graphic_id="G_SECOND",
+            title="Secondary monitoring table",
+            markdown="| Param | Value |\n| --- | --- |\n| Lab | Normal |",
             relevance_score=2.8,
         )
-        summary = evidence_summary_from([sec_low, sec_high], [gfx_low, gfx_high])
-        pos_high_sec = summary.index("Dosing and Administration")
-        pos_low_sec = summary.index("General Background")
-        assert pos_high_sec < pos_low_sec
-
-        pos_high_gfx = summary.index("Primary Dosing Table")
-        pos_low_gfx = summary.index("Secondary monitoring table")
-        assert pos_high_gfx < pos_low_gfx
+        summary = evidence_summary_from([sec_first, sec_second], [gfx_first, gfx_second])
+        assert summary.index("General Background") < summary.index("Dosing and Administration")
+        assert summary.index("Primary Dosing Table") < summary.index("Secondary monitoring table")
 
     def test_evidence_summary_strips_redundant_graphic_table_header(self):
         gfx = FetchedGraphic(
@@ -1635,115 +1630,45 @@ class TestSystemPromptArchitecture:
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# Prompt conformance evaluation (eval_prompt.py) — deterministic scoring
+# Live evaluator (evals/live.py) — deterministic helpers & guards
 # ═══════════════════════════════════════════════════════════════════════
 
 
-class TestPromptEvaluation:
-    """The scorer that turns 'is the prompt good?' into measured checks."""
+class TestLiveEvaluation:
+    """Verify the standalone live evaluator's suite, format checks, and call-budget cap."""
 
-    def _case(self, case_id: str) -> dict:
-        import clinref.evals.prompt as eval_prompt
+    def test_suite_is_well_formed_and_unique(self):
+        from clinref.evals.live import build_suite
 
-        return next(c for c in eval_prompt.load_cases() if c["id"] == case_id)
-
-    def test_case_file_is_well_formed(self):
-        import clinref.evals.prompt as eval_prompt
-
-        cases = eval_prompt.load_cases()
-        assert len(cases) >= 8
-        ids = [c["id"] for c in cases]
+        suite = build_suite()
+        ids = [x["id"] for x in suite]
+        assert len(suite) >= 20
         assert len(ids) == len(set(ids)), "case ids must be unique"
-        for case in cases:
-            assert case["question"]
-            assert "shapes" not in case, "structure is no longer scored against a taxonomy"
+        assert any(x["kind"] == "conversation" for x in suite)
 
-    def test_compliant_dose_answer_scores_clean(self):
-        import clinref.evals.prompt as eval_prompt
+    def test_bluf_and_empty_header_checks(self):
+        from clinref.evals.live import has_empty_header, is_bluf
 
-        answer = (
-            "**Start apixaban 5 mg twice daily.**\n"
-            "**First-Line Regimen & Dosing**\n- 5 mg twice daily.\n"
-            "**Organ Function & Adjustments**\n- CrCl 15 to 29 mL/min: 2.5 mg twice daily.\n"
-            "**Contraindications & Critical Warnings**\n- Active bleeding."
-        )
-        row = eval_prompt.score_turn(self._case("apixaban-af-dosing"), answer, True, 2)
-        assert all(row["checks"].values()), row
-        assert "First-Line Regimen & Dosing" in row["headers"]
+        assert is_bluf("**Management of the common cold in adults:**\n- Analgesics.") is False
+        assert is_bluf("**Start symptomatic therapy; antibiotics are not indicated.**\n- Analgesics.") is True
+        assert is_bluf("**Clinical conclusion:** start symptomatic therapy.") is True
+        assert has_empty_header("### Duration\n- Not specified in retrieved UpToDate sections.") is True
+        assert has_empty_header("### Duration\n- Treat for 5 days.") is False
 
-    def test_fabricated_dosing_table_is_caught_by_grounding(self):
-        """The regression that motivated the audit: numbers the validator could not trace."""
-        import clinref.evals.prompt as eval_prompt
+    def test_budgeted_llm_enforces_hard_call_cap(self):
+        from types import SimpleNamespace
+        from clinref.evals.live import BudgetExhausted, BudgetedLLM
 
-        answer = (
-            "**Use symptomatic therapy.**\n"
-            "**First-Line Regimen & Dosing**\n- Dextromethorphan 60 mg every 4 to 6 hours.\n"
-            "- Oxymetazoline 0.03% nasal spray."
-        )
-        row = eval_prompt.score_turn(self._case("cold-adult-management"), answer, False, 2)
-        assert row["checks"]["grounded"] is False
+        class _FakeLLM:
+            def invoke(self, messages, config=None, **kwargs):
+                return SimpleNamespace(usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
 
-    def test_retrieved_doses_are_acceptable_on_a_management_question(self):
-        """Fetching the drug topics is the better answer, not a violation."""
-        import clinref.evals.prompt as eval_prompt
-
-        answer = (
-            "**Symptomatic therapy may be used.**\n"
-            "**Dosing**\n- Acetaminophen 325 to 650 mg every 4 to 6 hours."
-        )
-        row = eval_prompt.score_turn(self._case("cold-adult-management"), answer, True, 3)
-        assert row["checks"]["grounded"] is True
-        assert row["checks"]["bluf"] is True
-
-    def test_unanswerable_question_accepts_withheld_or_declared_unknown(self):
-        import clinref.evals.prompt as eval_prompt
-
-        case = self._case("unfindable-drug")
-
-        withheld = "Clinical Response Verification Blocked: no evidence retrieved"
-        assert all(eval_prompt.score_turn(case, withheld, False, 0)["checks"].values())
-
-        declared = "**Zilofemide is not referenced in the retrieved sections; no dosing information is available.**"
-        assert all(eval_prompt.score_turn(case, declared, True, 3)["checks"].values())
-
-        drafted = "**Start zilofemide 10 mg daily.**\n**First-Line Regimen & Dosing**\n- 10 mg daily."
-        row = eval_prompt.score_turn(case, drafted, True, 1)
-        assert row["checks"]["no_doses"] is False
-        assert row["checks"]["declared_unknown"] is False
-
-    def test_withheld_turn_on_answerable_case_fails_format(self):
-        import clinref.evals.prompt as eval_prompt
-
-        withheld = "Clinical Response Verification Blocked: boom"
-        row = eval_prompt.score_turn(self._case("apixaban-af-dosing"), withheld, False, 1)
-        assert row["checks"]["bluf"] is False
-
-    def test_bold_title_is_not_a_bluf(self):
-        """A heading in the bottom-line slot tells the reader nothing."""
-        import clinref.evals.prompt as eval_prompt
-
-        titled = "**Management of the common cold in adults:**\n- Analgesics for pain."
-        assert eval_prompt._is_bluf(titled) is False
-
-        real = "**Start symptomatic therapy; antibiotics are not indicated.**\n- Analgesics."
-        assert eval_prompt._is_bluf(real) is True
-
-        labelled = "**Clinical conclusion:** start symptomatic therapy.\n- Analgesics."
-        assert eval_prompt._is_bluf(labelled) is True
-
-    def test_preamble_and_missing_bluf_are_flagged(self):
-        import clinref.evals.prompt as eval_prompt
-
-        answer = "Based on the retrieved evidence, **start symptomatic therapy.**\n**Preferred**\n- Analgesics."
-        row = eval_prompt.score_turn(self._case("cold-adult-management"), answer, True, 1)
-        assert row["checks"]["bluf"] is False
-        assert row["checks"]["no_preamble"] is False
-
-    def test_header_extraction_is_informational_only(self):
-        import clinref.evals.prompt as eval_prompt
-
-        answer = "**Clinical conclusion:** start here.\n### **Common Etiologies**\n- malignancy\n## **Cautions**\n- none"
-        assert eval_prompt.extract_headers(answer) == ["Clinical conclusion", "Common Etiologies", "Cautions"]
+        llm = BudgetedLLM(_FakeLLM(), max_calls=2)
+        llm.invoke([])
+        llm.invoke([])
+        with pytest.raises(BudgetExhausted):
+            llm.invoke([])
+        assert llm.total_calls == 2
 
 
 class TestWhatsNewInjection:

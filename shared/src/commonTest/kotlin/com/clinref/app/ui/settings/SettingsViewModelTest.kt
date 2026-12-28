@@ -7,6 +7,7 @@ import com.clinref.app.domain.ai.ReliabilityManager
 import com.clinref.app.domain.ai.providers.AnthropicProvider
 import com.clinref.app.domain.ai.providers.GoogleProvider
 import com.clinref.app.domain.ai.providers.MistralAIProvider
+import com.clinref.app.domain.ai.providers.NvidiaProvider
 import com.clinref.app.domain.ai.providers.OllamaProvider
 import com.clinref.app.domain.ai.providers.OpenAIProvider
 import com.clinref.app.domain.ai.providers.OpenRouterProvider
@@ -140,6 +141,7 @@ class SettingsViewModelTest {
         val openAi = OpenAIProvider(mockk(relaxed = true))
         val anthropic = AnthropicProvider(mockk(relaxed = true))
         val mistral = MistralAIProvider(mockk(relaxed = true))
+        val nvidia = NvidiaProvider(mockk(relaxed = true))
         val ollama = OllamaProvider(mockk(relaxed = true))
 
         val googleModel = google.resolveModel(AiConfiguration(provider = AiProvider.GOOGLE, model = "gemini-3.0-pro-custom"))
@@ -158,9 +160,62 @@ class SettingsViewModelTest {
         assertEquals("mistral-next-custom", mistralModel.id)
         assertEquals(ai.koog.prompt.llm.LLMProvider.MistralAI, mistralModel.provider)
 
+        val nvidiaDefaultModel = nvidia.resolveModel(
+            AiConfiguration(provider = AiProvider.NVIDIA, model = NvidiaProvider.DEFAULT_MODEL)
+        )
+        assertEquals(NvidiaProvider.DEFAULT_MODEL, nvidiaDefaultModel.id)
+        assertEquals("nvidia", nvidiaDefaultModel.provider.id)
+        assertTrue(nvidiaDefaultModel.capabilities?.contains(ai.koog.prompt.llm.LLMCapability.Tools) == true)
+        assertTrue(
+            nvidiaDefaultModel.capabilities?.contains(ai.koog.prompt.llm.LLMCapability.OpenAIEndpoint.Completions) == true
+        )
+        assertTrue(nvidiaDefaultModel.capabilities?.contains(ai.koog.prompt.llm.LLMCapability.Thinking) == true)
+
+        val nvidiaKimiModel = nvidia.resolveModel(
+            AiConfiguration(provider = AiProvider.NVIDIA, model = "moonshotai/kimi-k3.1-pro")
+        )
+        assertTrue(nvidiaKimiModel.capabilities?.contains(ai.koog.prompt.llm.LLMCapability.Thinking) == true)
+        assertEquals(1_048_576L, nvidiaKimiModel.contextLength)
+
+        val nvidiaQwenModel = nvidia.resolveModel(
+            AiConfiguration(provider = AiProvider.NVIDIA, model = "qwen/qwen4-35b-a3b")
+        )
+        assertTrue(nvidiaQwenModel.capabilities?.contains(ai.koog.prompt.llm.LLMCapability.Thinking) == true)
+        assertEquals(1_048_576L, nvidiaQwenModel.contextLength)
+
         val ollamaModel = ollama.resolveModel(AiConfiguration(provider = AiProvider.OLLAMA, model = "deepseek-coder:33b"))
         assertEquals("deepseek-coder:33b", ollamaModel.id)
         assertEquals(ai.koog.prompt.llm.LLMProvider.Ollama, ollamaModel.provider)
+    }
+
+    @Test
+    fun `switching to NVIDIA sets default model, settings, and preserves custom slug`() = runTest {
+        val securePreferences = FakeSecurePreferences(AiConfiguration(provider = AiProvider.OPENAI, model = "gpt-4o"))
+        coEvery { koogAgentFactory.getAvailableModels(AiProvider.NVIDIA, any()) } returns listOf(
+            NvidiaProvider.DEFAULT_MODEL,
+            "qwen/qwen4-35b-a3b"
+        )
+
+        val viewModel = SettingsViewModel(
+            securePreferences = securePreferences,
+            koogAgentFactory = koogAgentFactory,
+            reliabilityManager = reliabilityManager
+        )
+        advanceUntilIdle()
+
+        viewModel.updateProvider(AiProvider.NVIDIA)
+        advanceUntilIdle()
+
+        assertEquals(AiProvider.NVIDIA, viewModel.configuration.value.provider)
+        assertEquals(NvidiaProvider.DEFAULT_MODEL, viewModel.configuration.value.model)
+        assertEquals("", viewModel.configuration.value.baseUrl)
+        assertTrue(viewModel.configuration.value.providerSettings is com.clinref.app.domain.ai.ProviderSettings.Nvidia)
+
+        viewModel.updateModel("custom/nim-model")
+        viewModel.save()
+        advanceUntilIdle()
+
+        assertEquals("custom/nim-model", securePreferences.loadConfiguration().model)
     }
 
     @Test

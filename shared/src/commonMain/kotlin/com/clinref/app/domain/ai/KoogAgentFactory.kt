@@ -8,6 +8,7 @@ import com.clinref.app.domain.ai.providers.AiProviderFactory
 import com.clinref.app.domain.ai.providers.AnthropicProvider
 import com.clinref.app.domain.ai.providers.GoogleProvider
 import com.clinref.app.domain.ai.providers.MistralAIProvider
+import com.clinref.app.domain.ai.providers.NvidiaProvider
 import com.clinref.app.domain.ai.providers.OllamaProvider
 import com.clinref.app.domain.ai.providers.OpenAIProvider
 import com.clinref.app.domain.ai.providers.OpenRouterProvider
@@ -32,6 +33,7 @@ class KoogAgentFactory(
             AiProvider.MISTRAL to MistralAIProvider(httpClientFactory),
             AiProvider.ANTHROPIC to AnthropicProvider(httpClientFactory),
             AiProvider.OPENROUTER to OpenRouterProvider(httpClientFactory),
+            AiProvider.NVIDIA to NvidiaProvider(httpClientFactory),
             AiProvider.OLLAMA to OllamaProvider(httpClientFactory)
         )
     }
@@ -69,9 +71,9 @@ class KoogAgentFactory(
             ?.trim()
             ?.lowercase()
             ?.takeIf { it == "low" || it == "medium" || it == "high" }
-        // Only cap output tokens at 2048 when explicitly running low thinking; higher/default
-        // thinking shares maxOutputTokens on Gemini and would truncate planner/selector JSON.
-        val plannerMaxTokens = if (level == "low") 2048 else maxOf(plannerConfig.maxTokens, 2048)
+        // Inherit the configured output limit (with a 2048 floor) because thinking tokens share
+        // maxOutputTokens on reasoning models and could otherwise truncate planner/selector JSON.
+        val plannerMaxTokens = maxOf(plannerConfig.maxTokens, 2048)
         val tunedSettings = when (val ps = plannerConfig.providerSettings) {
             is ProviderSettings.Google -> if (level != null) {
                 ps.copy(
@@ -91,7 +93,8 @@ class KoogAgentFactory(
             } else {
                 ps.copy(maxTokens = plannerMaxTokens)
             }
-            else -> ps.withCommonParams(maxTokens = 2048)
+            is ProviderSettings.Nvidia -> ps.copy(maxTokens = maxOf(ps.maxTokens, 2048))
+            else -> ps.withCommonParams(maxTokens = maxOf(ps.maxTokens, 2048))
         }
         return resolveRuntime(plannerConfig.copy(providerSettings = tunedSettings))
     }
