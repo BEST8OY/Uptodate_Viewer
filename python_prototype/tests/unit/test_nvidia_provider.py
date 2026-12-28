@@ -82,3 +82,24 @@ def test_create_llm_nvidia_overrides_and_reasoning_effort(monkeypatch):
         thinking_level="none",
     )
     assert llm_none.reasoning_effort is None
+
+
+def test_create_llm_omits_max_tokens_only_where_provider_defaults_are_safe():
+    openai_llm = create_llm("openai", api_key="sk-test")
+    assert openai_llm.max_tokens is None
+
+    mistral_llm = create_llm("mistral", api_key="mistral-test")
+    assert mistral_llm.max_tokens is None
+
+    google_llm = create_llm("google", api_key="google-test")
+    assert google_llm.max_output_tokens is None
+
+    ollama_llm = create_llm("ollama")
+    assert getattr(ollama_llm, "max_tokens", None) is None
+    assert getattr(ollama_llm, "num_predict", None) is None
+
+    anthropic_llm = create_llm("anthropic", api_key="ant-test")
+    assert anthropic_llm.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS_CLOUD
+
+    openrouter_llm = create_llm("openrouter", api_key="or-test")
+    assert openrouter_llm.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS_CLOUD

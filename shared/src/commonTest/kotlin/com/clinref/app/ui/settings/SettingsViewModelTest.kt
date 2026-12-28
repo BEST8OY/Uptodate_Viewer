@@ -274,7 +274,11 @@ class SettingsViewModelTest {
         viewModel.discard()
         advanceUntilIdle()
         assertEquals(false, viewModel.hasUnsavedChanges.value)
-        assertEquals(16384, viewModel.configuration.value.maxTokens)
+        assertEquals(null, viewModel.configuration.value.maxTokens)
+
+        viewModel.updateMaxTokens(null)
+        advanceUntilIdle()
+        assertEquals(false, viewModel.hasUnsavedChanges.value)
 
         viewModel.updateApiKey("key-2")
         advanceUntilIdle()

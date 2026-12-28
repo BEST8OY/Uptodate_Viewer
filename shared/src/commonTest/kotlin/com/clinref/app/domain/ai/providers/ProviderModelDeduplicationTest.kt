@@ -266,6 +266,17 @@ class ProviderModelDeduplicationTest {
             params.maxTokens!! > enabledThinking.budgetTokens
         )
         assertEquals(1024 + 4096, params.maxTokens)
+
+        // When user chooses Auto (null), Anthropic still supplies its required max_tokens fallback.
+        val autoParams = provider.createParams(
+            config.copy(
+                providerSettings = com.clinref.app.domain.ai.ProviderSettings.Anthropic(
+                    maxTokens = null,
+                    enableThinking = false
+                )
+            )
+        ) as AnthropicParams
+        assertEquals(com.clinref.app.domain.ai.ProviderSettings.DEFAULT_MAX_TOKENS, autoParams.maxTokens)
     }
 
     @Test

@@ -81,7 +81,7 @@ class AnthropicProvider(
         val settings = config.providerSettings as? ProviderSettings.Anthropic
         val isThinking = settings?.enableThinking == true
 
-        val requestedMax = settings?.maxTokens ?: config.maxTokens
+        val requestedMax = settings?.maxTokens ?: config.maxTokens ?: ProviderSettings.DEFAULT_MAX_TOKENS
         val (thinkingConfig, effectiveMaxTokens) = if (isThinking) {
             val budget = (settings.thinkingBudget ?: 2048).coerceAtLeast(1024)
             val effMax = maxOf(requestedMax, budget + 4096)

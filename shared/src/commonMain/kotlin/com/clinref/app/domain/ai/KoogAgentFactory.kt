@@ -71,9 +71,9 @@ class KoogAgentFactory(
             ?.trim()
             ?.lowercase()
             ?.takeIf { it == "low" || it == "medium" || it == "high" }
-        // Inherit the configured output limit (with a 2048 floor) because thinking tokens share
-        // maxOutputTokens on reasoning models and could otherwise truncate planner/selector JSON.
-        val plannerMaxTokens = maxOf(plannerConfig.maxTokens, 2048)
+        // Omit maxTokens when unset (Auto); when explicitly configured, apply a 2048 floor so
+        // thinking tokens sharing maxOutputTokens cannot truncate planner/selector JSON.
+        val plannerMaxTokens = plannerConfig.maxTokens?.let { maxOf(it, 2048) }
         val tunedSettings = when (val ps = plannerConfig.providerSettings) {
             is ProviderSettings.Google -> if (level != null) {
                 ps.copy(
@@ -93,7 +93,7 @@ class KoogAgentFactory(
             } else {
                 ps.copy(maxTokens = plannerMaxTokens)
             }
-            else -> ps.withCommonParams(maxTokens = plannerMaxTokens)
+            else -> ps.withMaxTokens(plannerMaxTokens)
         }
         return resolveRuntime(plannerConfig.copy(providerSettings = tunedSettings))
     }

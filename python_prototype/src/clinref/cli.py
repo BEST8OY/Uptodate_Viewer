@@ -29,10 +29,10 @@ from clinref.agent.planner import DEFAULT_MAX_EVIDENCE_CHARS
 from clinref.data.tools import init_tools
 
 # ---------------------------------------------------------------------------
-# Standardized Clinical Constants (Milestone 6 Parity)
-# ---------------------------------------------------------------------------
+# Default max_tokens only for providers that require it (Anthropic), pre-check credits
+# against worst-case output (OpenRouter), or apply small backend defaults (NVIDIA NIM).
 DEFAULT_MAX_OUTPUT_TOKENS_CLOUD = 16384
-DEFAULT_MAX_OUTPUT_TOKENS_OLLAMA = 4096
+_PROVIDERS_REQUIRING_MAX_TOKENS = frozenset({"anthropic", "openrouter", "nvidia"})
 
 
 def collect_patient_profile() -> Optional[dict]:
@@ -151,22 +151,21 @@ def create_llm(
     thinking_level: Optional[str] = None,
     timeout: Optional[float] = 180.0,
 ):
-    """Create a LangChain chat model with standardized clinical defaults.
+    """Create a LangChain chat model with provider-appropriate defaults.
 
-    Applies max_tokens=16384 (cloud) / 4096 (Ollama).
+    Omits max_tokens by default for OpenAI, Google, Mistral, and Ollama so each provider
+    uses its own model limit. Applies 16384 only for Anthropic, OpenRouter, and NVIDIA NIM.
     Sampling parameters are omitted to use provider defaults.
     """
-    if max_tokens is None:
-        max_tokens = DEFAULT_MAX_OUTPUT_TOKENS_OLLAMA if provider == "ollama" else DEFAULT_MAX_OUTPUT_TOKENS_CLOUD
+    if max_tokens is None and provider in _PROVIDERS_REQUIRING_MAX_TOKENS:
+        max_tokens = DEFAULT_MAX_OUTPUT_TOKENS_CLOUD
 
     if provider == "openai":
         from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
-            model=model or "gpt-4o",
-            api_key=api_key,
-            max_tokens=max_tokens,
-            timeout=timeout,
-        )
+        kwargs: dict = {"model": model or "gpt-4o", "api_key": api_key, "timeout": timeout}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        return ChatOpenAI(**kwargs)
     elif provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
         return ChatAnthropic(
@@ -177,42 +176,44 @@ def create_llm(
         )
     elif provider == "mistral":
         from langchain_mistralai import ChatMistralAI
-        return ChatMistralAI(
-            model=model or "mistral-large-latest",
-            api_key=api_key,
-            max_tokens=max_tokens,
-            timeout=timeout,
-        )
+        kwargs = {"model": model or "mistral-large-latest", "api_key": api_key, "timeout": timeout}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        return ChatMistralAI(**kwargs)
     elif provider == "google":
         from langchain_google_genai import ChatGoogleGenerativeAI
-        kwargs: dict = {
+        kwargs = {
             "model": model or "gemini-2.5-flash",
             "google_api_key": api_key,
-            "max_output_tokens": max_tokens,
             "max_retries": 0,
             "timeout": timeout,
         }
+        if max_tokens is not None:
+            kwargs["max_output_tokens"] = max_tokens
         if thinking_level and thinking_level.lower() != "none":
             kwargs["thinking_config"] = {"thinking_level": thinking_level.upper()}
         return ChatGoogleGenerativeAI(**kwargs)
     elif provider == "openrouter":
         from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
-            model=model or "nvidia/nemotron-3.5-super-vl:free",
-            api_key=api_key or os.environ.get("OPENROUTER_API_KEY"),
-            base_url=os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-            max_tokens=max_tokens,
-            timeout=timeout,
-        )
+        kwargs = {
+            "model": model or "nvidia/nemotron-3.5-super-vl:free",
+            "api_key": api_key or os.environ.get("OPENROUTER_API_KEY"),
+            "base_url": os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            "timeout": timeout,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        return ChatOpenAI(**kwargs)
     elif provider == "nvidia":
         from langchain_openai import ChatOpenAI
-        kwargs: dict = {
+        kwargs = {
             "model": model or DEFAULT_NVIDIA_MODEL,
             "api_key": api_key or os.environ.get("NVIDIA_API_KEY"),
             "base_url": normalize_nvidia_base_url(os.environ.get("NVIDIA_BASE_URL")),
-            "max_tokens": max_tokens,
             "timeout": timeout,
         }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
         if thinking_level and thinking_level.lower() != "none":
             kwargs["reasoning_effort"] = thinking_level.lower()
         return ChatOpenAI(**kwargs)
@@ -222,40 +223,36 @@ def create_llm(
     elif provider == "ollama":
         try:
             from langchain_community.chat_models import ChatOllama
-            return ChatOllama(
-                model=model or "llama3.2",
-                base_url="http://localhost:11434",
-                num_predict=max_tokens,
-                timeout=timeout,
-            )
+            kwargs = {"model": model or "llama3.2", "base_url": "http://localhost:11434", "timeout": timeout}
+            if max_tokens is not None:
+                kwargs["num_predict"] = max_tokens
+            return ChatOllama(**kwargs)
         except ImportError:
             from langchain_openai import ChatOpenAI
-            return ChatOpenAI(
-                model=model or "llama3.2",
-                api_key="ollama",
-                base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-                max_tokens=max_tokens,
-                timeout=timeout,
-            )
+            kwargs = {
+                "model": model or "llama3.2",
+                "api_key": "ollama",
+                "base_url": os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+                "timeout": timeout,
+            }
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
+            return ChatOpenAI(**kwargs)
     else:
         # Use litellm if langchain_community is present, otherwise fallback to OpenAI-compatible ChatOpenAI
         try:
             from langchain_community.chat_models import ChatLiteLLM
             model_name = model or f"{provider}/gpt-4o"
-            return ChatLiteLLM(
-                model=model_name,
-                api_key=api_key,
-                max_tokens=max_tokens,
-                timeout=timeout,
-            )
+            kwargs = {"model": model_name, "api_key": api_key, "timeout": timeout}
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
+            return ChatLiteLLM(**kwargs)
         except ImportError:
             from langchain_openai import ChatOpenAI
-            return ChatOpenAI(
-                model=model or "gpt-4o",
-                api_key=api_key,
-                max_tokens=max_tokens,
-                timeout=timeout,
-            )
+            kwargs = {"model": model or "gpt-4o", "api_key": api_key, "timeout": timeout}
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
+            return ChatOpenAI(**kwargs)
 
 
 def _stream_agent_turn(agent, initial_state: dict, token_tracker) -> tuple[str, Optional[dict], float]:

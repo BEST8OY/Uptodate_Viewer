@@ -46,7 +46,7 @@ class KoogAgentFactoryTest {
                 provider = AiProvider.GOOGLE,
                 model = "gemini-3.0-pro",
                 providerSettings = ProviderSettings.Google(
-                    maxTokens = 16384,
+                    maxTokens = null,
                     includeThoughts = true,
                     thinkingLevel = "high"
                 ),
@@ -54,15 +54,20 @@ class KoogAgentFactoryTest {
             )
             val inherited = factory.resolvePlannerRuntime(baseGoogle)!!.third as GoogleParams
             assertNull(inherited.temperature)
-            assertEquals(16384, inherited.maxTokens)
+            assertNull(inherited.maxTokens)
             assertEquals(GoogleThinkingLevel.HIGH, inherited.thinkingConfig?.thinkingLevel)
 
+            val floored = factory.resolvePlannerRuntime(
+                baseGoogle.copy(providerSettings = ProviderSettings.Google(maxTokens = 512, includeThoughts = true, thinkingLevel = "high"))
+            )!!.third as GoogleParams
+            assertEquals(2048, floored.maxTokens)
+
             val medium = factory.resolvePlannerRuntime(baseGoogle.copy(plannerThinkingLevel = "medium"))!!.third as GoogleParams
-            assertEquals(16384, medium.maxTokens)
+            assertNull(medium.maxTokens)
             assertEquals("MEDIUM", medium.additionalProperties?.get("thinkingConfig")?.jsonObject?.get("thinkingLevel")?.jsonPrimitive?.content)
 
             val low = factory.resolvePlannerRuntime(baseGoogle.copy(plannerThinkingLevel = "low"))!!.third as GoogleParams
-            assertEquals(16384, low.maxTokens)
+            assertNull(low.maxTokens)
             assertEquals(GoogleThinkingLevel.LOW, low.thinkingConfig?.thinkingLevel)
 
             val openai = factory.resolvePlannerRuntime(

@@ -137,10 +137,10 @@ class SettingsViewModel(
         _configuration.value = _configuration.value.copy(plannerThinkingLevel = normalized)
     }
 
-    fun updateMaxTokens(tokens: Int) {
+    fun updateMaxTokens(tokens: Int?) {
         val current = _configuration.value
         _configuration.value = current.copy(
-            providerSettings = current.providerSettings.withCommonParams(maxTokens = tokens)
+            providerSettings = current.providerSettings.withMaxTokens(tokens)
         )
     }
 

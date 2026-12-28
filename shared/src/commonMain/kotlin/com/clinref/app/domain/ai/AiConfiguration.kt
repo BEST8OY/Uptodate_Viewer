@@ -13,6 +13,6 @@ data class AiConfiguration(
     /** Optional thinking/reasoning level override for Planner & Selector ("low", "medium", "high", or null to inherit primary model). */
     val plannerThinkingLevel: String? = null
 ) {
-    // Convenience accessor for common settings
-    val maxTokens: Int get() = providerSettings.maxTokens
+    // Convenience accessor for common settings (`null` = provider default)
+    val maxTokens: Int? get() = providerSettings.maxTokens
 }

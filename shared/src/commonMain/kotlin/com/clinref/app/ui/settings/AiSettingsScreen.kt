@@ -170,7 +170,7 @@ fun AiSettingsContent(
     onUpdateModel: (String) -> Unit,
     onUpdateApiKey: (String) -> Unit,
     onUpdateBaseUrl: (String) -> Unit,
-    onUpdateMaxTokens: (Int) -> Unit,
+    onUpdateMaxTokens: (Int?) -> Unit,
     onUpdateProviderSettings: (ProviderSettings) -> Unit,
     modifier: Modifier = Modifier,
     onUpdatePlannerModel: (String) -> Unit = {},
@@ -190,11 +190,15 @@ fun AiSettingsContent(
     val isTwoColumn = adaptiveInfo.isExpanded
 
     val maxTokensState = rememberSyncedTextFieldState(
-        value = configuration.maxTokens.toString(),
+        value = configuration.maxTokens?.toString().orEmpty(),
         onValueChange = { text ->
-            val parsed = text.toIntOrNull()
-            if (parsed != null && parsed in 256..131_072) {
-                onUpdateMaxTokens(parsed)
+            if (text.isEmpty()) {
+                onUpdateMaxTokens(null)
+            } else {
+                val parsed = text.toIntOrNull()
+                if (parsed != null && parsed in 256..131_072) {
+                    onUpdateMaxTokens(parsed)
+                }
             }
         },
         resetKey = configuration.provider
@@ -202,7 +206,7 @@ fun AiSettingsContent(
     val maxTokensText = maxTokensState.text.toString()
     val parsedTokens = maxTokensText.toIntOrNull()
     val isTokensOutOfRange = maxTokensText.isNotEmpty() && (parsedTokens == null || parsedTokens !in 256..131_072)
-    val isSaveEnabled = !isSaving && !isTokensOutOfRange && maxTokensText.isNotEmpty()
+    val isSaveEnabled = !isSaving && !isTokensOutOfRange
 
     if (showModelSheet) {
         ModelSelectionSheet(
@@ -1122,17 +1126,16 @@ private fun AdvancedTuningGroup(
     isTokensOutOfRange: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
-    onUpdateMaxTokens: (Int) -> Unit
+    onUpdateMaxTokens: (Int?) -> Unit
 ) {
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
         label = "advanced_chevron"
     )
-    val tokenSummary = if (configuration.maxTokens % 1024 == 0) {
-        "${configuration.maxTokens / 1024}K max tokens"
-    } else {
-        "${configuration.maxTokens} max tokens"
+    val tokenSummary = when (val tokens = configuration.maxTokens) {
+        null -> "Auto (provider default)"
+        else -> if (tokens % 1024 == 0) "${tokens / 1024}K max tokens" else "$tokens max tokens"
     }
 
     SegmentedSettingsGroup(title = "Tuning") {
@@ -1198,7 +1201,7 @@ private fun AdvancedTuningGroup(
                             .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        val tokenPresets = listOf(4096, 8192, 16384, 32768)
+                        val tokenPresets = listOf<Int?>(null, 4096, 8192, 16384, 32768)
                         val selectedTokenPreset = tokenPresets.firstOrNull { it == configuration.maxTokens }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             SettingsChipGroup(
@@ -1206,7 +1209,7 @@ private fun AdvancedTuningGroup(
                                 options = tokenPresets,
                                 selectedOption = selectedTokenPreset,
                                 onOptionSelected = onUpdateMaxTokens,
-                                labelProvider = { "${it / 1024}K" }
+                                labelProvider = { if (it == null) "Auto" else "${it / 1024}K" }
                             )
                             val digitsMax6Transformation = remember {
                                 InputTransformation.maxLengthReject(6).then {
@@ -1228,6 +1231,7 @@ private fun AdvancedTuningGroup(
                                     { Text("Enter a value between 256 and 131,072") }
                                 } else null,
                                 label = { Text("Custom Token Limit") },
+                                placeholder = { Text("Auto (provider default)") },
                                 shape = MaterialTheme.shapes.medium,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number,
