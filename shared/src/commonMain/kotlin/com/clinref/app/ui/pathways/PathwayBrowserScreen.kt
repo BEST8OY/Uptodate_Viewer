@@ -69,7 +69,6 @@ import com.clinref.app.ui.common.AdaptiveTopAppBar
 import com.clinref.app.ui.common.ClinRefEmptyState
 import com.clinref.app.ui.common.ClinRefErrorState
 import com.clinref.app.ui.common.bindReselectScrollToTop
-import com.clinref.app.ui.common.nonBouncyExitSpring
 import com.clinref.app.ui.icons.ClinRefIcons
 import com.clinref.app.ui.navigation.PathwaysRoute
 import kotlinx.coroutines.flow.Flow
@@ -223,7 +222,7 @@ fun PathwayBrowserScreen(
                                     AnimatedVisibility(
                                         visible = searchFieldState.text.isNotEmpty(),
                                         enter = fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.defaultSpatialSpec()),
-                                        exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(nonBouncyExitSpring())
+                                        exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(motionScheme.defaultEffectsSpec())
                                     ) {
                                         IconButton(onClick = { searchFieldState.clearText() }) {
                                             Icon(

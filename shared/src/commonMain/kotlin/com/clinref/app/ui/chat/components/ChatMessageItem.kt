@@ -47,7 +47,6 @@ import com.clinref.app.domain.ai.TopicRef
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.chat.MessageUiModel
-import com.clinref.app.ui.common.nonBouncyExitSpring
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -217,7 +216,7 @@ private fun UserMessageBubble(
             modifier = Modifier
                 .widthIn(min = 48.dp, max = AdaptiveTokens.MaxSheetCompactWidth)
                 .animateContentSize(
-                    animationSpec = nonBouncyExitSpring()
+                    animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec()
                 )
                 .clip(MaterialTheme.shapes.large)
                 .then(

@@ -54,7 +54,6 @@ import androidx.compose.ui.unit.dp
 import com.clinref.app.ui.adaptive.AdaptiveTokens
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.common.ClinRefAdaptiveSheet
-import com.clinref.app.ui.common.nonBouncyExitSpring
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -120,7 +119,7 @@ fun ModelSelectionSheet(
                     AnimatedVisibility(
                         visible = searchFieldState.text.isNotEmpty(),
                         enter = fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.defaultSpatialSpec()),
-                        exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(nonBouncyExitSpring())
+                        exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(motionScheme.defaultEffectsSpec())
                     ) {
                         IconButton(onClick = { searchFieldState.clearText() }) {
                             Icon(

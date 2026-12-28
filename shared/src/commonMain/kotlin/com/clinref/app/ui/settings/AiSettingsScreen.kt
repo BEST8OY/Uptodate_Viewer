@@ -101,7 +101,6 @@ import com.clinref.app.ui.adaptive.BottomAndHorizontalSafeInsetsExcludingIme
 import com.clinref.app.ui.adaptive.LocalWindowAdaptiveInfo
 import com.clinref.app.ui.adaptive.TopAndHorizontalSafeInsets
 import com.clinref.app.ui.common.AdaptiveTopAppBar
-import com.clinref.app.ui.common.nonBouncyExitSpring
 import com.clinref.app.ui.icons.ClinRefIcons
 import org.koin.compose.viewmodel.koinViewModel
 
@@ -377,7 +376,7 @@ fun AiSettingsContent(
                 ) + fadeIn(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()),
                 exit = slideOutVertically(
                     targetOffsetY = { it },
-                    animationSpec = nonBouncyExitSpring()
+                    animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec()
                 ) + fadeOut(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -457,7 +456,7 @@ private fun SetupHeroCard(
         color = containerColor,
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(animationSpec = nonBouncyExitSpring())
+            .animateContentSize(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec())
     ) {
         Column(
             modifier = Modifier
@@ -636,7 +635,7 @@ private fun ProviderAccessGroup(
         if (showBaseUrl || showApiKeyField) {
             SegmentedSurfaceItem(shape = segmentedItemShape(1, itemCount)) {
                 Column(
-                    modifier = Modifier.animateContentSize(animationSpec = nonBouncyExitSpring()),
+                    modifier = Modifier.animateContentSize(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (showApiKeyField) {
@@ -858,7 +857,7 @@ private fun ModelReasoningGroup(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .animateContentSize(animationSpec = nonBouncyExitSpring())
+                        .animateContentSize(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec())
                 ) {
                     when (val settings = configuration.providerSettings) {
                         is ProviderSettings.Google ->
@@ -903,9 +902,7 @@ private fun RetrievalPlannerGroup(
             contentPadding = PaddingValues(0.dp)
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateContentSize(animationSpec = nonBouncyExitSpring())
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Surface(
                     onClick = onToggleExpand,
@@ -952,9 +949,9 @@ private fun RetrievalPlannerGroup(
                 AnimatedVisibility(
                     visible = expanded,
                     enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) +
-                        expandVertically(animationSpec = nonBouncyExitSpring()),
+                        expandVertically(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec()),
                     exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) +
-                        shrinkVertically(animationSpec = nonBouncyExitSpring())
+                        shrinkVertically(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec())
                 ) {
                     Column(
                         modifier = Modifier
@@ -1144,9 +1141,7 @@ private fun AdvancedTuningGroup(
             contentPadding = PaddingValues(0.dp)
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateContentSize(animationSpec = nonBouncyExitSpring())
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Surface(
                     onClick = onToggleExpand,
@@ -1191,9 +1186,9 @@ private fun AdvancedTuningGroup(
                 AnimatedVisibility(
                     visible = expanded,
                     enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) +
-                        expandVertically(animationSpec = nonBouncyExitSpring()),
+                        expandVertically(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec()),
                     exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) +
-                        shrinkVertically(animationSpec = nonBouncyExitSpring())
+                        shrinkVertically(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec())
                 ) {
                     Column(
                         modifier = Modifier

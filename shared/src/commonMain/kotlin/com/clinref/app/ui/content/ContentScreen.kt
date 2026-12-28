@@ -2,7 +2,6 @@ package com.clinref.app.ui.content
 
 import com.clinref.app.ui.common.BackHandler
 import com.clinref.app.ui.common.ClinRefErrorState
-import com.clinref.app.ui.common.nonBouncyFastExitSpring
 import com.clinref.app.ui.adaptive.BottomSafeInsetsExcludingIme
 import com.clinref.app.ui.adaptive.TopAndHorizontalSafeInsets
 import androidx.compose.animation.AnimatedVisibility
@@ -321,7 +320,7 @@ fun ContentScreen(
                     animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()
                 ),
                 exit = slideOutVertically(
-                    animationSpec = nonBouncyFastExitSpring(),
+                    animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
                     targetOffsetY = { it }
                 ) + fadeOut(
                     animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()

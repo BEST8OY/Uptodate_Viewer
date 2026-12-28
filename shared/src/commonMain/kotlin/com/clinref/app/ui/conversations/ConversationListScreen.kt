@@ -136,7 +136,6 @@ import com.clinref.app.ui.common.SegmentedDismissBackground
 import com.clinref.app.ui.common.UndoDeleteEffect
 import com.clinref.app.ui.common.bindReselectScrollToTop
 import com.clinref.app.ui.common.clipDuringSwipe
-import com.clinref.app.ui.common.nonBouncyExitSpring
 import com.clinref.app.ui.navigation.AiRoute
 import com.clinref.app.util.formatTimestamp
 import kotlinx.coroutines.delay
@@ -570,7 +569,7 @@ fun ConversationListContent(
             enter = scaleIn(animationSpec = motionScheme.fastSpatialSpec()) +
                 fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
             exit = scaleOut(
-                animationSpec = nonBouncyExitSpring()
+                animationSpec = motionScheme.defaultEffectsSpec()
             ) + fadeOut(animationSpec = motionScheme.fastEffectsSpec())
         ) {
             FloatingActionButtonMenu(
@@ -655,7 +654,7 @@ fun ConversationListContent(
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             enter = slideInVertically(animationSpec = motionScheme.defaultSpatialSpec()) { it } +
                 fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
-            exit = slideOutVertically(animationSpec = nonBouncyExitSpring()) { it } +
+            exit = slideOutVertically(animationSpec = motionScheme.defaultEffectsSpec()) { it } +
                 fadeOut(animationSpec = motionScheme.fastEffectsSpec())
         ) {
             HorizontalFloatingToolbar(
@@ -886,7 +885,7 @@ private fun ClinicalMessengerHeader(
                         visible = textFieldState.text.isNotEmpty(),
                         enter = fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.fastSpatialSpec()),
                         exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(
-                            animationSpec = nonBouncyExitSpring()
+                            animationSpec = motionScheme.defaultEffectsSpec()
                         )
                     ) {
                         IconButton(

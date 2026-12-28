@@ -1,11 +1,10 @@
 package com.clinref.app.ui.navigation
 
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
-import com.clinref.app.ui.common.nonBouncyExitSpring
-import com.clinref.app.ui.common.nonBouncyFastExitSpring
 import app.cash.turbine.test
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
@@ -316,17 +315,17 @@ class NavigationStateTest {
 
     @Test
     fun `returning from AI tab to History or TOC uses peer lateral transition in pop and forward paths`() {
-        val spatial = nonBouncyExitSpring<androidx.compose.ui.unit.IntOffset>(stiffness = Spring.StiffnessMediumLow)
-        val exitSpatial = nonBouncyFastExitSpring<androidx.compose.ui.unit.IntOffset>()
+        val spatial = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+        val exitSpatial = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
         val motion = NavMotion(
             spatialSpec = spatial,
-            sizeSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
-            floatSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
+            sizeSpatialSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+            floatSpatialSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
             effectsSpec = tween(150),
             fastEffectsSpec = tween(75),
             exitSpatialSpec = exitSpatial,
-            exitSizeSpatialSpec = nonBouncyFastExitSpring(),
-            exitFloatSpatialSpec = nonBouncyFastExitSpring()
+            exitSizeSpatialSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+            exitFloatSpatialSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
         )
 
         assertEquals(Spring.DampingRatioNoBouncy, spatial.dampingRatio)

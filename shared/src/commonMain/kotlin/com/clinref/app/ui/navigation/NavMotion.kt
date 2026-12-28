@@ -2,7 +2,6 @@ package com.clinref.app.ui.navigation
 
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.FiniteAnimationSpec
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -22,8 +21,6 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.NavMetadataKey
 import androidx.navigation3.runtime.get
 import androidx.navigation3.scene.Scene
-import com.clinref.app.ui.common.nonBouncyExitSpring
-import com.clinref.app.ui.common.nonBouncyFastExitSpring
 import kotlin.math.roundToInt
 
 @Immutable
@@ -43,14 +40,14 @@ internal fun rememberNavMotion(): NavMotion {
     val motionScheme = MaterialTheme.motionScheme
     return remember(motionScheme) {
         NavMotion(
-            spatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
-            sizeSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
-            floatSpatialSpec = nonBouncyExitSpring(stiffness = Spring.StiffnessMediumLow),
+            spatialSpec = motionScheme.slowEffectsSpec(),
+            sizeSpatialSpec = motionScheme.slowEffectsSpec(),
+            floatSpatialSpec = motionScheme.slowEffectsSpec(),
             effectsSpec = motionScheme.defaultEffectsSpec(),
             fastEffectsSpec = motionScheme.fastEffectsSpec(),
-            exitSpatialSpec = nonBouncyFastExitSpring(),
-            exitSizeSpatialSpec = nonBouncyFastExitSpring(),
-            exitFloatSpatialSpec = nonBouncyFastExitSpring()
+            exitSpatialSpec = motionScheme.defaultEffectsSpec(),
+            exitSizeSpatialSpec = motionScheme.defaultEffectsSpec(),
+            exitFloatSpatialSpec = motionScheme.defaultEffectsSpec()
         )
     }
 }

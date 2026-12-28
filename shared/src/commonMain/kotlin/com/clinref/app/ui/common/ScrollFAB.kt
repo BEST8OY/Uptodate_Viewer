@@ -33,7 +33,7 @@ fun ScrollToBottomFAB(
         modifier = modifier,
         enter = scaleIn(animationSpec = motionScheme.fastSpatialSpec()) +
             fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
-        exit = scaleOut(animationSpec = nonBouncyExitSpring()) +
+        exit = scaleOut(animationSpec = motionScheme.defaultEffectsSpec()) +
             fadeOut(animationSpec = motionScheme.fastEffectsSpec())
     ) {
         SmallFloatingActionButton(

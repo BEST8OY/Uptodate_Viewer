@@ -2,7 +2,6 @@ package com.clinref.app.ui.chat.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -53,7 +52,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clinref.app.domain.ai.StreamingManager
 import com.clinref.app.domain.ai.TopicRef
-import com.clinref.app.ui.common.nonBouncyExitSpring
 
 /**
  * Calm, clinically structured 2-phase orchestration header embedded above the live
@@ -122,10 +120,7 @@ fun ChatCardOrchestrationHeader(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(bottom = 12.dp)
-            .animateContentSize(
-                animationSpec = nonBouncyExitSpring()
-            ),
+            .padding(bottom = 12.dp),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
@@ -228,7 +223,7 @@ fun ChatCardOrchestrationHeader(
                 visible = !isCompactSynthesis,
                 enter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.fastSpatialSpec()),
                 exit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(
-                    animationSpec = nonBouncyExitSpring()
+                    animationSpec = motionScheme.defaultEffectsSpec()
                 )
             ) {
                 Column(
@@ -270,7 +265,7 @@ fun ChatCardOrchestrationHeader(
                 visible = isDetailsExpanded && steps.isNotEmpty(),
                 enter = fadeIn(motionScheme.fastEffectsSpec()) + expandVertically(motionScheme.fastSpatialSpec()),
                 exit = fadeOut(motionScheme.fastEffectsSpec()) + shrinkVertically(
-                    animationSpec = nonBouncyExitSpring()
+                    animationSpec = motionScheme.defaultEffectsSpec()
                 )
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {

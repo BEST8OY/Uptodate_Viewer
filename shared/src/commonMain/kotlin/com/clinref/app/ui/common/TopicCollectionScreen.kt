@@ -1,6 +1,5 @@
 package com.clinref.app.ui.common
 
-import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -53,7 +52,6 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
 import com.clinref.app.ui.adaptive.CenteredReadableContainer
@@ -338,11 +336,9 @@ fun TopicCollectionScreen(
                                     pendingDelete = listOf(entry)
                                 },
                                 modifier = Modifier.animateItem(
-                                    fadeInSpec = nonBouncyExitSpring(),
-                                    placementSpec = nonBouncyExitSpring(
-                                        visibilityThreshold = IntOffset.VisibilityThreshold,
-                                    ),
-                                    fadeOutSpec = nonBouncyFastExitSpring(),
+                                    fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+                                    placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                                    fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
                                 ),
                             )
                         }

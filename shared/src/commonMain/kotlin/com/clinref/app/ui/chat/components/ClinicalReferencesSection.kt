@@ -46,7 +46,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clinref.app.domain.ai.AiJsonUtils
 import com.clinref.app.domain.ai.ClinicalSource
-import com.clinref.app.ui.common.nonBouncyExitSpring
 
 /**
  * Academic-grade clinical references accordion.
@@ -142,7 +141,7 @@ fun ClinicalReferencesSection(
                     expandVertically(animationSpec = motionScheme.fastSpatialSpec()),
                 exit = fadeOut(animationSpec = motionScheme.fastEffectsSpec()) +
                     shrinkVertically(
-                        animationSpec = nonBouncyExitSpring()
+                        animationSpec = motionScheme.defaultEffectsSpec()
                     )
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
