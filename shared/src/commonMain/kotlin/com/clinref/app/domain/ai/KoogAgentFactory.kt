@@ -93,8 +93,7 @@ class KoogAgentFactory(
             } else {
                 ps.copy(maxTokens = plannerMaxTokens)
             }
-            is ProviderSettings.Nvidia -> ps.copy(maxTokens = maxOf(ps.maxTokens, 2048))
-            else -> ps.withCommonParams(maxTokens = maxOf(ps.maxTokens, 2048))
+            else -> ps.withCommonParams(maxTokens = plannerMaxTokens)
         }
         return resolveRuntime(plannerConfig.copy(providerSettings = tunedSettings))
     }
