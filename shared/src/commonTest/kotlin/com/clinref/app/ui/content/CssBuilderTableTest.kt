@@ -365,10 +365,34 @@ class CssBuilderTableTest {
 
         // Consecutive heading tightening, hyphenation suppression, print pagination, and single subtle border on #references h1
         assertTrue(css.contains("h1, h2, h3, h4, h5, h6 { hyphens: none; }"))
-        assertTrue(css.contains("h1, h2, h3, h4, h5, h6, .drugH1 { break-inside: avoid; break-after: avoid; }"))
+        assertTrue(css.contains("h1, h2, h3, h4, h5, h6, .drugH1, .ttl { break-inside: avoid; break-after: avoid; }"))
         assertTrue(css.contains("h1 + h2.h2 { margin-top: 14px; }"))
         val refH1 = css.substringAfter("#references h1 {").substringBefore("}")
         assertTrue(refH1.contains("border-bottom: 1px solid var(--border);"))
+    }
+
+    @Test
+    fun graphicHeadingsCss_polishesTitleVerticallyCentersSubtitle1AndSeparatesTiers() {
+        val css = CssBuilder(ThemeColors.light()).buildGraphicPopupCss()
+
+        val ttlBlock = css.substringAfter(".ttl {").substringBefore("}")
+        assertTrue(ttlBlock.contains("font-size: 1.2rem;"))
+        assertTrue(ttlBlock.contains("font-weight: 700;"))
+        assertTrue(ttlBlock.contains("hyphens: none;"))
+        assertTrue(ttlBlock.contains("text-wrap: balance;"))
+
+        // Higher specificity ensures .subtitle1 rowspan headers stay centered over .cntnt td { vertical-align: top }
+        assertTrue(css.contains(".cntnt td[class*=\"subtitle1\"], .cntnt th[class*=\"subtitle1\"] { vertical-align: middle; }"))
+
+        // Tier separation: subtitle2 keeps surface fill, subtitle3 becomes transparent with top emphasis hairline
+        val sub2 = css.substringAfter(".subtitle2, .subtitle2_left {").substringBefore("}")
+        assertTrue(sub2.contains("background: var(--surface) !important;"))
+        assertTrue(sub2.contains("font-weight: 600;"))
+        assertTrue(sub2.contains("font-size: 0.85rem;"))
+        assertTrue(css.substringAfter(".figure img, .cntnt img {").substringBefore("}").contains("color: #1a1a1a;"))
+        val sub3 = css.substringAfter(".subtitle3_single_white {").substringBefore("}")
+        assertTrue(sub3.contains("background: transparent !important;"))
+        assertTrue(sub3.contains("border-top: 1px solid var(--border-emphasis);"))
     }
 
     @Test
