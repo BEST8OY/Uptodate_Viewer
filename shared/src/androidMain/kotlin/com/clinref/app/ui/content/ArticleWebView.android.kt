@@ -101,6 +101,11 @@ actual fun HtmlContentWebView(
                                 // Bridge callbacks arrive on a WebView-internal thread.
                                 mainHandler.post { controller.onPositionChanged?.invoke(position) }
                             }
+                        },
+                        onHeightChanged = {
+                            mainHandler.post {
+                                controller.onViewportMetricsChanged?.invoke(currentViewportMetrics())
+                            }
                         }
                     ),
                     "Android"
@@ -115,8 +120,16 @@ actual fun HtmlContentWebView(
                         suppressProgrammaticScroll()
                         if (q.isEmpty()) {
                             controller.onFindMatchPositions?.invoke(emptyList())
+                            findAllAsync(q)
+                        } else {
+                            // Expand only collapsed accordions containing a match before WebView
+                            // indexes the document so match counts and scrollbar ticks stay accurate.
+                            evaluateJavascript(ArticleScrollJs.expandMatchingAccordionsJs(q)) {
+                                if (activeFindQuery == q) {
+                                    findAllAsync(q)
+                                }
+                            }
                         }
-                        findAllAsync(q)
                     },
                     clearFindMatches = {
                         activeFindQuery = ""

@@ -133,6 +133,42 @@ object ArticleScrollJs {
         """.trimIndent()
     }
 
+    /**
+     * Returns JavaScript that expands any collapsed `.collapsible-indication` accordion whose
+     * body text contains a case-insensitive match for [query], returning `true` if at least one
+     * accordion was opened. Expanded accordions stay open when Find is cleared.
+     */
+    fun expandMatchingAccordionsJs(query: String): String {
+        if (query.isEmpty()) return "(function(){return false;})()"
+        val encodedQuery = JsonPrimitive(query).toString()
+        return """
+            (function() {
+                var needle = ($encodedQuery).toLowerCase();
+                if (!needle || !document.body) return false;
+                var items = document.body.querySelectorAll('.collapsible-indication.collapsed, .brand-names-accordion:not(.open)');
+                var changed = false;
+                for (var i = 0; i < items.length; i++) {
+                    var acc = items[i];
+                    var wrap = acc.querySelector('.collapsible-indication-wrap') || acc;
+                    var text = (wrap.textContent || '').toLowerCase();
+                    if (text.indexOf(needle) >= 0) {
+                        if (window.__clinrefSetAccordionOpen) {
+                            window.__clinrefSetAccordionOpen(acc, true);
+                        } else {
+                            acc.classList.add('open');
+                            acc.classList.remove('collapsed');
+                            var t = acc.querySelector('.collapsible-indication-title');
+                            if (t) t.setAttribute('aria-expanded', 'true');
+                        }
+                        changed = true;
+                    }
+                }
+                if (changed && window.__clinrefNotifyHeight) window.__clinrefNotifyHeight();
+                return changed;
+            })();
+        """.trimIndent()
+    }
+
     internal fun startJson(start: StartTarget): JsonObject = buildJsonObject {
         when (start) {
             StartTarget.Top -> put("type", "top")
@@ -165,6 +201,129 @@ object ArticleScrollJs {
   var observer = null;
   var lastJson = null;
   var USER_EVENTS = ['touchstart', 'wheel', 'keydown', 'mousedown'];
+
+  // Enable JS-gated accordion CSS before first paint so brand names never flash open,
+  // while non-JS renderers (Desktop JEditorPane, print) keep every section visible.
+  root.classList.add('clinref-js');
+
+  function findDirectTitle(acc) {
+    var children = acc.children || [];
+    for (var i = 0; i < children.length; i++) {
+      if (children[i].classList && children[i].classList.contains('collapsible-indication-title')) {
+        return children[i];
+      }
+    }
+    return acc.querySelector('.collapsible-indication-title');
+  }
+
+  function setAccordionOpen(acc, open) {
+    if (!acc) return;
+    if (open) {
+      acc.classList.add('open');
+      acc.classList.remove('collapsed');
+    } else {
+      acc.classList.remove('open');
+      acc.classList.add('collapsed');
+    }
+    var title = findDirectTitle(acc);
+    if (title) title.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function expandAncestors(el) {
+    var expanded = false;
+    var node = el;
+    while (node && node !== document.body) {
+      if (node.classList && node.classList.contains('collapsible-indication') &&
+          (node.classList.contains('collapsed') || (node.classList.contains('brand-names-accordion') && !node.classList.contains('open')))) {
+        setAccordionOpen(node, true);
+        expanded = true;
+      }
+      node = node.parentElement;
+    }
+    if (expanded) notifyHeight();
+    return expanded;
+  }
+
+  function notifyHeight() {
+    if (window.Android && window.Android.onContentHeightChanged) {
+      var cb = function () {
+        if (window.Android && window.Android.onContentHeightChanged) {
+          window.Android.onContentHeightChanged();
+        }
+      };
+      if (window.requestAnimationFrame) window.requestAnimationFrame(cb);
+      else setTimeout(cb, 0);
+    }
+  }
+
+  function countDirectListItems(wrap) {
+    if (!wrap) return 0;
+    var children = wrap.children || [];
+    for (var i = 0; i < children.length; i++) {
+      if (children[i].tagName === 'UL') {
+        var ul = children[i];
+        var count = 0;
+        var items = ul.children || [];
+        for (var j = 0; j < items.length; j++) {
+          if (items[j].tagName === 'LI') count++;
+        }
+        return count;
+      }
+    }
+    return 0;
+  }
+
+  function toggleFromTitle(title) {
+    var acc = title.closest ? title.closest('.collapsible-indication') : title.parentElement;
+    if (!acc) return;
+    var isOpen = acc.classList.contains('open') && !acc.classList.contains('collapsed');
+    setAccordionOpen(acc, !isOpen);
+    notifyHeight();
+    schedulePush();
+  }
+
+  function initAccordions() {
+    var items = document.body ? document.body.querySelectorAll('.collapsible-indication') : [];
+    for (var i = 0; i < items.length; i++) {
+      var acc = items[i];
+      var isBrand = acc.classList.contains('brand-names-accordion');
+      setAccordionOpen(acc, !isBrand);
+      var title = acc.querySelector('.collapsible-indication-title');
+      if (title) {
+        title.setAttribute('role', 'button');
+        title.setAttribute('tabindex', '0');
+        if (isBrand && !title.querySelector('.accordion-count')) {
+          var wrap = acc.querySelector('.collapsible-indication-wrap');
+          var count = countDirectListItems(wrap);
+          if (count > 0) {
+            var badge = document.createElement('span');
+            badge.className = 'accordion-count';
+            badge.textContent = count + (count === 1 ? ' country' : ' countries');
+            title.appendChild(badge);
+            title.classList.add('has-count');
+          }
+        }
+      }
+    }
+    document.addEventListener('click', function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+      if (target.closest('a')) return;
+      var title = target.closest('.collapsible-indication-title');
+      if (title) toggleFromTitle(title);
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      var target = e.target;
+      if (!target || !target.classList || !target.classList.contains('collapsible-indication-title')) return;
+      e.preventDefault();
+      toggleFromTitle(target);
+    });
+  }
+
+  window.__clinrefSetAccordionOpen = setAccordionOpen;
+  window.__clinrefExpandFor = expandAncestors;
+  window.__clinrefNotifyHeight = notifyHeight;
 
   function pageY() {
     return window.pageYOffset || root.scrollTop || (document.body && document.body.scrollTop) || 0;
@@ -203,7 +362,9 @@ object ArticleScrollJs {
   function startY() {
     if (START.type === 'section') {
       var sec = elementForId(START.id);
-      return sec ? pageY() + sec.getBoundingClientRect().top : null;
+      if (!sec) return null;
+      expandAncestors(sec);
+      return pageY() + sec.getBoundingClientRect().top;
     }
     if (START.type === 'resume') {
       if (START.anchor === 'top') return 0;
@@ -211,6 +372,7 @@ object ArticleScrollJs {
       if (m && START.rev === DOC_REV) {
         var el = blocks[parseInt(m[1], 10)];
         if (el) {
+          expandAncestors(el);
           var r = el.getBoundingClientRect();
           if (r.height > 0) return pageY() + r.top + parseFloat(m[2]) * r.height;
         }
@@ -304,7 +466,15 @@ object ArticleScrollJs {
     return 'ok';
   };
 
+  window.addEventListener('hashchange', function () {
+    var hash = (window.location.hash || '').replace(/^#/, '');
+    if (!hash) return;
+    var target = elementForId(hash);
+    if (target) expandAncestors(target);
+  });
+
   function init() {
+    initAccordions();
     tagBlocks();
     if (START.type === 'section' || START.type === 'resume') beginRestore();
   }

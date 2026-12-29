@@ -19,6 +19,7 @@ fun scrollToSectionJs(sectionId: String): String {
                          document.querySelector('[id="' + cleanId + '"]') ||
                          document.querySelector('a[name="' + cleanId + '"]');
                 if (el) {
+                    if (window.__clinrefExpandFor) window.__clinrefExpandFor(el);
                     el.scrollIntoView({behavior: 'smooth', block: 'start'});
                 } else if (attempts > 0) {
                     setTimeout(function() { tryScroll(attempts - 1); }, 100);

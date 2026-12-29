@@ -20,7 +20,7 @@ class CssBuilderTableTest {
         assertTrue(css.contains(".highlight_gray_text,"), "Document CSS should include highlight_gray_text")
 
         // Subtitles tier 2 & 3
-        assertTrue(css.contains(".subtitle2_single {"), "Document CSS should include subtitle2_single")
+        assertTrue(css.contains(".subtitle2_single, .subtitle2_single_white {"), "Document CSS should include subtitle2_single")
         assertTrue(css.contains(".subtitle3_left_align,"), "Document CSS should include subtitle3_left_align")
         assertTrue(css.contains(".subtitle1_single_white {"), "Document CSS should include subtitle1_single_white")
 
@@ -58,7 +58,7 @@ class CssBuilderTableTest {
 
         // Subtitles
         assertTrue(css.contains(".subtitle3_left_align,"), "Graphic CSS should include subtitle3_left_align")
-        assertTrue(css.contains(".subtitle2_single {"), "Graphic CSS should include subtitle2_single")
+        assertTrue(css.contains(".subtitle2_single, .subtitle2_single_white {"), "Graphic CSS should include subtitle2_single")
 
         // List formats in table cells
         assertTrue(css.contains("ol.numbers_to_nine,"), "Graphic CSS should include numbers_to_nine list format")
@@ -147,7 +147,7 @@ class CssBuilderTableTest {
             ".nounderline,", ".headingEndMark {", ".drugCopyWithLogoWeb {",
             ".drugBrandNames .countryCode {", ".border_right_white,",
             ".align_right,", ".orange,", ".highlight_darkorange_text,",
-            ".subtitle3_left_white,", ".sublist_other_centered {", ".heading {"
+            ".subtitle3_left_white,", ".sublist_other_centered, .sublist_other_start_centered {", ".heading {"
         )) {
             assertTrue(lightDoc.contains(selector), "Document CSS should cover $selector")
         }
@@ -159,6 +159,178 @@ class CssBuilderTableTest {
         assertTrue(darkDoc.contains("""[style*="color: black" i]"""), "Dark CSS should override black inline text")
         assertTrue(darkGraphic.contains("""td[style*="background-color" i]"""), "Dark graphic CSS should override inline td backgrounds")
         assertFalse(darkGraphic.contains("""span[style*="background-color" i]"""), "Dark graphic CSS must preserve span legend swatches")
+    }
+
+    @Test
+    fun drugMonographCss_stylesClinicalRiskTiersWithAccessibleTokens() {
+        val lightDoc = CssBuilder(ThemeColors.light()).buildDocumentCss()
+        val darkDoc = CssBuilder(ThemeColors.dark()).buildDocumentCss()
+
+        // Accessible derived tokens (avoids dark onPrimary-on-danger and light caution-on-surface contrast issues)
+        assertTrue(lightDoc.contains("--caution-text: #9a4006;"), "Light caution text should be darkened for AA contrast")
+        assertTrue(darkDoc.contains("--danger-text: #fda4af;"), "Dark danger text should use high-contrast rose")
+        assertTrue(darkDoc.contains("--on-danger: #1a0009;"), "Dark COI/boxed badge text should not use --on-primary")
+        assertTrue(lightDoc.contains("--on-danger: #ffffff;"), "Light COI/boxed badge text should be white")
+        assertTrue(lightDoc.contains("--grade-text: #6d28d9;"), "Light grade text should be declared")
+        assertTrue(darkDoc.contains("--grade-text: #c4b5fd;"), "Dark grade text should be declared")
+
+        // Tier 0: Framed critical alerts
+        assertTrue(lightDoc.contains(".block.black-box-warn,"), "Should frame US Boxed Warning")
+        assertTrue(lightDoc.contains(".ord-stmt.war-os {"), "Should frame patient Warning blocks")
+        assertTrue(lightDoc.contains(".block.coi .drugH1 {"), "Should style Contraindications")
+
+        // Tier 1: Warnings & safety precautions
+        for (selector in listOf(
+            ".block.war .drugH1,",
+            ".block.add-pediatric-warn-info .drugH1,",
+            ".block.spa .drugH1,",
+            ".block.mst .drugH1,",
+            ".block.hazard .drugH1,",
+            ".block.ves .drugH1,",
+            ".ord-stmt.yyh-os .drugH1 {",
+            ".block.arsc .drugH1,",
+            ".ord-stmt.coi-os .drugH1 {",
+            ".block.hazard .drugH1::before {",
+            ".collapsible-date {"
+        )) {
+            assertTrue(lightDoc.contains(selector), "Document CSS should style $selector")
+        }
+        // Vesicant/Extravasation includes irritant/non-vesicant entries, so must not emit a hardcoded VESICANT badge
+        assertFalse(lightDoc.contains(".block.ves .drugH1::before"), "Should not stamp VESICANT badge on irritant entries")
+
+        // Tier 2: Regulatory & off-label
+        for (selector in listOf(".block.accres .drugH1,", ".block.csi .drugH1,", ".block.off-label .drugH1 {")) {
+            assertTrue(lightDoc.contains(selector), "Document CSS should style $selector")
+        }
+
+        // Tier 4: Muted metadata without accidentally muting Pharmacologic Category (.thclist/.htclist)
+        for (selector in listOf(
+            ".block.fee .drugH1,",
+            ".block.geq .drugH1,",
+            ".block.meg .drugH1,",
+            ".ord-stmt.dis-os .drugH1,",
+            ".list.ubnlist .drugH1,",
+            ".list.canbnlist .drugH1,",
+            ".list.fbnlist .drugH1,",
+            ".list.synlist .drugH1 {"
+        )) {
+            assertTrue(lightDoc.contains(selector), "Document CSS should mute $selector")
+        }
+        assertFalse(lightDoc.contains(".drugBrandNames .drugH1"), "Must not mute Pharmacologic Category via shared .drugBrandNames")
+    }
+
+    @Test
+    fun drugMonographCss_separatesStaticCardsFromJsGatedAccordions() {
+        val css = CssBuilder(ThemeColors.light()).buildDocumentCss()
+
+        // Static cards must not show fake chevrons or pointer/non-selectable headers
+        assertTrue(css.contains(".collapsible, .collapsible-renal-dosing {"), "Should style static cards including renal dosing")
+        assertTrue(css.contains(".collapsible-title, .collapsible-renal-dosing-title {"), "Should style static card titles")
+        assertFalse(css.contains(".collapsible-title::after"), "Static .collapsible cards must not render dead chevrons")
+        assertFalse(css.contains(".collapsible.open"), "Static .collapsible cards must not reference unused .open class")
+
+        // Interactive accordions are JS-gated so Desktop (no JS) and print stay visible with no dead chrome
+        assertTrue(css.contains(".clinref-js .collapsible-indication-title {"), "Interactive cursor/selection must be JS-gated")
+        assertTrue(css.contains(".clinref-js .brand-names-accordion:not(.open) .collapsible-indication-wrap-frame"), "Brand names must collapse immediately under JS")
+        assertTrue(css.contains(".accordion-count {"), "Should style country count label")
+        assertTrue(css.contains(".ibn-search { display: none; }"), "Should hide empty brand-name search placeholder")
+        assertTrue(css.contains(".collapsible-indication-wrap-frame { display: block !important; }"), "Print CSS must keep accordions expanded")
+    }
+
+    @Test
+    fun graphicPopupCss_alignsProseLeftRestoresMetaListsAndCoversDbAlignmentClasses() {
+        val css = CssBuilder(ThemeColors.light()).buildGraphicPopupCss()
+
+        // .figure must not center-align legends, footnotes, references, contractual, or version text
+        assertTrue(css.contains(".figure { margin: 0; text-align: left;"), ".figure should default to left text alignment")
+        assertTrue(css.contains(".ttl {"), "Should style graphic title")
+        assertFalse(css.substringAfter(".ttl {").substringBefore("}").contains("text-align: center"), "Graphic title should align left with meta blocks")
+        assertTrue(css.contains(".graphic_lgnd ul, .graphic_lgnd ol,"), "Should restore list padding/margin zeroed by graphicReset")
+        assertTrue(css.contains(".graphic_lgnd p + p, .graphic_footnotes p + p,"), "Should restore vertical spacing between paragraphs in meta blocks")
+        assertTrue(css.contains(".cntnt td[align=\"right\"], .cntnt th[align=\"right\"]"), "Should preserve HTML align=right attributes")
+        assertTrue(css.contains("font-variant-numeric: tabular-nums;"), "Numeric aligned cells should use tabular-nums")
+
+        for (selector in listOf(
+            ".subtitle1_white {",
+            ".subtitle2_white {",
+            ".subtitle2_left_white, .subtitle2_left_left {",
+            ".subtitle2_single, .subtitle2_single_white {",
+            ".subtitle3_white { text-align: center; }",
+            ".subtitle4, .subtitle4_left, .subtitle4_single {",
+            ".sublist_other_start, .sublist_other, .sublist_other_centered, .sublist_other_start_centered {",
+            ".extra_spacing_bottom { margin-bottom: 12px; }",
+            ".indent1, .sublist1, .sublist1_start { padding-left: 16px !important; }"
+        )) {
+            assertTrue(css.contains(selector), "Graphic CSS should include $selector")
+        }
+    }
+
+    @Test
+    fun graphicPopupCss_fixesHeaderStrongContrastTypographyInlineGuardsAndDbHighlights() {
+        val light = CssBuilder(ThemeColors.light()).buildGraphicPopupCss()
+        val dark = CssBuilder(ThemeColors.dark()).buildGraphicPopupCss()
+
+        // Strong/em inside colored headers and highlights must inherit foreground color
+        assertTrue(light.contains(".cntnt td strong { font-weight: 600; color: inherit; }"))
+        assertTrue(light.contains(".cntnt td em { font-style: italic; color: inherit; }"))
+
+        // Typography guards missing from popup CSS
+        assertTrue(light.contains("sup, sub { font-size: 0.7em; line-height: 0;"))
+        assertTrue(light.contains("hr { border: none; border-top: 1px solid var(--border);"))
+        assertTrue(light.contains("-webkit-overflow-scrolling: touch;"))
+
+        // Dark-mode inline & legacy <font> guards (must stay dark-only for black/red/navy/orange)
+        assertFalse(light.contains("""font[color="black" i]"""))
+        assertTrue(dark.contains("""font[color="black" i]"""))
+        assertTrue(dark.contains("""[style*="color: darkred" i]"""))
+        assertTrue(dark.contains("""[style*="color: #1f497d" i]"""))
+        assertTrue(dark.contains("""span[style*="background-color: black" i]"""))
+
+        // Additional DB highlight, hierarchy, and table classes
+        for (selector in listOf(
+            ".highlight_blueHL_text,",
+            ".highlight_darkblue_text,",
+            ".highlight_purple_text,",
+            ".highlight_darkpurple_text,",
+            ".highlight_lght_green_tint_text,",
+            ".highlight_seagreen_text,",
+            ".highlight_peach_text,",
+            "span.highlight {",
+            "table.zebra_stripes tbody tr:nth-child(even) td {",
+            ".topBorder_single,",
+            "td.space {",
+            ".sublist3_start {",
+            ".sublist4_start {",
+            ".sublist5_start {",
+            ".small {",
+            ".white, .heading.white { color: inherit !important; }",
+            "span.primarybox_left {"
+        )) {
+            assertTrue(light.contains(selector), "Graphic CSS should include $selector")
+        }
+    }
+
+    @Test
+    fun medicalTopicCss_fixesGradeContrastCalloutsFormulasCalculatorsAndTypography() {
+        val light = CssBuilder(ThemeColors.light()).buildDocumentCss()
+        val dark = CssBuilder(ThemeColors.dark()).buildDocumentCss()
+
+        // GRADE pill uses dedicated high-contrast --on-grade (fixes dark #0d47a1 on #a78bfa)
+        assertTrue(light.contains("--on-grade: #ffffff;"), "Light --on-grade should be white")
+        assertTrue(dark.contains("--on-grade: #120a24;"), "Dark --on-grade should be deep violet-black")
+        assertTrue(dark.substringAfter(".grade {").substringBefore("}").contains("color: var(--on-grade);"))
+
+        // PCU callout badge harmonizes with amber left bar
+        val pcuBadge = light.substringAfter(".utdPCU .calloutBadge {").substringBefore("}")
+        assertTrue(pcuBadge.contains("--caution-bg") && pcuBadge.contains("--caution-text"))
+
+        // Inline equations, calculator chips, pathway notes, empty paragraphs, and sup/sub line-height
+        assertTrue(light.contains(".formulaContainer {"), "Should style medical topic equations")
+        assertTrue(light.contains(".formula {"), "Should style equation text")
+        assertTrue(light.contains(".calc, .calc_professional {"), "Should style inline calculator chips")
+        assertTrue(light.contains(".utd-adt-cnt, .utd-adt-pathwys {"), "Should style pathway cross-references")
+        assertTrue(light.contains("#topicText p:empty { display: none; }"), "Should collapse empty paragraph artifacts")
+        assertTrue(light.contains("sup, sub { font-size: 0.7em; line-height: 0;"), "Should prevent sup/sub from stretching line height")
     }
 
     @Test
