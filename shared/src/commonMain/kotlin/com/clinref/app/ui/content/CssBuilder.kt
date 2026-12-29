@@ -672,66 +672,84 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     fun headings(): String = """
 /* Headings */
 [id] { scroll-margin-top: 24px; }
+h1, h2, h3, h4, h5, h6 { hyphens: none; }
 h1 {
-    font-size: 1.5rem;
+    font-size: 1.18rem;
     font-weight: 700;
-    line-height: 1.3;
+    line-height: 1.35;
     color: var(--primary);
-    border-bottom: 3px solid var(--primary);
-    padding-bottom: 8px;
-    margin: 32px 0 16px;
-    letter-spacing: -0.01em;
+    border-bottom: 2px solid var(--primary);
+    padding-bottom: 6px;
+    margin: 34px 0 12px;
+    letter-spacing: 0.04em;
+    text-wrap: balance;
 }
 
 h1.topic-title {
     font-size: 1.75rem;
+    line-height: 1.25;
+    color: var(--heading);
+    border-bottom-width: 3px;
+    padding-bottom: 10px;
     margin-top: 0;
-    margin-bottom: 20px;
+    margin-bottom: 16px;
+    letter-spacing: -0.02em;
 }
 
 h2.h2 {
-    font-size: 1.25rem;
-    font-weight: 600;
-    line-height: 1.4;
+    font-size: 1.18rem;
+    font-weight: 700;
+    line-height: 1.32;
     color: var(--heading);
-    padding: 8px 14px;
-    margin: 28px 0 14px;
-    border-left: 4px solid var(--primary);
-    background: var(--surface);
-    border-radius: 0 6px 6px 0;
+    padding: 2px 0 2px 12px;
+    margin: 26px 0 10px;
+    border-left: 3px solid var(--border-emphasis);
+    background: transparent;
+    text-wrap: balance;
 }
 
 h3.h3 {
     font-size: 1.1rem;
-    font-weight: 600;
-    line-height: 1.4;
+    font-weight: 700;
+    line-height: 1.35;
     color: var(--heading);
-    margin: 24px 0 10px;
+    margin: 22px 0 8px;
+    text-wrap: balance;
 }
 
 h4.h4 {
     font-size: 1rem;
     font-weight: 600;
     line-height: 1.4;
-    color: var(--text-secondary);
-    margin: 20px 0 8px;
+    color: var(--heading);
+    margin: 18px 0 6px;
+    text-wrap: balance;
 }
 
 h5.h5 {
     font-size: 0.9rem;
-    font-weight: 600;
+    font-weight: 700;
     line-height: 1.4;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
     color: var(--text-secondary);
     margin: 16px 0 6px;
 }
 
 h6.h6 {
-    font-size: 0.85rem;
+    font-size: 0.88rem;
     font-weight: 600;
+    font-style: italic;
     line-height: 1.4;
-    color: var(--text-tertiary);
+    color: var(--text-secondary);
     margin: 14px 0 6px;
 }
+
+/* Tighter grouping when heading levels immediately follow one another */
+h1 + h2.h2 { margin-top: 14px; }
+h2.h2 + h3.h3 { margin-top: 12px; }
+h3.h3 + h4.h4 { margin-top: 10px; }
+h4.h4 + h5.h5, h5.h5 + h6.h6 { margin-top: 10px; }
 
 .headingEndMark { color: var(--text-tertiary); }
 """.trimIndent()
@@ -986,11 +1004,13 @@ ${sharedTableStyles()}
 }
 
 #references h1 {
-    font-size: 0.7rem;
+    font-size: 0.72rem;
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.1em;
-    color: var(--text-tertiary);
+    letter-spacing: 0.08em;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 6px;
     margin: 0 0 16px;
 }
 
@@ -1863,11 +1883,11 @@ hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
         padding: 16px 12px 120px;
     }
 
-    h1 { font-size: 1.35rem; }
-    h1.topic-title { font-size: 1.5rem; }
-    h2.h2 { font-size: 1.15rem; }
-    h3.h3 { font-size: 1.02rem; }
-    h4.h4 { font-size: 0.92rem; }
+    h1 { font-size: 1.08rem; }
+    h1.topic-title { font-size: 1.52rem; }
+    h2.h2 { font-size: 1.1rem; }
+    h3.h3 { font-size: 1.05rem; }
+    h4.h4 { font-size: 1rem; }
 
     table { font-size: 0.82rem; }
     th, td { padding: 8px 10px; }
@@ -2021,7 +2041,7 @@ ${sharedCompactIndents()}
     .grade { background: #eee; color: black; }
     .graphic, .graphic_table, .graphic_figure { border-color: #ccc; color: black; }
 
-    .drugH1 { break-inside: avoid; break-after: avoid; }
+    h1, h2, h3, h4, h5, h6, .drugH1 { break-inside: avoid; break-after: avoid; }
     .block.black-box-warn, .ord-stmt.war-os { break-inside: avoid-page; }
 
     .visuallyHidden {

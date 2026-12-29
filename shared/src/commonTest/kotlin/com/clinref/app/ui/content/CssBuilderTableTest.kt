@@ -334,6 +334,44 @@ class CssBuilderTableTest {
     }
 
     @Test
+    fun headingsCss_maintainsReadableHierarchyAboveBodyCopyAndCleanReferencesRule() {
+        val css = CssBuilder(ThemeColors.light()).buildDocumentCss()
+
+        // Section h1 uses positive tracking for ALL-CAPS and lighter 2px rule; topic-title uses high-contrast --heading
+        val h1Block = css.substringAfter("\nh1 {").substringBefore("}")
+        assertTrue(h1Block.contains("border-bottom: 2px solid var(--primary);"))
+        assertTrue(h1Block.contains("letter-spacing: 0.04em;"))
+        assertTrue(h1Block.contains("text-wrap: balance;"))
+
+        val titleBlock = css.substringAfter("h1.topic-title {").substringBefore("}")
+        assertTrue(titleBlock.contains("color: var(--heading);"))
+        assertTrue(titleBlock.contains("border-bottom-width: 3px;"))
+        assertTrue(titleBlock.contains("font-size: 1.75rem;"))
+
+        // H2 stays calm without a heavy gray slab or competing primary bar
+        val h2Block = css.substringAfter("h2.h2 {").substringBefore("}")
+        assertTrue(h2Block.contains("background: transparent;"))
+        assertTrue(h2Block.contains("border-left: 3px solid var(--border-emphasis);"))
+
+        // H3 keeps a clear step above H4 on mobile; H4 stays full heading color and never shrinks below 1rem
+        assertTrue(css.contains("h3.h3 { font-size: 1.05rem; }"))
+        val h4Block = css.substringAfter("h4.h4 {").substringBefore("}")
+        assertTrue(h4Block.contains("color: var(--heading);"))
+        assertTrue(css.contains("h4.h4 { font-size: 1rem; }"))
+
+        // H5 uses uppercase eyebrow styling and H6 uses italic secondary styling (never weak tertiary)
+        assertTrue(css.substringAfter("h5.h5 {").substringBefore("}").contains("text-transform: uppercase;"))
+        assertTrue(css.substringAfter("h6.h6 {").substringBefore("}").contains("font-style: italic;"))
+
+        // Consecutive heading tightening, hyphenation suppression, print pagination, and single subtle border on #references h1
+        assertTrue(css.contains("h1, h2, h3, h4, h5, h6 { hyphens: none; }"))
+        assertTrue(css.contains("h1, h2, h3, h4, h5, h6, .drugH1 { break-inside: avoid; break-after: avoid; }"))
+        assertTrue(css.contains("h1 + h2.h2 { margin-top: 14px; }"))
+        val refH1 = css.substringAfter("#references h1 {").substringBefore("}")
+        assertTrue(refH1.contains("border-bottom: 1px solid var(--border);"))
+    }
+
+    @Test
     fun css_hasBalancedBracesAndDefinedCustomProperties() {
         for (css in listOf(
             CssBuilder(ThemeColors.light()).buildDocumentCss(),
