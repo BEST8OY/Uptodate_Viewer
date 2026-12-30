@@ -70,6 +70,10 @@ data class EvidenceBudgetStats(
  * Mirrors `python_prototype/src/clinref/agent/planner.py` with zero user-query wordlists.
  */
 object PlannedRetrieval {
+    const val DEFAULT_CANDIDATE_SECTIONS = 36
+    const val EXPANDED_CANDIDATE_SECTIONS = 48
+    const val DEFAULT_CANDIDATE_TABLES = 16
+    const val DEFAULT_MAX_INLINE_TABLES = 8
     const val DEFAULT_MAX_EVIDENCE_CHARS = 256_000
     const val DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
     const val COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
@@ -172,6 +176,14 @@ Rules:
             "ddx", "diagnosis", "workup" -> QueryScope.MEDICAL
             "dosing", "interaction" -> QueryScope.DRUG
             else -> QueryScope.BOTH
+        }
+
+    /** Returns Stage 1 candidate section cap: 48 for DDx or >=3 subqueries, 36 otherwise. */
+    fun candidateSectionsForPlan(intent: String, queryCount: Int = 1): Int =
+        if (intent.trim().equals("ddx", ignoreCase = true) || queryCount >= 3) {
+            EXPANDED_CANDIDATE_SECTIONS
+        } else {
+            DEFAULT_CANDIDATE_SECTIONS
         }
 
     /** Returns `(maxSections, maxTables, maxGaps)` scaled up for broad DDx or multi-query plans. */

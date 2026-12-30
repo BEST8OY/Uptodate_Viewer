@@ -5,6 +5,7 @@ import com.clinref.app.data.MedicalDatabaseTools
 import com.clinref.app.data.SearchDao
 import com.clinref.app.data.SearchTopicsResponse
 import com.clinref.app.domain.ai.PlannedQuery
+import com.clinref.app.domain.ai.PlannedRetrieval
 import com.clinref.app.domain.ai.QueryScope
 import kotlin.time.TimeSource
 
@@ -719,7 +720,7 @@ class SemanticRetrievalService(
             wantTablesByQuery: Map<String, Boolean>? = null,
             allowDrugs: Boolean = true,
             needCalculator: Boolean = false,
-            maxInlineTables: Int = 4,
+            maxInlineTables: Int = PlannedRetrieval.DEFAULT_MAX_INLINE_TABLES,
             maxLinkedCalcs: Int = 2,
             maxTotalTables: Int? = null
         ): MaterializeResult {

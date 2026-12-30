@@ -39,6 +39,10 @@ VALID_INTENTS = frozenset({
 SUBSUMED_MARKER = "(Content included in section ["
 CODE_FENCE_RE = re.compile(r"(?is)```(?:json)?\s*([\s\S]*?)\s*```")
 
+DEFAULT_CANDIDATE_SECTIONS = 36
+EXPANDED_CANDIDATE_SECTIONS = 48
+DEFAULT_CANDIDATE_TABLES = 16
+DEFAULT_MAX_INLINE_TABLES = 8
 DEFAULT_MAX_EVIDENCE_CHARS = 256_000
 DEFAULT_MAX_SYNTHESIS_SECTIONS = 12
 COMPLEX_MAX_SYNTHESIS_SECTIONS = 16
@@ -60,6 +64,13 @@ def default_scope_for_intent(intent: str) -> QueryScope:
     if clean in {"dosing", "interaction"}:
         return "drug"
     return "both"
+
+
+def candidate_sections_for_plan(intent: str, query_count: int = 1) -> int:
+    """Return Stage 1 candidate section cap: 48 for DDx or >=3 subqueries, 36 otherwise."""
+    if (intent or "").strip().lower() == "ddx" or query_count >= 3:
+        return EXPANDED_CANDIDATE_SECTIONS
+    return DEFAULT_CANDIDATE_SECTIONS
 
 
 def synthesis_caps_for_plan(

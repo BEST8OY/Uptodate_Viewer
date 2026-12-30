@@ -28,6 +28,7 @@ from typing import Any, Mapping, Optional, Sequence
 import numpy as np
 
 import clinref.embeddings.core as embeddings
+from clinref.agent.planner import DEFAULT_MAX_INLINE_TABLES
 
 DEFAULT_EMBEDDINGS_DB = embeddings.PROJECT_ROOT / "clinref_embeddings.db"
 
@@ -1070,7 +1071,6 @@ class LocalHybridRetriever:
             want_tables_by_query=want_tables_by_query,
             allow_drugs=allow_drugs,
             need_calculator=need_calculator,
-            max_inline_tables=4,
             max_total_tables=max_candidate_tables if strict_table_cap else None,
         )
         fetch_ms = (time.perf_counter() - t_f) * 1000.0
@@ -1265,7 +1265,7 @@ def _materialize_candidates(
     want_tables_by_query: Optional[Mapping[str, bool]] = None,
     allow_drugs: bool = True,
     need_calculator: bool = False,
-    max_inline_tables: int = 4,
+    max_inline_tables: int = DEFAULT_MAX_INLINE_TABLES,
     max_linked_calcs: int = 2,
     max_total_tables: Optional[int] = None,
 ) -> tuple[list[PlannedCandidateSection], list[PlannedCandidateTable], dict[str, int]]:
@@ -1692,7 +1692,6 @@ def fanout_lexical_only(
         want_tables_by_query=want_tables_by_query,
         allow_drugs=allow_drugs,
         need_calculator=need_calculator,
-        max_inline_tables=4,
         max_total_tables=max_candidate_tables if strict_table_cap else None,
     )
     return PlannedCandidatePool(

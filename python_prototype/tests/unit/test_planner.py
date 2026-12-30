@@ -10,8 +10,10 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from clinref.agent.orchestrator import create_clinical_agent, create_initial_state
 from clinref.agent.planner import (
+    DEFAULT_MAX_INLINE_TABLES,
     PlannedQuery,
     RatePacer,
+    candidate_sections_for_plan,
     format_recent_history,
     invoke_llm_resilient,
     pack_evidence_budget,
@@ -675,6 +677,11 @@ class TestZeroRebuildUtdassetHints:
         )
         assert stats2["linked_calcs_added"] == 0
         assert not any(s.topic_id == "93393" for s in secs2)
+
+        assert candidate_sections_for_plan("treatment", 2) == 36
+        assert candidate_sections_for_plan("treatment", 3) == 48
+        assert candidate_sections_for_plan("ddx", 1) == 48
+        assert DEFAULT_MAX_INLINE_TABLES == 8
 
     def test_real_db_extracts_inline_tables_and_related_calcs(self):
         from clinref.data.database import ClinRefDatabase

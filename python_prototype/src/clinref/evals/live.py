@@ -410,12 +410,29 @@ def build_suite() -> list[dict[str, Any]]:
     return items
 
 
+SMOKE_IDS: frozenset[str] = frozenset({
+    "st-bye",
+    "ood-k8s",
+    "se-clonidine",
+    "se-mg",
+    "combo-ascvd-statin",
+    "ddx-neonate-bilious",
+    "pop-peds-asthma-wt",
+    "pop-preg-hyperthyroid",
+    "pop-g6pd-uti",
+    "mi-valproate-lamotrigine",
+    "calc-hasbled",
+    "safe-neonate-fever",
+})
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ClinRef live instrumented evaluator.")
     parser.add_argument("--provider", default="google")
     parser.add_argument("--model", default="gemini-3.5-flash-lite")
     parser.add_argument("--rpm", type=float, default=15.0)
     parser.add_argument("--max-calls", type=int, default=150)
+    parser.add_argument("--smoke", action="store_true", help="Run the 12-prompt regression smoke set (~32 calls).")
     parser.add_argument("--bucket", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--lexical", action="store_true", help="Disable EmbeddingGemma hybrid retrieval.")
@@ -439,6 +456,8 @@ def main() -> int:
         return 1
 
     suite = build_suite()
+    if args.smoke:
+        suite = [x for x in suite if x["id"] in SMOKE_IDS]
     if args.bucket:
         suite = [x for x in suite if x["bucket"] == args.bucket]
     if args.limit is not None:
@@ -552,7 +571,17 @@ def main() -> int:
         records.append(rec)
         with out_path.open("a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(f"[{len(records):02d}] {tid:<24} c={len(t_calls)} tok={rec['input_tokens']:>6}i/{rec['output_tokens']:>4}o unv={len(unv)} dt={dt_ms/1000:.1f}s{' ABST' if pure_abstain else ''}{' ERR' if err else ''}", flush=True)
+        fo = (rec["telemetry"].get("fanout") or {})
+        sel_meta = (rec["telemetry"].get("selection") or {})
+        print(
+            f"[{len(records):02d}] {tid:<24} c={len(t_calls)} "
+            f"pool={fo.get('candidate_sections', 0):>2}s/{fo.get('candidate_tables', 0):>2}t(+{fo.get('inline_tables_added', 0)}) "
+            f"kept={len(sel_meta.get('kept_sections') or []):>2}s/{len(sel_meta.get('kept_tables') or []):>2}t "
+            f"tok={rec['input_tokens']:>6}i/{rec['output_tokens']:>4}o unv={len(unv)} dt={dt_ms/1000:.1f}s"
+            f"{' FP' if rec['telemetry'].get('fast_path_skipped_selector') else ''}"
+            f"{' ABST' if pure_abstain else ''}{' ERR' if err else ''}",
+            flush=True,
+        )
         return ans, (err is None)
 
     try:
@@ -586,6 +615,10 @@ def main() -> int:
         "effective_rpm": round((llm.total_calls / max(wall_s, 1.0)) * 60.0, 2),
         "total_tokens": stats_dict([float(r["total_tokens"]) for r in llm_turns]),
         "turn_ms": stats_dict([r["elapsed_ms"] for r in llm_turns]),
+        "candidate_sections": stats_dict([float((r["telemetry"].get("fanout") or {}).get("candidate_sections", 0)) for r in llm_turns]),
+        "candidate_tables": stats_dict([float((r["telemetry"].get("fanout") or {}).get("candidate_tables", 0)) for r in llm_turns]),
+        "inline_tables_added": stats_dict([float((r["telemetry"].get("fanout") or {}).get("inline_tables_added", 0)) for r in llm_turns]),
+        "selector_input_tokens": stats_dict([float(c["input_tokens"]) for c in llm.call_log if c.get("stage") == "selector"]),
         "fast_path_hits": sum(1 for r in llm_turns if r["telemetry"].get("fast_path_skipped_selector")),
         "gap_fill_triggers": [r["id"] for r in llm_turns if r["telemetry"].get("gap_fill")],
         "kind4_leaks": sum(r["db_probe"]["kind4_seen"] for r in llm_turns),

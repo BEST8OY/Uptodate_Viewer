@@ -21,6 +21,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 
 from clinref.agent.planner import (
+    DEFAULT_CANDIDATE_TABLES,
     DEFAULT_MAX_EVIDENCE_CHARS,
     DEFAULT_MAX_SYNTHESIS_SECTIONS,
     DEFAULT_MAX_SYNTHESIS_TABLES,
@@ -28,6 +29,7 @@ from clinref.agent.planner import (
     SELECTOR_SYSTEM_PROMPT,
     PlannedQuery,
     RetrievalPlan,
+    candidate_sections_for_plan,
     default_scope_for_intent,
     format_planner_user_prompt,
     format_recent_history,
@@ -288,12 +290,13 @@ def create_clinical_agent(
             for q in (plan_dict.get("queries") or [])
             if str(q.get("q") or "").strip()
         ]
+        plan_intent = str(plan_dict.get("intent") or "general")
         pool = _run_fanout_queries(
             queries,
-            intent=str(plan_dict.get("intent") or "general"),
+            intent=plan_intent,
             need_calculator=bool(plan_dict.get("need_calculator", False)),
-            max_secs=36,
-            max_tbls=16,
+            max_secs=candidate_sections_for_plan(plan_intent, len(queries)),
+            max_tbls=DEFAULT_CANDIDATE_TABLES,
         )
         _record_pool_search_meta(pool, tc)
         pool_key = uuid.uuid4().hex

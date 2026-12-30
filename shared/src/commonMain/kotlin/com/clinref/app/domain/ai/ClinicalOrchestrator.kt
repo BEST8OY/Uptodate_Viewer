@@ -129,7 +129,13 @@ class ClinicalOrchestrator(
             liveStatus = if (plan.queries.size == 1) "Searching UpToDate…" else "Searching UpToDate (${plan.queries.size} queries)…",
             turnId = turnId
         )
-        val pool = runFanOut(plan.queries, plan.intent, plan.needCalculator, maxSecs = 36, maxTbls = 16)
+        val pool = runFanOut(
+            plan.queries,
+            plan.intent,
+            plan.needCalculator,
+            maxSecs = PlannedRetrieval.candidateSectionsForPlan(plan.intent, plan.queries.size),
+            maxTbls = PlannedRetrieval.DEFAULT_CANDIDATE_TABLES
+        )
         streamingManager.onPlannedStepCompleted(
             stepId = "step_search",
             detail = evidenceCountsLabel(pool.sections.size, pool.tables.size, emptyLabel = "No matches"),
