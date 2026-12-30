@@ -1,56 +1,9 @@
 """FTS5 / unidex lexical baseline helpers for EmbeddingGemma 2 evaluations."""
 from __future__ import annotations
 
-import sqlite3
-from typing import Any, Optional, Sequence
+from typing import Any, Optional
 
 from clinref.data.database import ClinRefDatabase
-from clinref.paths import PROJECT_ROOT
-
-def _open_fts() -> sqlite3.Connection:
-    fts_path = PROJECT_ROOT / "clinref_fts5.db"
-    if not fts_path.exists():
-        raise FileNotFoundError(f"FTS database not found: {fts_path}")
-    conn = sqlite3.connect(str(fts_path))
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def _lookup_topic_titles(conn: sqlite3.Connection, topic_ids: Sequence[str]) -> dict[str, str]:
-    titles: dict[str, str] = {}
-    unique_ids = list(dict.fromkeys(str(t) for t in topic_ids if str(t)))
-    for start in range(0, len(unique_ids), 400):
-        chunk = unique_ids[start : start + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        rows = conn.execute(
-            f"SELECT DISTINCT entity_id, topic_title FROM fts_docs "
-            f"WHERE entity_id IN ({placeholders})",
-            chunk,
-        ).fetchall()
-        for row in rows:
-            titles.setdefault(str(row["entity_id"]), str(row["topic_title"]))
-    return titles
-
-
-def _lookup_section_doc_ids(
-    conn: sqlite3.Connection, pairs: Sequence[tuple[str, str]]
-) -> dict[tuple[str, str], int]:
-    out: dict[tuple[str, str], int] = {}
-    unique_pairs = list(dict.fromkeys((str(t), str(s)) for t, s in pairs))
-    for start in range(0, len(unique_pairs), 200):
-        chunk = unique_pairs[start : start + 200]
-        clause = " OR ".join("(entity_id = ? AND section_id = ?)" for _ in chunk)
-        params: list[str] = []
-        for t, s in chunk:
-            params.extend([t, s])
-        rows = conn.execute(
-            f"SELECT id, entity_id, section_id FROM fts_docs "
-            f"WHERE kind = 1 AND ({clause})",
-            params,
-        ).fetchall()
-        for row in rows:
-            out[(str(row["entity_id"]), str(row["section_id"]))] = int(row["id"])
-    return out
 
 
 def _lexical_search(db: ClinRefDatabase, query: str, limit: int = 50) -> dict[str, Any]:

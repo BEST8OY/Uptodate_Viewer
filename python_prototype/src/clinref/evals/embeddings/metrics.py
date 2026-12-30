@@ -1,8 +1,9 @@
 """Ranking, fusion, and calibration metrics for EmbeddingGemma 2 evaluations."""
 from __future__ import annotations
 
-import math
 from typing import Any, Optional, Sequence
+
+import numpy as np
 
 from clinref.evals.embeddings.queries import RRF_K
 
@@ -37,41 +38,6 @@ def reciprocal_rank_fusion(
         key=lambda kv: (-kv[1], sem_index.get(kv[0], 10**9), kv[0]),
     )
     return [item for item, _ in ordered]
-
-
-def hybrid_rrf_variants(
-    lexical_ids: Sequence[str],
-    semantic_ids: Sequence[str],
-    *,
-    balanced_lex_k: int = 12,
-) -> dict[str, list[str]]:
-    """Compute truncated/weighted RRF fusion variants for hybrid comparison.
-
-    The naive ``lex50_semall`` variant fuses a long lexical list (top 50) with
-    the full semantic pool. Because many lexical-only items receive non-zero
-    RRF mass, that variant can dilute strong semantic hits. The ``balanced``
-    variant mirrors production ``searchTopics`` output (top 12 lexical items,
-    or top 8 for section scoping) and merges with the semantic top 24.
-    """
-    return {
-        "balanced": reciprocal_rank_fusion(
-            list(lexical_ids)[:balanced_lex_k], list(semantic_ids)[:24]
-        ),
-        "lex12_semall": reciprocal_rank_fusion(
-            list(lexical_ids)[:12], list(semantic_ids)
-        ),
-        "lex12_sem12": reciprocal_rank_fusion(
-            list(lexical_ids)[:12], list(semantic_ids)[:12]
-        ),
-        "lex50_semall": reciprocal_rank_fusion(
-            list(lexical_ids), list(semantic_ids)
-        ),
-        "weighted_lex05": reciprocal_rank_fusion(
-            list(lexical_ids)[: balanced_lex_k],
-            list(semantic_ids),
-            lexical_weight=0.5,
-        ),
-    }
 
 
 def compute_metrics(
@@ -182,9 +148,5 @@ def _quantiles(values: Sequence[float]) -> dict[str, float]:
         "p90": float(q[3]),
         "max": float(q[4]),
     }
-
-
-def _short_list(ids: Sequence[str], limit: int = 10) -> list[str]:
-    return [str(x) for x in ids[:limit]]
 
 

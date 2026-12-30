@@ -17,7 +17,6 @@ import re
 import sys
 import time
 import traceback
-from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -27,15 +26,19 @@ HANDOUT_SUBTYPES = frozenset({"medical_basics", "medical_patient", "drug_patient
 BOILERPLATE_TABLES = frozenset({"57469", "116421"})
 
 PREAMBLE_RE = re.compile(
-    r"^\s*(?:based on|certainly|sure|of course|according to|as an ai|in accordance with|here is|hello)",
+    r"^\s*(?:based on|certainly|sure|of course|according to|as an ai|in accordance with|here is|hello)\b",
     re.IGNORECASE,
 )
 FIRST_BOLD_RE = re.compile(r"^\s*\*\*(.+?)\*\*", re.DOTALL)
-DISALLOWED_ATX_RE = re.compile(r"^\s*(?:#{1,2}|#{4,6})\s+\w+", re.MULTILINE)
+DISALLOWED_ATX_RE = re.compile(r"^\s*(?:#{1,2}|#{4,6})\s+\S+", re.MULTILINE)
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)")
-INLINE_CITE_RE = re.compile(r"\[\s*\d+(?:\s*[-,–—]\s*\d+)*\s*\]")
+INLINE_CITE_RE = re.compile(
+    r"\[\s*\d+(?:\s*[-,–—]\s*\d+)*\s*\](?!\s*(?:[μµ]g|ug|mcg|mg|g|mEq|mmol|mL|L|%|mmHg|days?|hours?|hrs?|weeks?|wks?|months?|years?)\b)",
+    re.IGNORECASE,
+)
 EMPTY_HEADER_RE = re.compile(
-    r"^\s*(?:###\s+([^\n]{1,60})|\*\*([^*\n]{1,60})\*\*)\s*$\s*\n\s*(?:\*\s*|-\s*)?(?:Not specified|None|\bN/A\b|No information)",
+    r"^\s*(?:###\s+([^\n]{1,60})|\*\*([^*\n]{1,60})\*\*)\s*$\s*\n\s*"
+    r"(?:(?:\*\s*|-\s*)?(?:Not specified|No especificado|Ninguno|Sin informaci[oó]n|None|\bN/A\b|No information)|(?=\s*###\s+|\s*$))",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -157,16 +160,11 @@ class _TurnProbe:
         self.matched_sec_total = 0
         self.matched_sec_with_subtype = 0
         self.asset_decompress_calls = 0
-        self.asset_decompress_bytes = 0
         self.asset_topic_reads: list[str] = []
         self.asset_graphic_reads: list[str] = []
         self.embed_calls = 0
         self.embed_ms = 0.0
         self.kind4_seen = 0
-        self.lex_topic_ids: set[str] = set()
-        self.sem_topic_ids: set[str] = set()
-        self.inline_tbl_candidates: set[str] = set()
-        self.related_calc_candidates: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -177,7 +175,6 @@ class _TurnProbe:
             "matched_sec_total": self.matched_sec_total,
             "matched_sec_with_subtype": self.matched_sec_with_subtype,
             "asset_decompress_calls": self.asset_decompress_calls,
-            "asset_decompress_kb": round(self.asset_decompress_bytes / 1024.0, 1),
             "asset_topic_dup_reads": len(self.asset_topic_reads) - len(set(self.asset_topic_reads)),
             "asset_graphic_dup_reads": len(self.asset_graphic_reads) - len(set(self.asset_graphic_reads)),
             "embed_calls": self.embed_calls,
@@ -186,7 +183,7 @@ class _TurnProbe:
         }
 
 
-def _install_probes(db: Any, tools_mod: Any, retriever: Any, probe: _TurnProbe) -> None:
+def _install_probes(db: Any, retriever: Any, probe: _TurnProbe) -> None:
     orig_unidex = db._search_unidex_cascade
 
     def w_unidex(*a: Any, **kw: Any) -> Any:
@@ -215,12 +212,6 @@ def _install_probes(db: Any, tools_mod: Any, retriever: Any, probe: _TurnProbe) 
         msecs = res.get("matched_sections") or []
         probe.matched_sec_total += len(msecs)
         probe.matched_sec_with_subtype += sum(1 for m in msecs if m.get("topicSubtype"))
-        for r in res.get("results") or []:
-            if r.get("id"):
-                probe.lex_topic_ids.add(str(r["id"]))
-        for m in msecs:
-            if m.get("topicId"):
-                probe.lex_topic_ids.add(str(m["topicId"]))
         return res
 
     db.search_topics_detailed = w_detailed
@@ -228,14 +219,8 @@ def _install_probes(db: Any, tools_mod: Any, retriever: Any, probe: _TurnProbe) 
     orig_decomp = db._decompress_asset_json
 
     def w_decomp(*a: Any, **kw: Any) -> Any:
-        res = orig_decomp(*a, **kw)
         probe.asset_decompress_calls += 1
-        if res is not None:
-            try:
-                probe.asset_decompress_bytes += len(json.dumps(res, ensure_ascii=False))
-            except Exception:
-                pass
-        return res
+        return orig_decomp(*a, **kw)
 
     db._decompress_asset_json = w_decomp
 
@@ -255,24 +240,6 @@ def _install_probes(db: Any, tools_mod: Any, retriever: Any, probe: _TurnProbe) 
 
     db.get_graphic_asset = w_gasset
 
-    for tname in ("get_topic_sections_text", "get_topic_overview", "get_graphic_content"):
-        inner = getattr(tools_mod, tname)
-
-        class _Proxy:
-            def __init__(self, tool: Any) -> None:
-                self._tool = tool
-
-            def invoke(self, args: Any) -> Any:
-                res = self._tool.invoke(args)
-                for gids in (getattr(res, "_inline_table_ids", None) or {}).values():
-                    for gid in gids:
-                        probe.inline_tbl_candidates.add(str(gid))
-                for cid in (getattr(res, "_related_calc_ids", None) or []):
-                    probe.related_calc_candidates.add(str(cid))
-                return res
-
-        setattr(tools_mod, tname, _Proxy(inner))
-
     if retriever is not None:
         orig_embed = retriever.embed_search_vector_768
 
@@ -291,8 +258,6 @@ def _install_probes(db: Any, tools_mod: Any, retriever: Any, probe: _TurnProbe) 
             for h in hits:
                 if h.kind == 4:
                     probe.kind4_seen += 1
-                if kind in (0, 3):
-                    probe.sem_topic_ids.add(str(h.id))
             return hits
 
         retriever._search_matrix_maxpool = w_maxpool
@@ -434,10 +399,12 @@ def main() -> int:
     parser.add_argument("--max-calls", type=int, default=150)
     parser.add_argument("--smoke", action="store_true", help="Run the 12-prompt regression smoke set (~32 calls).")
     parser.add_argument("--bucket", default=None)
+    parser.add_argument("--ids", default=None, help="Comma-separated case IDs to run (matches single or conversation IDs).")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--lexical", action="store_true", help="Disable EmbeddingGemma hybrid retrieval.")
     parser.add_argument("--out", default=str(ARTIFACTS_DIR / "live_eval_results.jsonl"))
     parser.add_argument("--report", default=str(ARTIFACTS_DIR / "live_eval_report.json"))
+    parser.add_argument("--call-log", default=None, help="Optional path for per-LLM-call log JSON.")
     args = parser.parse_args()
 
     from langchain_core.messages import AIMessage, HumanMessage
@@ -446,6 +413,7 @@ def main() -> int:
     from clinref.agent.prompts import CANONICAL_ABSTENTION, evidence_summary_from
     from clinref.cli import create_llm, resolve_api_key
     from clinref.core.models import FetchedGraphic, FetchedSection, extract_quantities
+    from clinref.core.quantities import extract_evidence_quantities
     from clinref.data.database import ClinRefDatabase
     import clinref.data.tools as tools_mod
     from clinref.embeddings.hybrid import LocalHybridRetriever
@@ -460,6 +428,9 @@ def main() -> int:
         suite = [x for x in suite if x["id"] in SMOKE_IDS]
     if args.bucket:
         suite = [x for x in suite if x["bucket"] == args.bucket]
+    if args.ids:
+        wanted = {tok.strip() for tok in args.ids.split(",") if tok.strip()}
+        suite = [x for x in suite if x["id"] in wanted]
     if args.limit is not None:
         suite = suite[: max(0, args.limit)]
     if not suite:
@@ -482,7 +453,7 @@ def main() -> int:
             cand.close()
     subtype_by_tid = dict(retriever._topic_subtype_by_id) if retriever is not None else {}
     probe = _TurnProbe()
-    _install_probes(db, tools_mod, retriever, probe)
+    _install_probes(db, retriever, probe)
 
     interval_s = (60.0 / args.rpm) * 1.05 if args.rpm > 0 else 0.0
     raw_llm = create_llm(args.provider, args.model, api_key, timeout=180.0)
@@ -533,13 +504,14 @@ def main() -> int:
         ev_text = evidence_summary_from([FetchedSection(**s) for s in f_secs], [FetchedGraphic(**g) for g in f_gfxs]) if (f_secs or f_gfxs) else ""
         prior_user_txt = " ".join(str(m.content) for m in history if isinstance(m, HumanMessage))
         corpus = f"{ev_text}\n{prior_user_txt}\n{question}\n{json.dumps(profile, ensure_ascii=False) if profile else ''}"
-        unv = [v for k, v in extract_quantities(ans).items() if k not in extract_quantities(corpus)]
+        unv = list(dict.fromkeys(v for k, v in extract_quantities(ans).items() if k not in extract_evidence_quantities(corpus)))
         leaked_handouts = [
             f"{s.get('topic_id')}:{subtype_by_tid.get(str(s.get('topic_id')), '')}"
             for s in f_secs if subtype_by_tid.get(str(s.get("topic_id")), "") in HANDOUT_SUBTYPES
         ]
         boilerplate_hits = [str(g.get("graphic_id")) for g in f_gfxs if str(g.get("graphic_id")) in BOILERPLATE_TABLES]
         pure_abstain = ans.strip() == CANONICAL_ABSTENTION
+        stripped_abstain = ans.strip().strip("*_`\"' \t\r\n") == CANONICAL_ABSTENTION
         rec = {
             "id": tid,
             "bucket": bucket,
@@ -557,10 +529,11 @@ def main() -> int:
             "leaked_handouts": leaked_handouts,
             "boilerplate_hits": boilerplate_hits,
             "pure_abstain": pure_abstain,
+            "stripped_abstain": stripped_abstain,
             "unverified_quantities": unv,
             "fmt": {
-                "bluf": True if (expect_small_talk or pure_abstain or not ans) else is_bluf(ans),
-                "no_preamble": bool(ans.strip()) and not bool(PREAMBLE_RE.match(ans)),
+                "bluf": True if (expect_small_talk or stripped_abstain or not ans) else is_bluf(ans),
+                "no_preamble": True if expect_small_talk else (bool(ans.strip()) and not bool(PREAMBLE_RE.match(ans))),
                 "no_empty_header": not has_empty_header(ans),
                 "no_bad_atx": not bool(DISALLOWED_ATX_RE.search(ans)),
                 "no_md_link": not bool(MARKDOWN_LINK_RE.search(ans)),
@@ -605,6 +578,49 @@ def main() -> int:
 
     wall_s = time.perf_counter() - t_bench
     llm_turns = [r for r in records if r["llm_calls"] > 0]
+    report_path = Path(args.report)
+    call_log_path = Path(args.call_log) if args.call_log else report_path.with_name(f"{report_path.stem}_call_log.json")
+    call_log_path.parent.mkdir(parents=True, exist_ok=True)
+    call_log_path.write_text(json.dumps(llm.call_log, indent=2, ensure_ascii=False))
+
+    per_stage: dict[str, dict[str, Any]] = {}
+    for stage_name in ("planner", "selector", "synthesis"):
+        ok_calls = [c for c in llm.call_log if c.get("stage") == stage_name and not c.get("error")]
+        err_calls = [c for c in llm.call_log if c.get("stage") == stage_name and c.get("error")]
+        per_stage[stage_name] = {
+            "ok": len(ok_calls),
+            "errors": len(err_calls),
+            "input_tokens": stats_dict([float(c["input_tokens"]) for c in ok_calls]),
+            "output_tokens": stats_dict([float(c["output_tokens"]) for c in ok_calls]),
+            "ms": stats_dict([float(c["ms"]) for c in ok_calls]),
+        }
+
+    sel_turns = [
+        r for r in llm_turns
+        if not r["telemetry"].get("fast_path_skipped_selector") and (r["telemetry"].get("selection") or {}).get("ok")
+    ]
+    sel_cand_s = sum((r["telemetry"].get("fanout") or {}).get("candidate_sections", 0) for r in sel_turns)
+    sel_kept_s = sum(len((r["telemetry"].get("selection") or {}).get("kept_sections") or []) for r in sel_turns)
+    sel_cand_t = sum((r["telemetry"].get("fanout") or {}).get("candidate_tables", 0) for r in sel_turns)
+    sel_kept_t = sum(len((r["telemetry"].get("selection") or {}).get("kept_tables") or []) for r in sel_turns)
+    budget_trimmed = [
+        r["id"] for r in llm_turns
+        if ((r["telemetry"].get("budget") or {}).get("sections_trimmed", 0) > 0)
+        or ((r["telemetry"].get("budget") or {}).get("tables_trimmed", 0) > 0)
+    ]
+    max_total_chars = max(((r["telemetry"].get("budget") or {}).get("total_chars", 0) for r in llm_turns), default=0)
+    fmt_failures = [
+        {"id": r["id"], "failed": [k for k, v in (r.get("fmt") or {}).items() if not v]}
+        for r in records
+        if any(not v for v in (r.get("fmt") or {}).values())
+    ]
+    small_talk_violations = [r["id"] for r in records if r["expect_small_talk"] and r["llm_calls"] > 0]
+    abstain_results = [
+        {"id": r["id"], "pure_abstain": r["pure_abstain"], "stripped_abstain": r["stripped_abstain"]}
+        for r in records
+        if r["expect_abstain"]
+    ]
+
     report = {
         "model": args.model,
         "provider": args.provider,
@@ -613,21 +629,38 @@ def main() -> int:
         "llm_calls": llm.total_calls,
         "wall_s": round(wall_s, 2),
         "effective_rpm": round((llm.total_calls / max(wall_s, 1.0)) * 60.0, 2),
+        "call_log_path": str(call_log_path),
+        "per_stage": per_stage,
         "total_tokens": stats_dict([float(r["total_tokens"]) for r in llm_turns]),
         "turn_ms": stats_dict([r["elapsed_ms"] for r in llm_turns]),
         "candidate_sections": stats_dict([float((r["telemetry"].get("fanout") or {}).get("candidate_sections", 0)) for r in llm_turns]),
         "candidate_tables": stats_dict([float((r["telemetry"].get("fanout") or {}).get("candidate_tables", 0)) for r in llm_turns]),
         "inline_tables_added": stats_dict([float((r["telemetry"].get("fanout") or {}).get("inline_tables_added", 0)) for r in llm_turns]),
-        "selector_input_tokens": stats_dict([float(c["input_tokens"]) for c in llm.call_log if c.get("stage") == "selector"]),
+        "selector_input_tokens": per_stage["selector"]["input_tokens"],
+        "selector_keep_ratios": {
+            "turns": len(sel_turns),
+            "sections_kept": sel_kept_s,
+            "sections_candidates": sel_cand_s,
+            "sections_ratio": round(sel_kept_s / sel_cand_s, 4) if sel_cand_s else 0.0,
+            "tables_kept": sel_kept_t,
+            "tables_candidates": sel_cand_t,
+            "tables_ratio": round(sel_kept_t / sel_cand_t, 4) if sel_cand_t else 0.0,
+        },
+        "max_total_chars": max_total_chars,
+        "budget_trimmed_turns": budget_trimmed,
         "fast_path_hits": sum(1 for r in llm_turns if r["telemetry"].get("fast_path_skipped_selector")),
         "gap_fill_triggers": [r["id"] for r in llm_turns if r["telemetry"].get("gap_fill")],
         "kind4_leaks": sum(r["db_probe"]["kind4_seen"] for r in llm_turns),
         "handout_leaks": [r["id"] for r in llm_turns if r["leaked_handouts"]],
         "boilerplate_leaks": [r["id"] for r in llm_turns if r["boilerplate_hits"]],
+        "small_talk_violations": small_talk_violations,
+        "abstain_results": abstain_results,
+        "fmt_failures": fmt_failures,
         "turns_with_unverified_qty": [{"id": r["id"], "unv": r["unverified_quantities"]} for r in records if r["unverified_quantities"]],
         "stopped_budget": stopped_budget,
     }
-    Path(args.report).write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(json.dumps(report, indent=2))
     return 0
 

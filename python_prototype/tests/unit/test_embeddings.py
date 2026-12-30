@@ -368,7 +368,7 @@ class TestSchemaBuilderIncrementalAndVerifier:
         # Verify mixed dimensions: kind 1/4/topic = 256, kind 2 = 768
         report_v1 = verify_embeddings.verify_index(idx_v1, fts_db=fts_v1_path)
         assert report_v1["ok"] is True, report_v1["errors"]
-        assert report_v1["counts"]["intent_prototypes"] == 0
+        assert "intent_prototypes" not in report_v1["counts"]
         assert report_v1["counts"]["doc_chunks_by_kind"] == {"1": 3, "2": 1, "4": 1}
 
         # Build FTS v2: doc (10, H1) shifted id 1 -> 101 (unchanged), (10, H2) changed,
@@ -492,7 +492,7 @@ class TestSchemaBuilderIncrementalAndVerifier:
         summary = verify_embeddings.merge_shards(merged, [shard0, shard1], base_db=core_db, overwrite=True)
         assert summary["docs"] == 4
         assert summary["topics"] == 2
-        assert summary["intent_prototypes"] == 0
+        assert "intent_prototypes" not in summary
         rep = verify_embeddings.verify_index(merged, fts_db=fts_path)
         assert rep["ok"] is True, rep["errors"]
 
@@ -719,3 +719,52 @@ class TestHybridRetrieval:
             assert "intent_prototypes" not in tables
         finally:
             c.close()
+
+    def test_eval_harness_quantiles_tier2_and_missing_intent_table(self, tmp_path, monkeypatch):
+        from clinref.evals.embeddings.metrics import _quantiles
+        from clinref.evals.embeddings.runner import _load_full_index_mixed, _query_tier2_sections
+
+        q = _quantiles([0.1, 0.5, 0.9])
+        assert q["min"] == pytest.approx(0.1, abs=1e-5)
+        assert q["median"] == pytest.approx(0.5, abs=1e-5)
+        assert q["max"] == pytest.approx(0.9, abs=1e-5)
+
+        fts_path = tmp_path / "fts_eval.db"
+        c = _make_fts_db(
+            fts_path,
+            docs=[
+                (1, 1, "10", "H1", "medical_review", "AF", "INTRO", "Atrial fibrillation management text."),
+                (2, 2, "50", None, "graphic_table", "AF table", "Table", "Drug | Dose"),
+            ],
+        )
+        c.close()
+        monkeypatch.setattr(build_embeddings, "create_embedder", lambda *a, **kw: _FakeEmbedder())
+        idx_path = tmp_path / "eval_idx.db"
+        rc = build_embeddings.main([
+            "--fts-db", str(fts_path),
+            "--output", str(idx_path),
+            "--tier", "all",
+            "--overwrite",
+            "--runtime", "litert",
+            "--max-seq-len", "2048",
+        ])
+        assert rc == 0
+
+        loaded = _load_full_index_mixed(idx_path)
+        try:
+            assert loaded["topic_ids"] == ["10"]
+            assert loaded["kind1_count"] == 1
+            # Force empty topic_title on kind=1 row to prove fallback via topic_titles works without NameError.
+            loaded["conn"].execute("UPDATE doc_embeddings SET topic_title = '' WHERE kind = 1")
+            qvec = np.ones((loaded["topic_dim"],), dtype=np.float32)
+            qvec /= np.linalg.norm(qvec)
+            rows = _query_tier2_sections(
+                loaded["conn"],
+                ["10"],
+                qvec,
+                topic_titles=loaded["topic_titles"],
+            )
+            assert len(rows) == 1
+            assert rows[0]["topicTitle"] == "AF"
+        finally:
+            loaded["conn"].close()

@@ -4,13 +4,6 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence
 
 RRF_K = 60
-HYBRID_VARIANTS = (
-    "balanced",
-    "lex12_semall",
-    "lex12_sem12",
-    "lex50_semall",
-    "weighted_lex05",
-)
 
 
 # ---------------------------------------------------------------------------
@@ -1098,6 +1091,11 @@ MILESTONE3_QUERIES: list[dict[str, Any]] = [
     _qm3("neg-near-55", "negative_near", "surgical instrument stainless steel import tariff", expect_abstain=True),
 ]
 
+# FULL_QUERIES composition (231 total, 0 duplicate IDs/queries, 0 overlap with live.py):
+#   - 90 topic_targets across the 9 categories in ALL_TOPIC_QUERY_CATEGORIES
+#   - 14 table_targets (10 in 'table' + 4 in 'pregnancy'/'population')
+#   - 13 section_target, 17 algorithm_targets
+#   - 52 far-domain negatives ('negative') + 55 near-domain negatives ('negative_near')
 FULL_QUERIES: list[dict[str, Any]] = QUERIES + MILESTONE3_QUERIES
 
 ALL_TOPIC_QUERY_CATEGORIES = (
@@ -1110,22 +1108,5 @@ ALL_TOPIC_QUERY_CATEGORIES = (
     "population",
     "audience",
     "multi_entity",
-)
-
-PINPOINT_TOPICS = sorted(
-    {
-        q["section_target"]["topic_id"]
-        for q in QUERIES
-        if q.get("section_target")
-    },
-    key=lambda x: int(x) if x.isdigit() else 0,
-)
-
-TOPIC_QUERY_CATEGORIES = (
-    "eval_retrieval",
-    "lay",
-    "abbrev",
-    "multilingual",
-    "negation",
 )
 

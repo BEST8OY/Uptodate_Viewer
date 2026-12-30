@@ -1051,6 +1051,53 @@ class TestQuantityExtraction:
         assert "2.5 mg" in q
         assert "5 mg" in q
 
+    def test_compound_long_form_flow_rate_normalization(self):
+        from clinref.core.quantities import extract_quantities
+        q = extract_quantities("Oxygen 15 liters/minute, infusion 20 mL/hour, 10 mg/days, wait 15 minutes and 1 day.")
+        assert "15 l/min" in q
+        assert "20 ml/hr" in q
+        assert "10 mg/day" in q
+        assert "15 minutes" in q
+        assert "1 days" in q
+        assert "15 l/min" in extract_quantities("nonrebreather at 15 L/min")
+
+    def test_extract_evidence_quantities_propagates_single_table_header_unit(self):
+        from clinref.core.quantities import extract_evidence_quantities, extract_quantities
+        md = (
+            "| Fold above ULN | Methimazole dose (mg/day) | PTU dose (mg/day) administered in 2 to 3 divided doses (oral) | Alt (mg/dL or mmol/L) |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 1.1 to 1.5 | 5 to 10 | 100 to 150 | 2 to 3 |\n"
+            "| 1.5 to 2 | 10 to 20 | 200 to 400 | See text |\n"
+            "| 2 to 3, or higher | 30 to 40 ¶Δ | 450 to 600 ¶ | 4 to 6 |\n"
+        )
+        # Strict extract_quantities must NOT infer table header units.
+        strict = extract_quantities(md)
+        assert "100 mg/day" not in strict
+        assert "200 mg/day" not in strict
+        # Evidence helper propagates single valid parenthesized clinical units.
+        ev = extract_evidence_quantities(md)
+        for key in ("5 mg/day", "10 mg/day", "30 mg/day", "40 mg/day", "100 mg/day", "150 mg/day", "200 mg/day", "400 mg/day", "450 mg/day", "600 mg/day"):
+            assert key in ev, f"Missing {key} in {ev}"
+        # Ambiguous multi-unit column headers must be skipped.
+        assert "2 mg/dl" not in ev
+        assert "2 mmol/l" not in ev
+        assert "4 mg/dl" not in ev
+        # Non-unit column headers must not attach units.
+        assert not any(k.startswith("1.1 ") for k in ev)
+
+    def test_denominator_abbrev_spanish_durations_and_trailing_header_unit(self):
+        from clinref.core.quantities import extract_evidence_quantities, extract_quantities
+        q = extract_quantities("10 mL/h, 10 mg/kg/d, 7 días, 2 semanas, 8 horas, 15 minutos.")
+        assert "10 ml/hr" in q
+        assert "10 mg/kg/day" in q
+        assert "7 days" in q
+        assert "2 weeks" in q
+        assert "8 hours" in q
+        assert "15 minutes" in q
+        md = "| PTU dose mg/day |\n| --- |\n| 100 to 150 |\n"
+        ev = extract_evidence_quantities(md)
+        assert "100 mg/day" in ev and "150 mg/day" in ev
+
 
 class TestAutoPopulateRefs:
     """Tests for _auto_populate_refs — only valid sections with titles should produce refs."""
@@ -1654,6 +1701,15 @@ class TestLiveEvaluation:
         assert is_bluf("**Clinical conclusion:** start symptomatic therapy.") is True
         assert has_empty_header("### Duration\n- Not specified in retrieved UpToDate sections.") is True
         assert has_empty_header("### Duration\n- Treat for 5 days.") is False
+        assert has_empty_header("### Empty\n\n### Next\n- Body") is True
+        assert has_empty_header("### Consideraciones\n- No especificado en las secciones.") is True
+
+        from clinref.evals.live import DISALLOWED_ATX_RE, INLINE_CITE_RE, PREAMBLE_RE
+        assert PREAMBLE_RE.match("Surefootedness is impaired") is None
+        assert PREAMBLE_RE.match("Hello, here is the answer") is not None
+        assert DISALLOWED_ATX_RE.search("# [Bracketed Title]") is not None
+        assert INLINE_CITE_RE.search("range [5-10] mg") is None
+        assert INLINE_CITE_RE.search("HLA-B*5701 [1]") is not None
 
     def test_budgeted_llm_enforces_hard_call_cap(self):
         from types import SimpleNamespace

@@ -4,7 +4,6 @@ from clinref.evals.embeddings.metrics import (
     _best_threshold,
     _roc_auc,
     compute_metrics,
-    hybrid_rrf_variants,
     reciprocal_rank_fusion,
 )
 from clinref.evals.embeddings.queries import FULL_QUERIES, QUERIES
@@ -16,7 +15,6 @@ __all__ = [
     "_best_threshold",
     "_roc_auc",
     "compute_metrics",
-    "hybrid_rrf_variants",
     "main",
     "reciprocal_rank_fusion",
 ]
