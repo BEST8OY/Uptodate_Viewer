@@ -168,7 +168,7 @@ Schema:
   "keep_sections": ["S1", "S4"],
   "keep_tables": ["T1", "T2"],
   "gap_queries": [
-    {"q": "1-5 canonical English keywords for a missing clinical facet", "scope": "medical|drug|both", "want_tables": true}
+    {"q": "concise core clinical keywords for a missing facet", "scope": "medical|drug|both", "want_tables": true}
   ]
 }
 
