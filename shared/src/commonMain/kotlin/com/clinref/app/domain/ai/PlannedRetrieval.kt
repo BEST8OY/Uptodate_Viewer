@@ -164,7 +164,7 @@ Rules:
 1. Rank `keep_sections` most-relevant first (respect `max_sections` in `<limits>`). Fewer is better when fewer suffice; drop off-topic or duplicate noise ruthlessly.
 2. Rank `keep_tables` most-relevant first (respect `max_tables` in `<limits>`). Keep only tables that directly answer the inquiry; skip staging/scoring tables unless grading or scoring is asked.
 3. Cover all relevant clinical facets, including life-stage constraints, key differential categories (when DDx), and urgent exclusions.
-4. Emit `gap_queries` (0 to `max_gaps` in `<limits>`) only if a major clinical facet, named drug, population guideline, or urgent mimic is genuinely absent. Do NOT emit `gap_queries` for non-clinical details outside a medical reference. Otherwise set `"gap_queries": []`.
+4. Emit `gap_queries` (0 to `max_gaps` in `<limits>`) only if a major clinical facet, named drug, population guideline, or urgent mimic is genuinely absent. Each `gap_query` must be <=5 canonical English keywords (no filler words like `drugs`, `choices`, or `management`). Do NOT emit `gap_queries` for non-clinical details outside a medical reference. Otherwise set `"gap_queries": []`.
 5. Use only exact keys listed in `<candidate_evidence>` (e.g., "S3", "T2"). Never invent keys."""
 
     private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }

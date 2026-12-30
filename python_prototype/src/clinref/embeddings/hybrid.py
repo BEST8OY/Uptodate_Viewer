@@ -51,7 +51,7 @@ DRUG_SUBTYPES = frozenset({
     "drug_international",
     "drug_patient",
 })
-OOD_EARLY_EXIT_THRESHOLD = 0.72
+OOD_EARLY_EXIT_THRESHOLD = 0.74
 M1_SECTION_SCORE_CAP = 0.80
 M1_TABLE_SCORE_BOOST = 0.03
 DRUG_DUP_JACCARD_THRESHOLD = 0.90
@@ -1051,7 +1051,7 @@ class LocalHybridRetriever:
             })
 
         # Stage 1 OOD early-exit: short-circuit before decompressing any topic/table assets
-        # when ALL planned subqueries sit below 0.72 and none had an exact/normalized match.
+        # when ALL planned subqueries sit below 0.74 and none had an exact/normalized match.
         if per_query_telemetry and all(
             float(pq_t.get("max_topic_sim") or 0.0) < OOD_EARLY_EXIT_THRESHOLD
             and str(pq_t.get("match_type") or "").lower() not in _EXACT_MATCH_TYPES

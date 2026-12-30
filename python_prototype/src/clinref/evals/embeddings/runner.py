@@ -470,9 +470,11 @@ def _run_full_eval(args: argparse.Namespace) -> int:
         }
         topic_ranked_by_task: dict[str, dict[str, list[str]]] = {"search": {}, "question_answering": {}}
         topic_score_map_by_task: dict[str, dict[str, dict[str, float]]] = {"search": {}, "question_answering": {}}
+        # Include section_queries so shortlist/Tier-2 evaluation has precomputed topic/calc rankings.
+        rank_queries = list({q["id"]: q for q in [*topic_queries, *section_queries]}.values())
         for task in ("search", "question_answering"):
             mat = topic_scores_by_task[task]
-            for q in topic_queries:
+            for q in rank_queries:
                 row = mat[q_idx_by_id[q["id"]]]
                 top_order = np.argsort(-row, kind="mergesort")[:120]
                 topic_ranked_by_task[task][q["id"]] = [topic_ids[int(i)] for i in top_order]
@@ -483,7 +485,7 @@ def _run_full_eval(args: argparse.Namespace) -> int:
         calc_scores_768: dict[str, dict[str, float]] = {}
         calc_ranked_768: dict[str, list[str]] = {}
         calc_ranked_256: dict[str, list[str]] = {}
-        for q in topic_queries:
+        for q in rank_queries:
             qi = q_idx_by_id[q["id"]]
             c_ord, c_sc = _maxpool_entity_ranking(idx["calc_vecs"], idx["calc_items"], q_768["search"][qi])
             calc_ranked_768[q["id"]] = c_ord

@@ -417,7 +417,7 @@ class SemanticRetrievalService(
         }
 
         // Stage 1 OOD early-exit: short-circuit before decompressing any topic/table assets
-        // when ALL planned subqueries sit below the conservative floor (0.72f < pos_min 0.751)
+        // when ALL planned subqueries sit below the conservative floor (0.74f < pos_min 0.751)
         // and none produced an exact/normalized lexical match.
         val allBelowOodFloor = perQTel.isNotEmpty() && perQTel.all { tel ->
             tel.maxTopicSim < OOD_EARLY_EXIT_THRESHOLD &&
@@ -515,7 +515,7 @@ class SemanticRetrievalService(
     }
 
     companion object {
-        const val OOD_EARLY_EXIT_THRESHOLD = 0.72f
+        const val OOD_EARLY_EXIT_THRESHOLD = 0.74f
         const val M1_SECTION_SCORE_CAP = 0.80f
         const val DRUG_DUP_JACCARD_THRESHOLD = 0.90
         private const val SUBSUMED_MARKER = "(Content included in section ["
