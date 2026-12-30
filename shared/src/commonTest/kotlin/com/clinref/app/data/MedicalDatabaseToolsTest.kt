@@ -961,5 +961,36 @@ class MedicalDatabaseToolsTest {
         assertTrue("warfarin" in res.refine_with)
         assertTrue("warfarin interactions" in res.refine_with)
     }
+
+    @Test
+    fun `getGraphicContent preserves exponent superscripts, inline subscripts, nested tables, and spans`() {
+        val html = """
+            <p>Platelets &lt;100 × 10<sup>9</sup>/L, BSA 1.8 m<sup>2</sup>, Ca<sup>2+</sup>, PaCO<sub>2</sub>, C<sub>max</sub>, 5<sup>th</sup> percentile.</p>
+            <table>
+              <tr><th colspan="2">Group</th><th>Detail</th></tr>
+              <tr><td rowspan="2">Severe</td><td>A</td><td><table><tr><td>In1</td><td>In2</td></tr></table></td></tr>
+              <tr><td>B</td><td>10<sup>3</sup> cells/mm<sup>3</sup></td></tr>
+            </table>
+        """.trimIndent()
+        every { assetRepository.getGraphic("777") } returns com.clinref.app.domain.GraphicData(
+            id = "777",
+            title = "Complex Table",
+            type = "graphic",
+            subtype = "graphic_table",
+            imageHtml = html
+        )
+
+        val res = tools.getGraphicContent("777")
+        assertTrue("Missing 10^9/L: ${res.markdown}", "10^9/L" in res.markdown)
+        assertTrue("Missing m^2: ${res.markdown}", "m^2" in res.markdown)
+        assertTrue("Missing Ca^2+: ${res.markdown}", "Ca^2+" in res.markdown)
+        assertTrue("Missing PaCO2: ${res.markdown}", "PaCO2" in res.markdown)
+        assertTrue("Missing Cmax: ${res.markdown}", "Cmax" in res.markdown)
+        assertTrue("Ordinal altered: ${res.markdown}", "5th" in res.markdown)
+        assertTrue("Missing 10^3 cells/mm^3: ${res.markdown}", "10^3 cells/mm^3" in res.markdown)
+        assertTrue("Colspan not padded: ${res.markdown}", "| Group |  | Detail |" in res.markdown)
+        assertTrue("Rowspan not expanded: ${res.markdown}", "| Severe | B |" in res.markdown)
+        assertTrue("Nested table lost: ${res.markdown}", "In1" in res.markdown && "In2" in res.markdown)
+    }
 }
 

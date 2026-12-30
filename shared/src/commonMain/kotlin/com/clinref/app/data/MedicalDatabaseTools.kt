@@ -99,24 +99,33 @@ class MedicalDatabaseTools(
         private val EM_I_REGEX = Regex("</?(?:em|i)\\b[^>]*>", RegexOption.IGNORE_CASE)
 
         // Precompiled table conversion regexes
-        private val TABLE_REGEX = Regex("""<table\b[^>]*>(.*?)</table>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        private val TABLE_TAG_SCAN_REGEX = Regex("""<table\b[^>]*>|</table>""", RegexOption.IGNORE_CASE)
+        private val TABLE_OPEN_END_REGEX = Regex("""<table\b[^>]*>""", RegexOption.IGNORE_CASE)
         private val TR_REGEX = Regex("""<tr\b[^>]*>(.*?)</tr>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        private val CELL_REGEX = Regex("""<(?:th|td)\b[^>]*>(.*?)</(?:th|td)>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        private val CELL_FULL_REGEX = Regex("""<(th|td)\b([^>]*)>(.*?)</\1>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        private val COLSPAN_REGEX = Regex("""\bcolspan\s*=\s*["']?(\d+)""", RegexOption.IGNORE_CASE)
+        private val ROWSPAN_REGEX = Regex("""\browspan\s*=\s*["']?(\d+)""", RegexOption.IGNORE_CASE)
+        private val SUP_TAG_REGEX = Regex("""<sup\b[^>]*>(.*?)</sup>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        private val SUP_EXP_CONTENT_REGEX = Regex("""^[+\-−]?\d+[+\-−]?$|^[+\-−]$""")
+        private val SUP_PREV_BASE_REGEX = Regex("""(?:^|[^a-zA-Z0-9])(?:10|m|cm|mm|km|nm|µm|μm|um|kg|g|mg|s|sec|min|hr|l|dl|ml|mol|mmol|ca|mg|na|k|fe|zn|cu|cl|hco|po|so|no)$""", RegexOption.IGNORE_CASE)
         private val NEWLINE_REGEX = Regex("""[\r\n]+""")
         private val RAW_GRAPHIC_PREFIX_REGEX = Regex("(?i)^(?:graphic[-_]?(?:table[-_]?)?|table[-_]?)")
-        private val INLINE_TABLE_CLASS_REGEX = Regex(
-            """class\s*=\s*["'][^"']*(?:\bgraphic_table\b[^"']*\bgraphicRef(\d+)\b|\bgraphicRef(\d+)\b[^"']*\bgraphic_table\b)[^"']*["']""",
-            RegexOption.IGNORE_CASE
-        )
+        private val CLASS_ATTR_REGEX = Regex("""\bclass\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+        private val GRAPHIC_TABLE_TOKEN_REGEX = Regex("""\bgraphic_table\b""", RegexOption.IGNORE_CASE)
+        private val GRAPHIC_REF_ID_REGEX = Regex("""\bgraphicRef(\d+)\b""", RegexOption.IGNORE_CASE)
 
         internal fun extractInlineTableIds(sectionHtml: String, allowedTableIds: Set<String>): List<String> {
             if (sectionHtml.isEmpty() || allowedTableIds.isEmpty()) return emptyList()
             val out = ArrayList<String>()
             val seen = HashSet<String>()
-            for (m in INLINE_TABLE_CLASS_REGEX.findAll(sectionHtml)) {
-                val gid = m.groupValues[1].ifEmpty { m.groupValues[2] }
-                if (gid.isNotEmpty() && gid in allowedTableIds && gid !in BOILERPLATE_GRAPHIC_IDS && seen.add(gid)) {
-                    out.add(gid)
+            for (classMatch in CLASS_ATTR_REGEX.findAll(sectionHtml)) {
+                val classVal = classMatch.groupValues[1]
+                if (!GRAPHIC_TABLE_TOKEN_REGEX.containsMatchIn(classVal)) continue
+                for (refMatch in GRAPHIC_REF_ID_REGEX.findAll(classVal)) {
+                    val gid = refMatch.groupValues[1]
+                    if (gid.isNotEmpty() && gid in allowedTableIds && gid !in BOILERPLATE_GRAPHIC_IDS && seen.add(gid)) {
+                        out.add(gid)
+                    }
                 }
             }
             return out
@@ -185,8 +194,21 @@ class MedicalDatabaseTools(
         return outlineCache.getOrPut(topicId) { parseOutlineSections(outlineHtml) }
     }
 
-    private fun resolveSearchOutcome(query: String): SearchRepositoryOutcome {
-        val detailed = searchRepository.searchTopicsWithMeta(query)
+    private fun resolveSearchOutcome(
+        query: String,
+        includeSnippets: Boolean = true,
+        includeTables: Boolean = true
+    ): SearchRepositoryOutcome {
+        val detailed = if (includeSnippets && includeTables) {
+            searchRepository.searchTopicsWithMeta(query)
+        } else {
+            searchRepository.searchTopicsWithMeta(
+                query = query,
+                audience = com.clinref.app.domain.Audience.ALL,
+                includeSnippets = includeSnippets,
+                includeTables = includeTables
+            )
+        }
         val isUnstubbedMockOutcome = detailed.results.isEmpty() && detailed.effectiveQuery.isBlank()
         return if (isUnstubbedMockOutcome || detailed.matchType == SearchDao.SearchMatchType.UNSET) {
             val legacy = searchRepository.searchTopics(query)
@@ -219,24 +241,47 @@ class MedicalDatabaseTools(
         emptyList()
     }
 
-    fun searchTopics(query: String, maxResults: Int): SearchTopicsResponse {
+    fun searchTopics(query: String, maxResults: Int): SearchTopicsResponse =
+        searchTopics(
+            query = query,
+            maxResults = maxResults,
+            includeRefineSuggestions = true,
+            includeSnippets = true,
+            includeTables = true
+        )
+
+    fun searchTopics(
+        query: String,
+        maxResults: Int,
+        includeRefineSuggestions: Boolean,
+        includeSnippets: Boolean,
+        includeTables: Boolean
+    ): SearchTopicsResponse {
         val cleanQuery = query.trim()
         val effectiveLimit = maxResults.coerceAtLeast(1)
         if (cleanQuery.isEmpty()) {
             return SearchTopicsResponse()
         }
 
-        val outcome = resolveSearchOutcome(cleanQuery)
+        val outcome = resolveSearchOutcome(
+            query = cleanQuery,
+            includeSnippets = includeSnippets,
+            includeTables = includeTables
+        )
 
         val results = formatSearchResults(outcome.results).take(effectiveLimit)
         if (results.isNotEmpty()) {
             if (outcome.matchType == SearchDao.SearchMatchType.ANCHOR_FALLBACK) {
-                val anchorSuggestions = buildRefineSuggestions(
-                    query = cleanQuery,
-                    effectiveQuery = outcome.effectiveQuery,
-                    droppedTokens = outcome.droppedTokens,
-                    limit = MAX_REFINE_SUGGESTIONS
-                )
+                val anchorSuggestions = if (includeRefineSuggestions) {
+                    buildRefineSuggestions(
+                        query = cleanQuery,
+                        effectiveQuery = outcome.effectiveQuery,
+                        droppedTokens = outcome.droppedTokens,
+                        limit = MAX_REFINE_SUGGESTIONS
+                    )
+                } else {
+                    emptyList()
+                }
                 val droppedNote = outcome.droppedTokens.takeIf { it.isNotEmpty() }
                     ?.joinToString(", ")
                     ?.let { " (unmatched terms: $it)" }
@@ -254,9 +299,11 @@ class MedicalDatabaseTools(
             }
 
             val wordCount = cleanQuery.split(WHITESPACE_REGEX).count { it.isNotBlank() }
-            val shouldOfferProactiveRefines = wordCount <= 2 ||
-                results.size >= DEFAULT_SEARCH_RESULTS ||
-                outcome.matchType == SearchDao.SearchMatchType.MULTI_TOKEN
+            val shouldOfferProactiveRefines = includeRefineSuggestions && (
+                wordCount <= 2 ||
+                    results.size >= DEFAULT_SEARCH_RESULTS ||
+                    outcome.matchType == SearchDao.SearchMatchType.MULTI_TOKEN
+                )
             val proactiveRefines = if (shouldOfferProactiveRefines) {
                 buildRefineSuggestions(
                     query = cleanQuery,
@@ -281,7 +328,11 @@ class MedicalDatabaseTools(
         }
 
         // No direct hit: surface refine_with suggestions from the typeahead vocabulary without blind auto-redirects.
-        val suggestions = searchRepository.getSuggestions(cleanQuery).distinct().take(MAX_REFINE_SUGGESTIONS)
+        val suggestions = if (includeRefineSuggestions) {
+            searchRepository.getSuggestions(cleanQuery).distinct().take(MAX_REFINE_SUGGESTIONS)
+        } else {
+            emptyList()
+        }
 
         return SearchTopicsResponse(
             query = cleanQuery,
@@ -900,6 +951,10 @@ class MedicalDatabaseTools(
         s = s.replace(STRONG_B_REGEX, "**")
         s = s.replace(EM_I_REGEX, "*")
 
+        // Preserve scientific/unit/ion superscripts (10^9, m^2, Ca^2+) before stripping tags;
+        // leave ordinals (5th), footnotes, and <sub> inline (PaCO2, Cmax).
+        s = preserveExponentSuperscripts(s)
+
         s = s.replace(STRIP_TAGS_REGEX, "")
 
         // Strip footnote citation references like [1], [1,2], [1-3]
@@ -921,38 +976,226 @@ class MedicalDatabaseTools(
         return cleanedLines.joinToString("\n").trim()
     }
 
-    private fun convertHtmlTablesToMarkdown(html: String): String {
-        return TABLE_REGEX.replace(html) { matchResult ->
-            val tableContent = matchResult.groupValues[1]
-            val rows = TR_REGEX.findAll(tableContent).map { trMatch ->
-                CELL_REGEX.findAll(trMatch.groupValues[1]).map { cellMatch ->
-                    var cellText = STRIP_TAGS_REGEX.replace(cellMatch.groupValues[1], "")
-                    cellText = decodeHtmlEntities(cellText)
-                    // Keep each table row on a single line: replace newlines with space
-                    cellText = cellText.replace(NEWLINE_REGEX, " ")
-                    cellText = cellText.replace(WHITESPACE_REGEX, " ")
-                    cellText = cellText.replace("|", "\\|").trim()
-                    cellText
-                }.toList()
-            }.filter { it.isNotEmpty() }.toList()
-
-            if (rows.isEmpty()) return@replace matchResult.value
-
-            val maxCols = rows.maxOf { it.size }
-            val sb = StringBuilder("\n\n")
-
-            val header = rows.first()
-            sb.append("| ").append(header.padTo(maxCols, "").joinToString(" | ")).append(" |\n")
-
-            val sep = List(maxCols) { "---" }
-            sb.append("| ").append(sep.joinToString(" | ")).append(" |\n")
-
-            for (row in rows.drop(1)) {
-                sb.append("| ").append(row.padTo(maxCols, "").joinToString(" | ")).append(" |\n")
+    private fun preserveExponentSuperscripts(html: String): String {
+        if (!html.contains("<sup", ignoreCase = true)) return html
+        val out = StringBuilder(html.length + 32)
+        var cursor = 0
+        for (m in SUP_TAG_REGEX.findAll(html)) {
+            if (m.range.first > cursor) out.append(html, cursor, m.range.first)
+            val innerRaw = m.groupValues[1]
+            val innerPlain = STRIP_TAGS_REGEX.replace(innerRaw, "").trim()
+            val shouldPrefixCaret = innerPlain.isNotEmpty() &&
+                SUP_EXP_CONTENT_REGEX.matches(innerPlain) &&
+                (
+                    innerPlain.endsWith("+") || innerPlain.endsWith("-") || innerPlain.endsWith("−") ||
+                        innerPlain.startsWith("-") || innerPlain.startsWith("−") || innerPlain.startsWith("+") ||
+                        SUP_PREV_BASE_REGEX.containsMatchIn(
+                            STRIP_TAGS_REGEX.replace(
+                                html.substring(maxOf(0, m.range.first - 24), m.range.first),
+                                ""
+                            ).trimEnd()
+                        )
+                    )
+            if (shouldPrefixCaret) {
+                out.append('^').append(innerPlain)
+            } else {
+                out.append(innerRaw)
             }
-            sb.append("\n")
-            sb.toString()
+            cursor = m.range.last + 1
         }
+        if (cursor < html.length) out.append(html, cursor, html.length)
+        return out.toString()
+    }
+
+    private fun convertHtmlTablesToMarkdown(html: String): String {
+        if (!html.contains("<table", ignoreCase = true)) return html
+        val out = StringBuilder(html.length)
+        var cursor = 0
+        while (cursor < html.length) {
+            val openMatch = TABLE_OPEN_END_REGEX.find(html, cursor) ?: break
+            out.append(html, cursor, openMatch.range.first)
+            var depth = 1
+            var scanPos = openMatch.range.last + 1
+            var closeStart = -1
+            var closeEnd = -1
+            while (depth > 0) {
+                val nextTag = TABLE_TAG_SCAN_REGEX.find(html, scanPos) ?: break
+                if (nextTag.value.startsWith("</", ignoreCase = true)) {
+                    depth--
+                    if (depth == 0) {
+                        closeStart = nextTag.range.first
+                        closeEnd = nextTag.range.last + 1
+                    }
+                } else {
+                    depth++
+                }
+                scanPos = nextTag.range.last + 1
+            }
+            if (closeStart == -1) {
+                // Unclosed <table>: keep tail intact.
+                out.append(html, openMatch.range.first, html.length)
+                return out.toString()
+            }
+            val innerHtml = html.substring(openMatch.range.last + 1, closeStart)
+            out.append(renderMarkdownTable(innerHtml, html.substring(openMatch.range.first, closeEnd)))
+            cursor = closeEnd
+        }
+        if (cursor < html.length) out.append(html, cursor, html.length)
+        return out.toString()
+    }
+
+    private fun flattenNestedTablesInline(cellHtml: String): String {
+        if (!cellHtml.contains("<table", ignoreCase = true)) return cellHtml
+        val out = StringBuilder(cellHtml.length)
+        var cursor = 0
+        while (cursor < cellHtml.length) {
+            val openMatch = TABLE_OPEN_END_REGEX.find(cellHtml, cursor) ?: break
+            out.append(cellHtml, cursor, openMatch.range.first)
+            var depth = 1
+            var scanPos = openMatch.range.last + 1
+            var closeStart = -1
+            var closeEnd = -1
+            while (depth > 0) {
+                val nextTag = TABLE_TAG_SCAN_REGEX.find(cellHtml, scanPos) ?: break
+                if (nextTag.value.startsWith("</", ignoreCase = true)) {
+                    depth--
+                    if (depth == 0) {
+                        closeStart = nextTag.range.first
+                        closeEnd = nextTag.range.last + 1
+                    }
+                } else {
+                    depth++
+                }
+                scanPos = nextTag.range.last + 1
+            }
+            if (closeStart == -1) {
+                out.append(cellHtml, openMatch.range.first, cellHtml.length)
+                return out.toString()
+            }
+            val inner = cellHtml.substring(openMatch.range.last + 1, closeStart)
+            val rowTexts = extractTopLevelRows(inner).map { row ->
+                row.map { (text, _, _) -> text }.filter { it.isNotEmpty() }.joinToString(" | ")
+            }.filter { it.isNotEmpty() }
+            out.append(" ").append(rowTexts.joinToString("; ")).append(" ")
+            cursor = closeEnd
+        }
+        if (cursor < cellHtml.length) out.append(cellHtml, cursor, cellHtml.length)
+        return out.toString()
+    }
+
+    /** Extract rows belonging strictly to this table (masking nested `<table>...</table>` ranges). */
+    private fun extractTopLevelRows(tableInnerHtml: String): List<List<Triple<String, Int, Int>>> {
+        val masked = if (tableInnerHtml.contains("<table", ignoreCase = true)) {
+            val sb = StringBuilder(tableInnerHtml.length)
+            var cursor = 0
+            while (cursor < tableInnerHtml.length) {
+                val openMatch = TABLE_OPEN_END_REGEX.find(tableInnerHtml, cursor) ?: break
+                sb.append(tableInnerHtml, cursor, openMatch.range.first)
+                val placeholderStart = openMatch.range.first
+                var depth = 1
+                var scanPos = openMatch.range.last + 1
+                var closeEnd = tableInnerHtml.length
+                while (depth > 0) {
+                    val nextTag = TABLE_TAG_SCAN_REGEX.find(tableInnerHtml, scanPos) ?: break
+                    if (nextTag.value.startsWith("</", ignoreCase = true)) {
+                        depth--
+                        if (depth == 0) closeEnd = nextTag.range.last + 1
+                    } else {
+                        depth++
+                    }
+                    scanPos = nextTag.range.last + 1
+                }
+                val nested = tableInnerHtml.substring(placeholderStart, closeEnd)
+                sb.append(flattenNestedTablesInline(nested))
+                cursor = closeEnd
+            }
+            if (cursor < tableInnerHtml.length) sb.append(tableInnerHtml, cursor, tableInnerHtml.length)
+            sb.toString()
+        } else {
+            tableInnerHtml
+        }
+
+        val rows = ArrayList<List<Triple<String, Int, Int>>>()
+        for (trMatch in TR_REGEX.findAll(masked)) {
+            val cells = ArrayList<Triple<String, Int, Int>>()
+            for (cellMatch in CELL_FULL_REGEX.findAll(trMatch.groupValues[1])) {
+                val attrs = cellMatch.groupValues[2]
+                val colspan = (COLSPAN_REGEX.find(attrs)?.groupValues?.get(1)?.toIntOrNull() ?: 1).coerceIn(1, 20)
+                val rowspan = (ROWSPAN_REGEX.find(attrs)?.groupValues?.get(1)?.toIntOrNull() ?: 1).coerceIn(1, 50)
+                var cellText = preserveExponentSuperscripts(cellMatch.groupValues[3])
+                cellText = STRIP_TAGS_REGEX.replace(cellText, "")
+                cellText = decodeHtmlEntities(cellText)
+                cellText = cellText.replace(NEWLINE_REGEX, " ")
+                cellText = cellText.replace(WHITESPACE_REGEX, " ")
+                cellText = cellText.replace("|", "\\|").trim()
+                cells.add(Triple(cellText, colspan, rowspan))
+            }
+            if (cells.isNotEmpty()) rows.add(cells)
+        }
+        return rows
+    }
+
+    private fun renderMarkdownTable(tableInnerHtml: String, rawFallback: String): String {
+        val rawRows = extractTopLevelRows(tableInnerHtml)
+        if (rawRows.isEmpty()) return rawFallback
+
+        val expandedRows = ArrayList<List<String>>(rawRows.size)
+        val activeRowspans = HashMap<Int, Pair<String, Int>>() // colIdx -> (text, remainingRows)
+
+        for (rawRow in rawRows) {
+            val rowOut = ArrayList<String>()
+            var col = 0
+            var cellIdx = 0
+            while (cellIdx < rawRow.size || activeRowspans.containsKey(col)) {
+                val carried = activeRowspans[col]
+                if (carried != null) {
+                    rowOut.add(carried.first)
+                    val rem = carried.second - 1
+                    if (rem <= 0) activeRowspans.remove(col) else activeRowspans[col] = carried.first to rem
+                    col++
+                    continue
+                }
+                val (text, colspan, rowspan) = rawRow[cellIdx++]
+                repeat(colspan) { spanOffset ->
+                    val cellVal = if (spanOffset == 0) text else ""
+                    rowOut.add(cellVal)
+                    if (rowspan > 1) {
+                        activeRowspans[col] = cellVal to (rowspan - 1)
+                    }
+                    col++
+                }
+            }
+            // Drain any trailing active rowspans past the last explicit cell.
+            val maxPendingCol = activeRowspans.keys.maxOrNull() ?: -1
+            while (col <= maxPendingCol) {
+                val carried = activeRowspans[col]
+                if (carried != null) {
+                    rowOut.add(carried.first)
+                    val rem = carried.second - 1
+                    if (rem <= 0) activeRowspans.remove(col) else activeRowspans[col] = carried.first to rem
+                } else {
+                    rowOut.add("")
+                }
+                col++
+            }
+            if (rowOut.isNotEmpty()) expandedRows.add(rowOut)
+        }
+        if (expandedRows.isEmpty()) return rawFallback
+
+        val maxCols = expandedRows.maxOf { it.size }
+        val sb = StringBuilder("\n\n")
+
+        val header = expandedRows.first()
+        sb.append("| ").append(header.padTo(maxCols, "").joinToString(" | ")).append(" |\n")
+
+        val sep = List(maxCols) { "---" }
+        sb.append("| ").append(sep.joinToString(" | ")).append(" |\n")
+
+        for (row in expandedRows.drop(1)) {
+            sb.append("| ").append(row.padTo(maxCols, "").joinToString(" | ")).append(" |\n")
+        }
+        sb.append("\n")
+        return sb.toString()
     }
 
     private fun decodeHtmlEntities(text: String): String {

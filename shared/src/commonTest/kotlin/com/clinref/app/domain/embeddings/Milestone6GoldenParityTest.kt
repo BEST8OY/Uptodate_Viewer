@@ -15,11 +15,19 @@ class Milestone6GoldenParityTest {
         VectorHit(id, score, kind, topicId, sectionId, 0, "medical_review", "Title $id", "Heading $id")
 
     @Test
-    fun pregnancyConstipationRoundRobinTablesPrioritizesLinkedTable52349OverSemanticTables() {
+    fun roundRobinTablesUsesScoreSortedMergeWithM1Boost003() {
+        // 2026-12-30 audit benchmark (n=14 tables): score-sorted merge with M1 +0.03f boost
+        // beats blind M1-first (R@1 0.786 vs 0.643, R@3 0.929 vs 0.714, MRR@10 0.854 vs 0.733).
         val m1 = listOf(Triple("constipation pregnancy", vec("52349", 0.75f, kind = 2), true))
-        val sem = listOf(listOf(Triple("constipation pregnancy", vec("59746", 0.90f, kind = 2), false), Triple("constipation pregnancy", vec("60001", 0.85f, kind = 2), false)))
+        val sem = listOf(
+            listOf(
+                Triple("constipation pregnancy", vec("59746", 0.90f, kind = 2), false),
+                Triple("constipation pregnancy", vec("60001", 0.77f, kind = 2), false)
+            )
+        )
         val selected = HybridSearchRanker.roundRobinTables(m1, sem, maxTotal = 4)
-        assertEquals(listOf("52349", "59746", "60001"), selected.map { it.second.id })
+        // Strong 0.90 semantic stays #1; linked M1 52349 (0.75+0.03=0.78) edges past nearby 0.77 semantic.
+        assertEquals(listOf("59746", "52349", "60001"), selected.map { it.second.id })
     }
 
     @Test

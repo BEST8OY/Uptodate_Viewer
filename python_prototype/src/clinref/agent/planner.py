@@ -622,14 +622,16 @@ _TRANSIENT_MARKERS = (
     "service unavailable",
     "resource_exhausted",
     "rate limit",
-    "429",
-    "500",
-    "502",
-    "503",
-    "504",
+    "too many requests",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
     "timed out",
     "timeout",
     "readerror",
+)
+_TRANSIENT_HTTP_STATUS_RE = re.compile(
+    r"(?i)(?:(?:http|status|code|error|returned|response)[^\n\d]{0,12}\b(?:429|500|502|503|504)\b|\b(?:429|500|502|503|504)\s+(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b)"
 )
 
 
@@ -638,7 +640,7 @@ def _is_transient_error(exc: BaseException) -> bool:
     if any(k in name for k in ("timeout", "connection", "remoteprotocol", "readerror")):
         return True
     msg = str(exc).lower()
-    return any(m in msg for m in _TRANSIENT_MARKERS)
+    return any(m in msg for m in _TRANSIENT_MARKERS) or bool(_TRANSIENT_HTTP_STATUS_RE.search(msg))
 
 
 def invoke_llm_resilient(

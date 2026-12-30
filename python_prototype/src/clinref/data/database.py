@@ -1034,7 +1034,14 @@ class ClinRefDatabase:
 
         return {"results": [], "match_type": "empty", "effective_query": clean, "dropped_tokens": []}
 
-    def search_topics_detailed(self, query: str, limit: Optional[int] = None) -> dict[str, Any]:
+    def search_topics_detailed(
+        self,
+        query: str,
+        limit: Optional[int] = None,
+        *,
+        include_snippets: bool = True,
+        include_tables: bool = True,
+    ) -> dict[str, Any]:
         """Search topics via unidex + optional adaptive FTS5 section/table enrichment."""
         clean = query.strip().lower()
         if not clean or (limit is not None and limit <= 0):
@@ -1061,15 +1068,18 @@ class ClinRefDatabase:
                 return unidex_out
 
             fts_hits, matched_all = self._search_fts_with_and_fallback(
-                sig_fts_tokens, include_media=False, include_snippets=True, limit=self._FTS_HYBRID_POOL_LIMIT
+                sig_fts_tokens,
+                include_media=False,
+                include_snippets=include_snippets,
+                limit=self._FTS_HYBRID_POOL_LIMIT,
             )
-            base_tables = [h for h in fts_hits if h["kind"] == 2]
+            base_tables = [h for h in fts_hits if h["kind"] == 2] if include_tables else []
             base_and_tables = [h for h in base_tables if h.get("from_and_query", True)]
-            if len(base_and_tables) < 2:
+            if include_tables and len(base_and_tables) < 2:
                 extra_tables, _ = self._search_fts_with_and_fallback(
                     sig_fts_tokens,
                     include_media=False,
-                    include_snippets=True,
+                    include_snippets=include_snippets,
                     limit=self._FTS_EXTRA_TABLES_LIMIT,
                     kinds_override="d.kind = 2",
                 )
@@ -1087,7 +1097,7 @@ class ClinRefDatabase:
             min_or_overlap = min(2, len(sig_fts_tokens))
             or_tables = (
                 self._filter_tables_by_min_token_overlap(or_candidates, sig_fts_tokens, min_or_overlap)
-                if or_candidates and min_or_overlap >= 2
+                if include_tables and or_candidates and min_or_overlap >= 2
                 else []
             )
             table_hits = and_tables + or_tables
@@ -1097,7 +1107,9 @@ class ClinRefDatabase:
 
             # Extract valid topic rows from FTS hits (exclude OR-only table fallbacks so tangential parents do not leak into results)
             cand_topics: dict[str, dict] = {}
-            topic_source_hits = [h for h in fts_hits if h["kind"] != 2 or h.get("from_and_query", True)] + and_tables
+            topic_source_hits = [
+                h for h in fts_hits if h["kind"] != 2 or (include_tables and h.get("from_and_query", True))
+            ] + and_tables
             for h in topic_source_hits:
                 if h["kind"] in (1, 3):
                     tid = h["entity_id"]
@@ -1157,39 +1169,40 @@ class ClinRefDatabase:
                 for h in selected_secs[: self._FTS_MAX_SECTION_HITS]
             ]
 
-            linked_tables = self._resolve_linked_tables_for_sections(matched_sections)
-            and_table_dicts = [
-                {
-                    "graphicId": h["entity_id"],
-                    "title": h["topic_title"],
-                    "parentTopicId": h.get("parent_topic_id"),
-                    "parentTopicTitle": h.get("parent_topic_title"),
-                    "snippet": h["snippet"],
-                }
-                for h in table_hits
-                if h.get("from_and_query", True)
-            ]
-            or_table_dicts = [
-                {
-                    "graphicId": h["entity_id"],
-                    "title": h["topic_title"],
-                    "parentTopicId": h.get("parent_topic_id"),
-                    "parentTopicTitle": h.get("parent_topic_title"),
-                    "snippet": h["snippet"],
-                }
-                for h in table_hits
-                if not h.get("from_and_query", True)
-            ]
             matched_tables: list[dict[str, Optional[str]]] = []
-            seen_tbls: set[str] = set()
-            # Priority: AND-matched tables -> linked (table N) tables -> qualified OR-matched tables.
-            for tbl in and_table_dicts + linked_tables + or_table_dicts:
-                gid = str(tbl.get("graphicId") or "")
-                if gid and gid not in seen_tbls:
-                    seen_tbls.add(gid)
-                    matched_tables.append(tbl)
-                    if len(matched_tables) >= self._FTS_MAX_TABLE_HITS:
-                        break
+            if include_tables:
+                linked_tables = self._resolve_linked_tables_for_sections(matched_sections)
+                and_table_dicts = [
+                    {
+                        "graphicId": h["entity_id"],
+                        "title": h["topic_title"],
+                        "parentTopicId": h.get("parent_topic_id"),
+                        "parentTopicTitle": h.get("parent_topic_title"),
+                        "snippet": h["snippet"],
+                    }
+                    for h in table_hits
+                    if h.get("from_and_query", True)
+                ]
+                or_table_dicts = [
+                    {
+                        "graphicId": h["entity_id"],
+                        "title": h["topic_title"],
+                        "parentTopicId": h.get("parent_topic_id"),
+                        "parentTopicTitle": h.get("parent_topic_title"),
+                        "snippet": h["snippet"],
+                    }
+                    for h in table_hits
+                    if not h.get("from_and_query", True)
+                ]
+                seen_tbls: set[str] = set()
+                # Priority: AND-matched tables -> linked (table N) tables -> qualified OR-matched tables.
+                for tbl in and_table_dicts + linked_tables + or_table_dicts:
+                    gid = str(tbl.get("graphicId") or "")
+                    if gid and gid not in seen_tbls:
+                        seen_tbls.add(gid)
+                        matched_tables.append(tbl)
+                        if len(matched_tables) >= self._FTS_MAX_TABLE_HITS:
+                            break
 
             final_match = unidex_out["match_type"]
             if final_match == "empty" and merged_rows:

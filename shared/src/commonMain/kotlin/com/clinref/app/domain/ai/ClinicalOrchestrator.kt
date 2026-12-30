@@ -180,7 +180,7 @@ class ClinicalOrchestrator(
             if (pool.mode == "hybrid") (pq0?.maxTopicSim ?: 0f) >= 0.86f else isExact0
 
         if (fastPath) {
-            pool.sections.take(minOf(8, effMaxSections)).forEach(::addSection)
+            pool.sections.take(minOf(12, effMaxSections)).forEach(::addSection)
             pool.tables.take(minOf(4, effMaxTables)).forEach(::addTable)
             Log.i(TAG, "[planned] fast-path skipped selector -> ${pickedSections.size}s/${pickedTables.size}t")
         } else if (pool.sections.isNotEmpty() || pool.tables.isNotEmpty()) {
@@ -234,11 +234,22 @@ class ClinicalOrchestrator(
                 defaultGapScope = PlannedRetrieval.defaultScopeForIntent(plan.intent)
             )
             val plannedQueryKeys = plan.queries.mapTo(HashSet()) { it.q.trim().lowercase() to it.scope }
-            val dedupedGapQueries = decision.gapQueries.filter {
-                (it.q.trim().lowercase() to it.scope) !in plannedQueryKeys
+            val maxTopicSimAcrossPlan = pool.perQuery.maxOfOrNull { it.maxTopicSim } ?: 0f
+            val suppressGapOnLowSimEmptyKeep = pool.mode == "hybrid" &&
+                decision.rawOk &&
+                decision.keepSections.isEmpty() &&
+                decision.keepTables.isEmpty() &&
+                maxTopicSimAcrossPlan < 0.76f
+            val dedupedGapQueries = if (suppressGapOnLowSimEmptyKeep) {
+                emptyList()
+            } else {
+                decision.gapQueries.filter {
+                    (it.q.trim().lowercase() to it.scope) !in plannedQueryKeys
+                }
             }
             val shouldFallback = !decision.rawOk ||
-                (decision.keepSections.isEmpty() && decision.keepTables.isEmpty() &&
+                (!suppressGapOnLowSimEmptyKeep &&
+                    decision.keepSections.isEmpty() && decision.keepTables.isEmpty() &&
                     decision.gapQueries.isNotEmpty() && dedupedGapQueries.isEmpty())
             if (shouldFallback) {
                 pool.sections.take(effMaxSections).forEach(::addSection)

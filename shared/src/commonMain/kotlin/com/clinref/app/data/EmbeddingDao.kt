@@ -128,23 +128,24 @@ class EmbeddingDao(
         return searchPackedMaxPool(index.tables, queryVec, limit, subtypeFilter = subtypeFilter)
     }
 
-    /** Compute max-pooled `768-d` cosine similarity for specific graphic table IDs (no SQL I/O). */
+    /** Compute max-pooled `768-d` cosine similarity for specific graphic table IDs via O(1) index lookup. */
     fun scoreTablesById(tableIds: Collection<String>, queryVec: FloatArray): Map<String, Float> {
         if (tableIds.isEmpty()) return emptyMap()
         val index = ensureTier1Loaded() ?: return emptyMap()
         val matrix = index.tables
         if (matrix.count == 0 || queryVec.size < matrix.dim) return emptyMap()
-        val targets = tableIds.filter { it.isNotBlank() }.toSet()
-        if (targets.isEmpty()) return emptyMap()
         val q = if (queryVec.size == matrix.dim) queryVec else VectorMath.truncateMrl(queryVec, matrix.dim)
-        val out = HashMap<String, Float>(targets.size)
-        for (i in 0 until matrix.count) {
-            val eid = matrix.entityIds[i]
-            if (eid !in targets) continue
-            val score = VectorMath.cosineInt8(q, matrix.vectors, i * matrix.dim, matrix.dim, matrix.scales[i])
-            val prev = out[eid]
-            if (prev == null || score > prev) {
-                out[eid] = score
+        val out = HashMap<String, Float>(tableIds.size)
+        for (rawId in tableIds) {
+            if (rawId.isBlank() || rawId in out) continue
+            val rowIndices = matrix.rowIndicesByEntityId[rawId] ?: continue
+            var best = Float.NEGATIVE_INFINITY
+            for (i in rowIndices) {
+                val score = VectorMath.cosineInt8(q, matrix.vectors, i * matrix.dim, matrix.dim, matrix.scales[i])
+                if (score > best) best = score
+            }
+            if (best > Float.NEGATIVE_INFINITY) {
+                out[rawId] = best
             }
         }
         return out
@@ -571,6 +572,16 @@ class EmbeddingDao(
         val count: Int,
         val dim: Int
     ) {
+        val rowIndicesByEntityId: Map<String, IntArray> = buildMap {
+            if (count == 0) return@buildMap
+            val grouped = HashMap<String, MutableList<Int>>()
+            for (i in 0 until count) {
+                val eid = entityIds[i]
+                if (eid.isNotEmpty()) grouped.getOrPut(eid) { ArrayList(2) }.add(i)
+            }
+            grouped.forEach { (eid, idxs) -> put(eid, idxs.toIntArray()) }
+        }
+
         companion object {
             val EMPTY = PackedDocMatrix(0, emptyArray(), emptyArray(), IntArray(0), emptyArray(), emptyArray(), emptyArray(), FloatArray(0), ByteArray(0), 0, 0)
         }

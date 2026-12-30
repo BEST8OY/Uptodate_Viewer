@@ -109,14 +109,16 @@ object PlannedRetrieval {
         "service unavailable",
         "resource_exhausted",
         "rate limit",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
+        "too many requests",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
         "timed out",
         "timeout",
         "readerror"
+    )
+    private val TRANSIENT_HTTP_STATUS_REGEX = Regex(
+        """(?i)(?:(?:http|status|code|error|returned|response)[^\n\d]{0,12}\b(?:429|500|502|503|504)\b|\b(?:429|500|502|503|504)\s+(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b)"""
     )
 
     val PLANNER_SYSTEM_PROMPT: String = """You are ClinRef's clinical retrieval planner for an offline UpToDate database.
@@ -615,6 +617,6 @@ Rules:
         val name = (error::class.simpleName ?: "").lowercase()
         if ("timeout" in name || "connection" in name || "eof" in name || "socket" in name) return true
         val msg = (error.message ?: "").lowercase()
-        return TRANSIENT_MARKERS.any { it in msg }
+        return TRANSIENT_MARKERS.any { it in msg } || TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)
     }
 }

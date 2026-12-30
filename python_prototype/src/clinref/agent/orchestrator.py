@@ -314,7 +314,7 @@ def create_clinical_agent(
                 fast_path = True
                 fast_max_secs = max_synthesis_sections if max_synthesis_sections is not None else DEFAULT_MAX_SYNTHESIS_SECTIONS
                 fast_max_tbls = max_synthesis_tables if max_synthesis_tables is not None else DEFAULT_MAX_SYNTHESIS_TABLES
-                for sec in pool.sections[: min(8, fast_max_secs)]:
+                for sec in pool.sections[: min(12, fast_max_secs)]:
                     _promote_section_candidate(sec, tc)
                 for tbl in pool.tables[: min(4, fast_max_tbls)]:
                     _promote_table_candidate(tbl, tc)
@@ -403,13 +403,30 @@ def create_clinical_agent(
             (str(q.get("q") or "").strip().lower(), str(q.get("scope") or "both").strip().lower())
             for q in (plan_dict.get("queries") or [])
         }
-        deduped_gap_queries = [
-            g for g in decision.gap_queries
-            if (g.q.strip().lower(), str(g.scope).strip().lower()) not in planned_q_keys
-        ]
+        fanout_tel = telemetry.get("fanout") or {}
+        max_topic_sim_across_plan = max(
+            (float(pq.get("max_topic_sim") or 0.0) for pq in (fanout_tel.get("per_query") or [])),
+            default=0.0,
+        )
+        suppress_gap_on_low_sim_empty_keep = (
+            fanout_tel.get("mode") == "hybrid"
+            and decision.raw_ok
+            and not decision.keep_sections
+            and not decision.keep_tables
+            and max_topic_sim_across_plan < 0.76
+        )
+        deduped_gap_queries = (
+            []
+            if suppress_gap_on_low_sim_empty_keep
+            else [
+                g for g in decision.gap_queries
+                if (g.q.strip().lower(), str(g.scope).strip().lower()) not in planned_q_keys
+            ]
+        )
         used_fallback = False
         if not decision.raw_ok or (
-            not decision.keep_sections
+            not suppress_gap_on_low_sim_empty_keep
+            and not decision.keep_sections
             and not decision.keep_tables
             and decision.gap_queries
             and not deduped_gap_queries

@@ -31,8 +31,21 @@ class SearchRepository(
         return mapResults(searchDao.searchTopics(query, audience.code))
     }
 
-    fun searchTopicsWithMeta(query: String, audience: Audience = Audience.ALL): SearchRepositoryOutcome {
-        val outcome = searchDao.searchTopicsDetailed(query, audience.code)
+    fun searchTopicsWithMeta(query: String, audience: Audience = Audience.ALL): SearchRepositoryOutcome =
+        searchTopicsWithMeta(query, audience, includeSnippets = true, includeTables = true)
+
+    fun searchTopicsWithMeta(
+        query: String,
+        audience: Audience,
+        includeSnippets: Boolean,
+        includeTables: Boolean
+    ): SearchRepositoryOutcome {
+        val outcome = searchDao.searchTopicsDetailed(
+            query = query,
+            preference = audience.code,
+            includeSnippets = includeSnippets,
+            includeTables = includeTables
+        )
         return SearchRepositoryOutcome(
             results = mapResults(outcome.results),
             matchType = outcome.matchType,

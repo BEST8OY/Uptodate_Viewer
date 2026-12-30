@@ -22,6 +22,7 @@ import com.clinref.app.data.TopicSectionsResponse
 import com.clinref.app.data.local.entity.MessageEntity
 import com.clinref.app.domain.embeddings.HybridSearchRanker
 import com.clinref.app.domain.embeddings.SemanticRetrievalService
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.serialization.encodeToString
@@ -752,5 +753,229 @@ class PlannedRetrievalTest {
         assertTrue("<clinical_inquiry>\nwhat about in pregnancy?\n</clinical_inquiry>" in synthPromptText)
         assertTrue("<followup_context>\nWhat about CAP treatment in pregnancy with penicillin allergy?\n</followup_context>" in synthPromptText)
         assertFalse("OLD_ASSISTANT_HALLUCINATION_MARKER" in synthPromptText)
+    }
+
+    @Test
+    fun isTransientErrorRejectsNumericIdsAndMatchesHttpStatuses() {
+        val nonTransient = listOf(
+            "Failed to parse topic 50034 payload",
+            "Invalid dose 500 mg in schema",
+            "Max output length 4296 exceeded",
+            "Unknown model id: llama-504b",
+            "Topic 502 not found in database"
+        )
+        nonTransient.forEach { msg ->
+            assertFalse(PlannedRetrieval.isTransientError(RuntimeException(msg)), "False positive on: $msg")
+        }
+        val transient = listOf(
+            "HTTP 429 Too Many Requests",
+            "status=503",
+            "Server returned 502",
+            "504 Gateway Timeout",
+            "Connection reset by peer"
+        )
+        transient.forEach { msg ->
+            assertTrue(PlannedRetrieval.isTransientError(RuntimeException(msg)), "Missed transient: $msg")
+        }
+    }
+
+    @Test
+    fun extractInlineTableIdsCapturesAllGraphicRefsInMultiTableAnchor() {
+        val html = """
+            <a class="graphic graphic_table graphicRef79290 graphicRef56826">table 2A-B</a>
+            <a class="graphic graphic_table graphicRef112756 graphicRef76992 graphicRef73326">table 3A-C</a>
+            <a class="graphic graphic_picture graphicRef12345">fig 1</a>
+        """.trimIndent()
+        val ids = MedicalDatabaseTools.extractInlineTableIds(html, setOf("79290", "56826", "112756", "76992", "73326", "12345"))
+        assertEquals(listOf("79290", "56826", "112756", "76992", "73326"), ids)
+    }
+
+    @Test
+    fun compactSectionAndTablePreviewsPreserveBodyAndFootnotes() {
+        val longParent = "[Parent context — Overview]:\n" + "Parent intro word ".repeat(60)
+        val sectionMd = "$longParent\n\nActual clinical dosing is 5 mg twice daily."
+        val secPreview = SemanticRetrievalService.compactSectionPreview(sectionMd, limit = 160)
+        assertTrue(secPreview.startsWith("Actual clinical dosing"), "Got: $secPreview")
+        assertFalse(secPreview.contains("[Parent context"), "Got: $secPreview")
+
+        val tableMd = "### Graphic Table: Antibiotic Table\n\n| Drug | Dose |\n|---|---|\n" +
+            "| Amoxicillin | 500 mg PO TID |\n".repeat(40) +
+            "Caution: Adjust dose in severe renal impairment (CrCl <30 mL/min)."
+        val tblPreview = SemanticRetrievalService.compactTablePreview(tableMd, limit = 560)
+        assertTrue(tblPreview.startsWith("| Drug | Dose |"), "Got: $tblPreview")
+        assertTrue(" ... " in tblPreview, "Got: $tblPreview")
+        assertTrue(tblPreview.contains("severe renal impairment"), "Lost footnote tail: $tblPreview")
+    }
+
+    @Test
+    fun deduplicateDrugMonographSectionsMergesNearIdenticalPairsAndKeepsDistinct() {
+        fun cand(tid: String, sub: String, sid: String, score: Float, body: String) =
+            com.clinref.app.domain.embeddings.PlannedCandidateSection(
+                key = "",
+                topicId = tid,
+                topicTitle = "Drug $tid",
+                topicSubtype = sub,
+                sectionId = sid,
+                heading = "Dosing: Pediatric",
+                excerpt = body.take(80),
+                score = score,
+                queryOrigin = "q",
+                fullMarkdown = body
+            )
+
+        val sharedBody = "Infants, Children, and Adolescents: IV 50 mg/kg/dose as a single dose; maximum dose: 2,000 mg/dose."
+        val deduped = SemanticRetrievalService.deduplicateDrugMonographSections(
+            listOf(
+                cand("9585", "drug_general", "F191093", 0.85f, sharedBody),
+                cand("12982", "drug_pediatric", "F191093", 0.89f, "$sharedBody Ref."),
+                cand("9585", "drug_general", "F200", 0.80f, "Adult only dosing 100 mg PO daily with meals."),
+                cand("12982", "drug_pediatric", "F200", 0.80f, "Neonate gestational age under 28 weeks special infusion protocol.")
+            )
+        )
+        assertEquals(3, deduped.size)
+        assertEquals(listOf("S1", "S2", "S3"), deduped.map { it.key })
+        assertEquals("12982", deduped[0].topicId) // higher-scored drug_pediatric wins
+        assertTrue(deduped.any { it.topicId == "9585" && it.sectionId == "F200" })
+        assertTrue(deduped.any { it.topicId == "12982" && it.sectionId == "F200" })
+
+        // Tie-break prefers drug_general.
+        val tied = SemanticRetrievalService.deduplicateDrugMonographSections(
+            listOf(
+                cand("12982", "drug_pediatric", "F191093", 0.85f, sharedBody),
+                cand("9585", "drug_general", "F191093", 0.85f, sharedBody)
+            )
+        )
+        assertEquals(1, tied.size)
+        assertEquals("9585", tied[0].topicId)
+    }
+
+    @Test
+    fun fanoutLexicalOnlyFiltersPatientHandoutTitlesDuringOutlineBackfill() {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        every { tools.searchTopics("constipation", any()) } returns SearchTopicsResponse(
+            query = "constipation",
+            matchType = "exact",
+            results = listOf(
+                SearchResultTopicItem("16659", "Constipation in adults (The Basics)", "medical"),
+                SearchResultTopicItem("1996", "High-fiber diet (Beyond the Basics)", "medical"),
+                SearchResultTopicItem("2636", "Management of chronic constipation in adults", "medical")
+            ),
+            matchedSections = emptyList()
+        )
+        every { tools.getTopicOverview("2636") } returns TopicOverviewResponse(
+            topicId = "2636",
+            title = "Management of chronic constipation in adults",
+            topicType = "medical",
+            sections = listOf(OutlineSectionItem("H1", "Initial therapy"))
+        )
+        every { tools.getTopicSectionsText("2636", any()) } returns TopicSectionsResponse(
+            topicId = "2636",
+            topicTitle = "Management of chronic constipation in adults",
+            sectionTitles = mapOf("H1" to "Initial therapy"),
+            markdown = "=== Section: H1 ===\nIncrease dietary fiber."
+        )
+
+        val pool = SemanticRetrievalService.fanoutLexicalOnly(
+            queries = listOf(PlannedQuery("constipation", QueryScope.MEDICAL, wantTables = false)),
+            tools = tools
+        )
+        assertEquals(listOf("2636"), pool.sections.map { it.topicId })
+    }
+
+    @Test
+    fun lowSimEmptyKeepSuppressesGapFillAndDoesNotTriggerSelectorFallback() = runTest {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        val semService = mockk<SemanticRetrievalService>(relaxed = true)
+        every { semService.isTier1Ready } returns true
+        coEvery {
+            semService.searchHybridBatch(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+        } returns com.clinref.app.domain.embeddings.PlannedCandidatePool(
+            sections = listOf(
+                com.clinref.app.domain.embeddings.PlannedCandidateSection(
+                    key = "S1", topicId = "T1", topicTitle = "Noise", topicSubtype = "medical_review",
+                    sectionId = "H1", heading = "Noise", excerpt = "Irrelevant", score = 0.73f,
+                    queryOrigin = "k8s", fullMarkdown = "Irrelevant"
+                )
+            ),
+            tables = emptyList(),
+            searchResponses = emptyList(),
+            mode = "hybrid",
+            totalMs = 5L,
+            perQuery = listOf(
+                com.clinref.app.domain.embeddings.PlannedQueryTelemetry("k8s", QueryScope.BOTH, "anchor_fallback", 0.73f)
+            )
+        )
+        val plannerExec = ScriptedExecutor(
+            mutableListOf(
+                """{"intent":"general","facets":["k8s"],"queries":[{"q":"k8s","scope":"both"}]}""",
+                """{"keep_sections":[],"keep_tables":[],"gap_queries":[{"q":"kubernetes hpa","scope":"medical"}]}"""
+            )
+        )
+        val synthExec = ScriptedExecutor(mutableListOf("SHOULD_NOT_RUN"))
+        val sm = StreamingManager()
+        val orch = ClinicalOrchestrator(medicalDatabaseTools = tools, semanticRetrievalService = semService)
+        val res = orch.runTurn(
+            question = "kubernetes hpa yaml",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = synthExec,
+            model = testModel,
+            providerParams = null,
+            streamingManager = sm,
+            plannerExecutor = plannerExec,
+            plannerModel = testModel
+        )
+        assertEquals(SystemPrompt.CANONICAL_ABSTENTION, res.content)
+        assertTrue(synthExec.prompts.isEmpty())
+        assertTrue(sm.uiState.value.steps.none { it.id == "step_gap" })
+    }
+
+    @Test
+    fun fastPathKeepsUpToTwelveSectionsAndFourTables() = runTest {
+        val tools = mockk<MedicalDatabaseTools>(relaxed = true)
+        val semService = mockk<SemanticRetrievalService>(relaxed = true)
+        every { semService.isTier1Ready } returns true
+        coEvery {
+            semService.searchHybridBatch(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+        } returns com.clinref.app.domain.embeddings.PlannedCandidatePool(
+            sections = (1..15).map { i ->
+                com.clinref.app.domain.embeddings.PlannedCandidateSection(
+                    key = "S$i", topicId = "T$i", topicTitle = "Topic $i", topicSubtype = "medical_review",
+                    sectionId = "H1", heading = "Sec $i", excerpt = "Body $i", score = 0.88f,
+                    queryOrigin = "clonidine", fullMarkdown = "Body $i."
+                )
+            },
+            tables = (1..6).map { i ->
+                com.clinref.app.domain.embeddings.PlannedCandidateTable(
+                    key = "T$i", graphicId = "G$i", title = "Tbl $i", parentTopicId = "T1",
+                    excerpt = "|a|b|", score = 0.85f, queryOrigin = "clonidine", fullMarkdown = "|a|b|"
+                )
+            },
+            searchResponses = emptyList(),
+            mode = "hybrid",
+            totalMs = 5L,
+            perQuery = listOf(
+                com.clinref.app.domain.embeddings.PlannedQueryTelemetry("clonidine", QueryScope.DRUG, "exact", 0.90f)
+            )
+        )
+        val plannerExec = ScriptedExecutor(
+            mutableListOf("""{"intent":"general","facets":["drug"],"queries":[{"q":"clonidine","scope":"drug"}]}""")
+        )
+        val synthExec = ScriptedExecutor(mutableListOf("**Done.**"))
+        val orch = ClinicalOrchestrator(medicalDatabaseTools = tools, semanticRetrievalService = semService)
+        val res = orch.runTurn(
+            question = "clonidine",
+            patientProfile = PatientProfile(),
+            chatHistory = emptyList(),
+            executor = synthExec,
+            model = testModel,
+            providerParams = null,
+            streamingManager = StreamingManager(),
+            plannerExecutor = plannerExec,
+            plannerModel = testModel
+        )
+        assertEquals(1, plannerExec.prompts.size) // selector skipped
+        assertEquals(12, res.topicRefs.size)
+        assertEquals(4, res.graphicRefs.size)
     }
 }

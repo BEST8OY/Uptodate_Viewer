@@ -42,8 +42,8 @@ class AssetRepository(
         return assetDao.getGraphicTitle(cleanId)
     }
 
-    private companion object {
-        const val TAG = "AssetRepository"
-        const val MAX_CACHED_GRAPHICS = 16
+    companion object {
+        private const val TAG = "AssetRepository"
+        const val MAX_CACHED_GRAPHICS = 32
     }
 }

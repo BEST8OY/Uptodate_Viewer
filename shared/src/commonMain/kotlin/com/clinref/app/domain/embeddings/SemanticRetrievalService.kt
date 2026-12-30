@@ -54,7 +54,8 @@ data class PlannedCandidatePool(
     val inlineTablesAdded: Int = 0,
     val relatedBoostedTopics: Int = 0,
     val linkedCalcsAdded: Int = 0,
-    val perQuery: List<PlannedQueryTelemetry> = emptyList()
+    val perQuery: List<PlannedQueryTelemetry> = emptyList(),
+    val isLowConfidenceOod: Boolean = false
 )
 
 /** Output of a single local hybrid retrieval pass (used by UI SearchViewModel). */
@@ -241,7 +242,13 @@ class SemanticRetrievalService(
             qVecs.add(qVec)
             val qTopic = if (qVec.size > topicDim) VectorMath.truncateMrl(qVec, topicDim) else qVec
 
-            val resp = tools.searchTopics(pq.q, 30)
+            val resp = tools.searchTopics(
+                query = pq.q,
+                maxResults = 30,
+                includeRefineSuggestions = false,
+                includeSnippets = false,
+                includeTables = pq.wantTables
+            )
             searchResponses.add(resp)
             val matchType = parseMatchType(resp.matchType.orEmpty())
             val isExactMatch = matchType == SearchDao.SearchMatchType.EXACT ||
@@ -302,13 +309,20 @@ class SemanticRetrievalService(
                 val sid = hit.sectionId.orEmpty()
                 if (hit.topicId.isNotBlank() && sid.isNotEmpty()) seenSecKeys.add(hit.topicId to sid)
             }
+            val semTopicScoreById = HashMap<String, Float>(semTopics.size)
+            semTopics.forEach { hit ->
+                val prev = semTopicScoreById[hit.topicId]
+                if (prev == null || hit.score > prev) semTopicScoreById[hit.topicId] = hit.score
+            }
             for (ms in resp.matchedSections.take(10)) {
                 if (ms.topicId.isBlank() || ms.sectionId.isBlank()) continue
                 val key = ms.topicId to ms.sectionId
                 if (key in seenSecKeys) continue
                 val sub = embeddingDao.getTopicSubtype(ms.topicId)
                 if (!HybridSearchRanker.isSubtypeAllowed(sub, pq.scope)) continue
-                val baseScore = (tier1.scoresById[ms.topicId] ?: 0.72f).coerceAtMost(0.95f)
+                // Use raw semantic topic cosine (never fused tier1 score with +0.15*sLex) capped at 0.80f
+                // so M1 hints cannot displace stronger Tier-2 semantic sections.
+                val baseScore = (semTopicScoreById[ms.topicId] ?: 0.65f).coerceAtMost(M1_SECTION_SCORE_CAP)
                 mergedSecs.add(
                     VectorHit(
                         id = "${ms.topicId}#${ms.sectionId}",
@@ -377,6 +391,27 @@ class SemanticRetrievalService(
                     matchType = resp.matchType.orEmpty(),
                     maxTopicSim = tier1.maxSemanticSim
                 )
+            )
+        }
+
+        // Stage 1 OOD early-exit: short-circuit before decompressing any topic/table assets
+        // when ALL planned subqueries sit below the conservative floor (0.72f < pos_min 0.751)
+        // and none produced an exact/normalized lexical match.
+        val allBelowOodFloor = perQTel.isNotEmpty() && perQTel.all { tel ->
+            tel.maxTopicSim < OOD_EARLY_EXIT_THRESHOLD &&
+                tel.matchType.lowercase() !in EXACT_MATCH_TYPES
+        }
+        if (allBelowOodFloor) {
+            return PlannedCandidatePool(
+                sections = emptyList(),
+                tables = emptyList(),
+                searchResponses = searchResponses,
+                mode = "hybrid",
+                totalMs = mark.elapsedNow().inWholeMilliseconds,
+                filteredHandouts = filteredHandouts,
+                filteredDrugs = filteredDrugs,
+                perQuery = perQTel,
+                isLowConfidenceOod = true
             )
         }
 
@@ -458,8 +493,21 @@ class SemanticRetrievalService(
     }
 
     companion object {
+        const val OOD_EARLY_EXIT_THRESHOLD = 0.72f
+        const val M1_SECTION_SCORE_CAP = 0.80f
+        const val DRUG_DUP_JACCARD_THRESHOLD = 0.90
         private const val SUBSUMED_MARKER = "(Content included in section ["
+        private val EXACT_MATCH_TYPES = setOf("exact", "normalized")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val WORD_TOKEN_REGEX = Regex("""[a-z0-9]+""")
+        private val PARENT_LEAD_IN_PREFIX_REGEX = Regex(
+            """(?m)^(?:\[Parent context — [^\]]+\]:(?:\n(?!\n).*)*|\[Parent section: [^\]]+\])(?:\n{1,2}|$)"""
+        )
+        private val PATIENT_HANDOUT_TITLE_SUFFIXES = listOf(
+            "(the basics)",
+            "(beyond the basics)",
+            "patient drug information"
+        )
         private val RELATED_MEDICAL_SUBTYPES = setOf("medical_review", "medical_society_guidelines")
         private val RELATED_DRUG_SUBTYPES = setOf("drug_general", "drug_pediatric")
 
@@ -515,14 +563,138 @@ class SemanticRetrievalService(
             return if (clean.length <= limit) clean else clean.take((limit - 3).coerceAtLeast(0)).trimEnd() + "..."
         }
 
-        private fun compactTablePreview(markdown: String, limit: Int): String {
+        /**
+         * Section Selector preview: strip leading `[Parent context — ...]` / `[Parent section: ...]`
+         * blocks before slicing [limit] chars so long parent intros never crowd out actual section prose.
+         * `fullMarkdown` retains parent context untouched for Stage 2 synthesis.
+         */
+        internal fun compactSectionPreview(text: String, limit: Int): String {
+            val trimmed = text.trim()
+            if (!trimmed.contains("[Parent ")) return compactPreview(trimmed, limit)
+            var cursor = 0
+            for (match in PARENT_LEAD_IN_PREFIX_REGEX.findAll(trimmed)) {
+                if (match.range.first <= cursor + 1) {
+                    cursor = match.range.last + 1
+                } else {
+                    break
+                }
+            }
+            val bodyOnly = if (cursor > 0 && cursor < trimmed.length) trimmed.substring(cursor).trim() else trimmed
+            return compactPreview(bodyOnly.ifEmpty { trimmed }, limit)
+        }
+
+        /**
+         * Table Selector preview: strip duplicate `### Graphic Table:` header; when truncated past
+         * [limit], emit head (~71%, header + first rows) + ` ... ` + tail (~28%, caution/footnote rows).
+         */
+        internal fun compactTablePreview(markdown: String, limit: Int): String {
             val trimmed = markdown.trim()
             val body = if (trimmed.startsWith("### Graphic Table:")) {
-                trimmed.substringAfter("\n").trimStart()
+                trimmed.substringAfter("\n", missingDelimiterValue = "").trimStart()
             } else {
                 trimmed
             }
-            return compactPreview(body, limit)
+            val clean = body.replace(WHITESPACE_REGEX, " ").trim()
+            if (clean.length <= limit) return clean
+            val sep = " ... "
+            if (limit <= sep.length + 20) return clean.take(limit)
+            val usable = limit - sep.length
+            val headLen = (usable * 0.72).toInt().coerceAtLeast(1)
+            val tailLen = (usable - headLen).coerceAtLeast(1)
+            return clean.take(headLen).trimEnd() + sep + clean.takeLast(tailLen).trimStart()
+        }
+
+        private fun isPatientHandoutTitle(title: String): Boolean {
+            val lower = title.trim().lowercase()
+            return PATIENT_HANDOUT_TITLE_SUFFIXES.any { lower.endsWith(it) || it in lower }
+        }
+
+        /**
+         * Deduplicate `drug_general` vs `drug_pediatric` sections sharing the same non-empty `F-ID`
+         * ONLY when their normalized body text matches closely (exact match or token Jaccard >= 0.90).
+         * Keeps the higher-scored hit (tie-break: prefer `drug_general` unless `drug_pediatric` outscored it).
+         */
+        internal fun deduplicateDrugMonographSections(
+            sections: List<PlannedCandidateSection>
+        ): List<PlannedCandidateSection> {
+            if (sections.size <= 1) return sections
+            val kept = ArrayList<PlannedCandidateSection>(sections.size)
+            val tokenCache = HashMap<Int, Set<String>>()
+            val normCache = HashMap<Int, String>()
+            val idxBySecId = HashMap<String, MutableList<Int>>()
+
+            fun normBody(idx: Int, text: String): String =
+                normCache.getOrPut(idx) { text.lowercase().replace(WHITESPACE_REGEX, " ").trim() }
+
+            fun tokensOf(idx: Int, text: String): Set<String> =
+                tokenCache.getOrPut(idx) { WORD_TOKEN_REGEX.findAll(normBody(idx, text)).mapTo(HashSet()) { it.value } }
+
+            fun isNearDuplicate(i1: Int, s1: PlannedCandidateSection, i2: Int, s2: PlannedCandidateSection): Boolean {
+                val n1 = normBody(i1, s1.fullMarkdown)
+                val n2 = normBody(i2, s2.fullMarkdown)
+                if (n1 == n2) return true
+                val maxLen = maxOf(n1.length, n2.length)
+                if (maxLen == 0) return true
+                if (minOf(n1.length, n2.length).toDouble() / maxLen < 0.80) return false
+                val t1 = tokensOf(i1, s1.fullMarkdown)
+                val t2 = tokensOf(i2, s2.fullMarkdown)
+                if (t1.isEmpty() || t2.isEmpty()) return false
+                val inter = if (t1.size <= t2.size) t1.count { it in t2 } else t2.count { it in t1 }
+                val union = t1.size + t2.size - inter
+                return union > 0 && inter.toDouble() / union >= DRUG_DUP_JACCARD_THRESHOLD
+            }
+
+            fun isDrugPair(subA: String, subB: String): Boolean {
+                val a = subA.lowercase()
+                val b = subB.lowercase()
+                return (a == "drug_general" && b == "drug_pediatric") ||
+                    (a == "drug_pediatric" && b == "drug_general")
+            }
+
+            sections.forEachIndexed { rawIdx, cand ->
+                val sid = cand.sectionId.trim()
+                val sub = cand.topicSubtype.lowercase()
+                if (sid.isEmpty() || sid.equals("FULL", ignoreCase = true) || (sub != "drug_general" && sub != "drug_pediatric")) {
+                    kept.add(cand)
+                    return@forEachIndexed
+                }
+                val existingIndices = idxBySecId[sid]
+                if (existingIndices == null) {
+                    val slot = kept.size
+                    kept.add(cand)
+                    idxBySecId[sid] = mutableListOf(slot)
+                    return@forEachIndexed
+                }
+                var dupSlot = -1
+                for (slot in existingIndices) {
+                    val prev = kept[slot]
+                    if (prev.topicId != cand.topicId &&
+                        isDrugPair(prev.topicSubtype, cand.topicSubtype) &&
+                        isNearDuplicate(slot + 100_000, prev, rawIdx, cand)
+                    ) {
+                        dupSlot = slot
+                        break
+                    }
+                }
+                if (dupSlot == -1) {
+                    val slot = kept.size
+                    kept.add(cand)
+                    existingIndices.add(slot)
+                } else {
+                    val prev = kept[dupSlot]
+                    val replace = when {
+                        cand.score > prev.score -> true
+                        cand.score == prev.score && sub == "drug_general" && prev.topicSubtype.lowercase() == "drug_pediatric" -> true
+                        else -> false
+                    }
+                    if (replace) {
+                        kept[dupSlot] = cand
+                        normCache[dupSlot + 100_000] = normBody(rawIdx, cand.fullMarkdown)
+                        tokenCache[dupSlot + 100_000] = tokensOf(rawIdx, cand.fullMarkdown)
+                    }
+                }
+            }
+            return kept.mapIndexed { idx, s -> s.copy(key = "S${idx + 1}") }
         }
 
         private fun extractSectionBlocks(markdown: String, sectionIds: List<String>): Map<String, String> {
@@ -616,9 +788,11 @@ class SemanticRetrievalService(
                 if (qSecs.size < 4) {
                     for (item in resp.results.take(3)) {
                         if (qSecs.size >= 6) break
+                        if (isPatientHandoutTitle(item.title)) continue
                         if (pq.scope == QueryScope.MEDICAL && item.type == "drug") continue
                         val ov = tools.getTopicOverview(item.id)
                         if (!ov.error.isNullOrBlank()) continue
+                        if (isPatientHandoutTitle(ov.title)) continue
                         val pick = if (ov.topicType == "calc") {
                             listOf("FULL" to "Full Calculator")
                         } else {
@@ -733,18 +907,22 @@ class SemanticRetrievalService(
             }
 
             val topicPayloads = HashMap<String, MaterializedTopicPayload>()
+            val calcFullPayloads = HashMap<String, MaterializedTopicPayload>()
             for ((tid, sids) in sidsByTopic) {
-                if (sids.size == 1 && sids[0] == "FULL") {
+                val hasFull = sids.any { it.equals("FULL", ignoreCase = true) }
+                val nonFullSids = sids.filterNot { it.equals("FULL", ignoreCase = true) }
+                if (hasFull) {
                     val ov = tools.getTopicOverview(tid)
                     if (ov.error.isNullOrBlank() && ov.markdown.isNotBlank()) {
-                        topicPayloads[tid] = MaterializedTopicPayload(
+                        calcFullPayloads[tid] = MaterializedTopicPayload(
                             title = ov.title,
                             sectionTitles = mapOf("FULL" to ov.title),
                             markdown = ov.markdown
                         )
                     }
-                } else {
-                    val resp = tools.getTopicSectionsText(tid, sids)
+                }
+                if (nonFullSids.isNotEmpty()) {
+                    val resp = tools.getTopicSectionsText(tid, nonFullSids)
                     if (resp.error.isNullOrBlank() && resp.markdown.isNotBlank()) {
                         topicPayloads[tid] = MaterializedTopicPayload(
                             title = resp.topicTitle,
@@ -787,9 +965,11 @@ class SemanticRetrievalService(
             var sIdx = 1
             for ((qOrigin, hit) in chosenSecs) {
                 val sid = hit.sectionId?.trim().orEmpty()
-                val payload = topicPayloads[hit.topicId] ?: continue
-                val excerpt = if (sid == "FULL") payload.markdown.trim() else {
-                    extractSectionBlocks(payload.markdown, sidsByTopic[hit.topicId] ?: listOf(sid))[sid].orEmpty()
+                val isFull = sid.equals("FULL", ignoreCase = true)
+                val payload = (if (isFull) calcFullPayloads[hit.topicId] else topicPayloads[hit.topicId]) ?: continue
+                val nonFullIds = sidsByTopic[hit.topicId]?.filterNot { it.equals("FULL", ignoreCase = true) }.orEmpty()
+                val excerpt = if (isFull) payload.markdown.trim() else {
+                    extractSectionBlocks(payload.markdown, nonFullIds.ifEmpty { listOf(sid) })[sid].orEmpty()
                 }
                 if (excerpt.isBlank() || excerpt.trimStart().startsWith(SUBSUMED_MARKER)) continue
                 val ttitle = payload.title.ifBlank { hit.title.ifBlank { hit.topicId } }
@@ -810,7 +990,7 @@ class SemanticRetrievalService(
                         topicSubtype = sub,
                         sectionId = sid,
                         heading = heading,
-                        excerpt = compactPreview(excerpt, excerptChars),
+                        excerpt = compactSectionPreview(excerpt, excerptChars),
                         score = score,
                         queryOrigin = qOrigin,
                         fullMarkdown = excerpt,
@@ -922,8 +1102,9 @@ class SemanticRetrievalService(
                     inlineTablesAdded++
                 }
             }
+            val dedupedSecs = deduplicateDrugMonographSections(outSecs)
             return MaterializeResult(
-                sections = outSecs,
+                sections = dedupedSecs,
                 tables = outTbls,
                 inlineTablesAdded = inlineTablesAdded,
                 relatedBoostedTopics = boostedTopics.size,

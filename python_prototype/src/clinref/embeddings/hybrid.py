@@ -19,6 +19,7 @@ Invariants:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -50,6 +51,26 @@ DRUG_SUBTYPES = frozenset({
     "drug_international",
     "drug_patient",
 })
+OOD_EARLY_EXIT_THRESHOLD = 0.72
+M1_SECTION_SCORE_CAP = 0.80
+M1_TABLE_SCORE_BOOST = 0.03
+DRUG_DUP_JACCARD_THRESHOLD = 0.90
+_PARENT_LEAD_IN_PREFIX_RE = re.compile(
+    r"(?m)^(?:\[Parent context — [^\]]+\]:(?:\n(?!\n).*)*|\[Parent section: [^\]]+\])(?:\n{1,2}|$)"
+)
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_PATIENT_HANDOUT_TITLE_SUFFIXES = (
+    "(the basics)",
+    "(beyond the basics)",
+    "patient drug information",
+)
+
+
+def _is_patient_handout_title(title: str) -> bool:
+    lower = (title or "").strip().lower()
+    return any(lower.endswith(s) or s in lower for s in _PATIENT_HANDOUT_TITLE_SUFFIXES)
+
+
 def _subtype_allowed(subtype: str, scope: str, *, allow_handouts: bool = False) -> bool:
     sub = (subtype or "").strip().lower()
     if not allow_handouts and sub in PATIENT_HANDOUT_SUBTYPES:
@@ -392,6 +413,10 @@ class _LoadedMatrix:
         self.headings = headings
         self.dim = dim
         self.subtypes = subtypes if subtypes is not None else [""] * len(ids)
+        self.row_indices_by_id: dict[str, list[int]] = {}
+        for i, eid in enumerate(ids):
+            if eid:
+                self.row_indices_by_id.setdefault(eid, []).append(i)
 
 
 def _dequantize_rows(rows: Sequence[tuple], vec_idx: int, scale_idx: int, dim_idx: int) -> tuple[np.ndarray, int]:
@@ -674,11 +699,8 @@ class LocalHybridRetriever:
         table_ids: Sequence[str],
         query_vec_768: np.ndarray,
     ) -> dict[str, float]:
-        """Compute max-pooled `768-d` cosine similarity for specific graphic table IDs."""
+        """Compute max-pooled `768-d` cosine similarity for specific graphic table IDs (O(1) index)."""
         if self._tables is None or self._tables.matrix.shape[0] == 0 or not table_ids:
-            return {}
-        target_set = {str(gid).strip() for gid in table_ids if str(gid).strip()}
-        if not target_set:
             return {}
         q = (
             embeddings.truncate_mrl(query_vec_768, self._tables.dim)[0]
@@ -686,12 +708,15 @@ class LocalHybridRetriever:
             else query_vec_768
         )
         out: dict[str, float] = {}
-        for idx, gid in enumerate(self._tables.ids):
-            if gid in target_set:
-                score = float(self._tables.matrix[idx] @ q)
-                prev = out.get(gid)
-                if prev is None or score > prev:
-                    out[gid] = score
+        for raw_gid in table_ids:
+            gid = str(raw_gid).strip()
+            if not gid or gid in out:
+                continue
+            idxs = self._tables.row_indices_by_id.get(gid)
+            if not idxs:
+                continue
+            best = max(float(self._tables.matrix[idx] @ q) for idx in idxs)
+            out[gid] = best
         return out
 
     def rerank_topics_and_sections(
@@ -807,10 +832,18 @@ class LocalHybridRetriever:
             q_vecs.append(q_vec)
             q_topic = embeddings.truncate_mrl(q_vec, topic_dim)[0] if q_vec.shape[0] > topic_dim else q_vec
 
-            # Lexical FTS5 / unidex pool (fast on clean 2-5 word subqueries)
+            # Lexical FTS5 / unidex pool (skip snippets & tables when unneeded; fast on 2-5 word subqueries)
             t_l = time.perf_counter()
             if hasattr(active_db, "search_topics_detailed"):
-                detailed = active_db.search_topics_detailed(q_text, limit=30)
+                try:
+                    detailed = active_db.search_topics_detailed(
+                        q_text,
+                        limit=30,
+                        include_snippets=False,
+                        include_tables=want_tables,
+                    )
+                except TypeError:
+                    detailed = active_db.search_topics_detailed(q_text, limit=30)
                 raw_lex = list(detailed.get("results") or [])
                 match_type = str(detailed.get("match_type") or ("exact" if raw_lex else "empty"))
                 m1_sections = list(detailed.get("matched_sections") or [])
@@ -902,7 +935,13 @@ class LocalHybridRetriever:
             )
             rank_ms += (time.perf_counter() - t_r) * 1000.0
 
-            # Merge direct M1 FTS5 matched sections (exact lexical hits outside top-20 shortlist).
+            # Merge direct M1 FTS5 matched sections using raw semantic cosine (capped at 0.80)
+            # instead of fused tier1 score (+0.15*s_lex) so M1 cannot displace stronger Tier-2 hits.
+            sem_topic_score_by_id: dict[str, float] = {}
+            for hit in sem_topics:
+                prev = sem_topic_score_by_id.get(hit.topic_id)
+                if prev is None or hit.score > prev:
+                    sem_topic_score_by_id[hit.topic_id] = hit.score
             merged_secs: list[VectorHit] = list(sec_hits)
             seen_sec_keys = {(h.topic_id, h.section_id or "") for h in merged_secs}
             for m_sec in m1_sections[:10]:
@@ -915,11 +954,11 @@ class LocalHybridRetriever:
                     continue
                 heading = str(m_sec.get("heading") or "")
                 ttitle = str(m_sec.get("topicTitle") or m_sec.get("topic_title") or self._topic_title_by_id.get(tid, tid))
-                base_sc = tier1.scores_by_id.get(tid, 0.72)
+                base_sc = min(M1_SECTION_SCORE_CAP, sem_topic_score_by_id.get(tid, 0.65))
                 merged_secs.append(
                     VectorHit(
                         id=f"{tid}#{sid}",
-                        score=min(0.95, base_sc),
+                        score=base_sc,
                         topic_id=tid,
                         section_id=sid,
                         title=ttitle,
@@ -1010,6 +1049,35 @@ class LocalHybridRetriever:
                 "section_hits": len(merged_secs),
                 "m1_tables": len(m1_tables),
             })
+
+        # Stage 1 OOD early-exit: short-circuit before decompressing any topic/table assets
+        # when ALL planned subqueries sit below 0.72 and none had an exact/normalized match.
+        if per_query_telemetry and all(
+            float(pq_t.get("max_topic_sim") or 0.0) < OOD_EARLY_EXIT_THRESHOLD
+            and str(pq_t.get("match_type") or "").lower() not in _EXACT_MATCH_TYPES
+            for pq_t in per_query_telemetry
+        ):
+            total_ms = (time.perf_counter() - t_total) * 1000.0
+            return PlannedCandidatePool(
+                sections=[],
+                tables=[],
+                topics=topic_records,
+                search_records=search_records,
+                telemetry={
+                    "mode": "hybrid",
+                    "embed_ms": round(embed_ms, 1),
+                    "lex_ms": round(lex_ms, 1),
+                    "rank_ms": round(rank_ms, 1),
+                    "fetch_ms": 0.0,
+                    "total_ms": round(total_ms, 1),
+                    "filtered_handouts": filtered_handouts,
+                    "filtered_drugs": filtered_drugs,
+                    "candidate_sections": 0,
+                    "candidate_tables": 0,
+                    "is_low_confidence_ood": True,
+                    "per_query": per_query_telemetry,
+                },
+            )
 
         # Score every M1 table against MAX cosine across ALL decomposed subqueries!
         m1_scores: dict[str, float] = {}
@@ -1200,38 +1268,42 @@ def _round_robin_tables(
     *,
     max_total: int,
 ) -> list[tuple[str, VectorHit, bool]]:
-    """Merge M1-verified tables ahead of round-robin semantic table hits."""
-    selected: list[tuple[str, VectorHit, bool]] = []
-    seen: set[str] = set()
+    """Merge M1-verified tables with round-robin semantic hits via score-sorted merge (M1 + 0.03 boost)."""
+    if max_total <= 0:
+        return []
+    best_by_gid: dict[str, tuple[float, tuple[str, VectorHit, bool]]] = {}
 
-    def _try_add(q_origin: str, hit: VectorHit, from_m1: bool) -> None:
-        gid = hit.id.strip()
-        if not gid or gid in seen or len(selected) >= max_total:
+    def _consider(item: tuple[str, VectorHit, bool], boost: float) -> None:
+        gid = item[1].id.strip()
+        if not gid:
             return
-        seen.add(gid)
-        selected.append((q_origin, hit, from_m1))
+        eff = min(1.0, float(item[1].score) + boost)
+        prev = best_by_gid.get(gid)
+        if prev is None or eff > prev[0] or (eff == prev[0] and item[2] and not prev[1][2]):
+            best_by_gid[gid] = (eff, item)
 
-    # Reserve up to half the table pool for M1 exact/high-cosine tables, then interleave semantic hits.
-    m1_cap = max(1, max_total // 2)
-    for item in priority_m1[:m1_cap]:
-        _try_add(*item)
-
+    sem_cap = max_total * 2
+    sem_added = 0
     if per_query_tables:
         max_len = max((len(lst) for lst in per_query_tables), default=0)
         for depth in range(max_len):
-            if len(selected) >= max_total:
+            if sem_added >= sem_cap:
                 break
             for lst in per_query_tables:
-                if len(selected) >= max_total:
+                if sem_added >= sem_cap:
                     break
-                if depth < len(lst):
-                    _try_add(*lst[depth])
+                if depth < len(lst) and lst[depth][1].id.strip():
+                    _consider(lst[depth], 0.0)
+                    sem_added += 1
 
-    for item in priority_m1[m1_cap:]:
-        if len(selected) >= max_total:
-            break
-        _try_add(*item)
-    return selected
+    for item in priority_m1:
+        _consider(item, M1_TABLE_SCORE_BOOST)
+
+    ranked = sorted(
+        best_by_gid.values(),
+        key=lambda entry: (-entry[0], 0 if entry[1][2] else 1, entry[1][1].id),
+    )
+    return [item for _, item in ranked[:max_total]]
 
 
 def _compact_preview(text: str, limit: int) -> str:
@@ -1241,11 +1313,120 @@ def _compact_preview(text: str, limit: int) -> str:
     return clean[: max(0, limit - 3)].rstrip() + "..."
 
 
+def _compact_section_preview(text: str, limit: int) -> str:
+    """Strip leading [Parent context — ...] / [Parent section: ...] blocks before slicing preview."""
+    trimmed = (text or "").strip()
+    if "[Parent " not in trimmed:
+        return _compact_preview(trimmed, limit)
+    cursor = 0
+    for match in _PARENT_LEAD_IN_PREFIX_RE.finditer(trimmed):
+        if match.start() <= cursor + 1:
+            cursor = match.end()
+        else:
+            break
+    body_only = trimmed[cursor:].strip() if (0 < cursor < len(trimmed)) else trimmed
+    return _compact_preview(body_only or trimmed, limit)
+
+
 def _compact_table_preview(markdown: str, limit: int) -> str:
+    """Strip duplicate header; on truncation emit head (~72%) + ' ... ' + tail (~28%) for footnotes."""
     trimmed = (markdown or "").strip()
     if trimmed.startswith("### Graphic Table:"):
         trimmed = trimmed.split("\n", 1)[1].lstrip() if "\n" in trimmed else ""
-    return _compact_preview(trimmed, limit)
+    clean = " ".join(trimmed.split()).strip()
+    if len(clean) <= limit:
+        return clean
+    sep = " ... "
+    if limit <= len(sep) + 20:
+        return clean[:limit]
+    usable = limit - len(sep)
+    head_len = max(1, int(usable * 0.72))
+    tail_len = max(1, usable - head_len)
+    return clean[:head_len].rstrip() + sep + clean[-tail_len:].lstrip()
+
+
+def _deduplicate_drug_monograph_sections(
+    sections: list[PlannedCandidateSection],
+) -> list[PlannedCandidateSection]:
+    """Deduplicate drug_general vs drug_pediatric sections sharing an F-ID when text Jaccard >= 0.90."""
+    if len(sections) <= 1:
+        return sections
+    kept: list[PlannedCandidateSection] = []
+    kept_norms: list[str] = []
+    kept_tokens: list[Optional[set[str]]] = []
+    idx_by_sid: dict[str, list[int]] = {}
+
+    def _norm(text: str) -> str:
+        return " ".join((text or "").lower().split()).strip()
+
+    def _toks(text_norm: str) -> set[str]:
+        return set(_WORD_TOKEN_RE.findall(text_norm))
+
+    def _is_pair(a: str, b: str) -> bool:
+        al, bl = a.lower(), b.lower()
+        return (al == "drug_general" and bl == "drug_pediatric") or (
+            al == "drug_pediatric" and bl == "drug_general"
+        )
+
+    for cand in sections:
+        sid = (cand.section_id or "").strip()
+        sub = (cand.topic_subtype or "").lower()
+        if not sid or sid.upper() == "FULL" or sub not in ("drug_general", "drug_pediatric"):
+            kept.append(cand)
+            kept_norms.append("")
+            kept_tokens.append(None)
+            continue
+        slots = idx_by_sid.get(sid)
+        cand_norm = _norm(cand.full_markdown)
+        cand_tok: Optional[set[str]] = None
+        dup_slot: Optional[int] = None
+        if slots:
+            for slot in slots:
+                prev = kept[slot]
+                if prev.topic_id == cand.topic_id or not _is_pair(prev.topic_subtype, cand.topic_subtype):
+                    continue
+                pn = kept_norms[slot]
+                if pn == cand_norm:
+                    dup_slot = slot
+                    break
+                max_len = max(len(pn), len(cand_norm))
+                if max_len == 0:
+                    dup_slot = slot
+                    break
+                if min(len(pn), len(cand_norm)) / max_len < 0.80:
+                    continue
+                pt = kept_tokens[slot]
+                if pt is None:
+                    pt = _toks(pn)
+                    kept_tokens[slot] = pt
+                if cand_tok is None:
+                    cand_tok = _toks(cand_norm)
+                if pt and cand_tok:
+                    union = len(pt | cand_tok)
+                    if union > 0 and len(pt & cand_tok) / union >= DRUG_DUP_JACCARD_THRESHOLD:
+                        dup_slot = slot
+                        break
+        if dup_slot is None:
+            slot = len(kept)
+            kept.append(cand)
+            kept_norms.append(cand_norm)
+            kept_tokens.append(cand_tok)
+            idx_by_sid.setdefault(sid, []).append(slot)
+        else:
+            prev = kept[dup_slot]
+            replace = cand.score > prev.score or (
+                cand.score == prev.score
+                and sub == "drug_general"
+                and prev.topic_subtype.lower() == "drug_pediatric"
+            )
+            if replace:
+                kept[dup_slot] = cand
+                kept_norms[dup_slot] = cand_norm
+                kept_tokens[dup_slot] = cand_tok
+
+    for idx, sec in enumerate(kept, start=1):
+        sec.key = f"S{idx}"
+    return kept
 
 
 _RELATED_MEDICAL_SUBTYPES = frozenset({"medical_review", "medical_society_guidelines"})
@@ -1285,17 +1466,20 @@ def _materialize_candidates(
             lst.append(sid)
 
     topic_payloads: dict[str, tuple[Any, dict[str, Any], str, str, bool]] = {}
+    calc_full_payloads: dict[str, tuple[Any, dict[str, Any], str, str, bool]] = {}
     for tid, sids in sids_by_topic.items():
-        if sids == ["FULL"]:
+        has_full = any(s.upper() == "FULL" for s in sids)
+        non_full = [s for s in sids if s.upper() != "FULL"]
+        if has_full:
             raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
                 tools_mod.get_topic_overview,
                 {"topic_id": tid},
             )
-            topic_payloads[tid] = (raw, raw_dict, md, res_json, ok)
-        else:
+            calc_full_payloads[tid] = (raw, raw_dict, md, res_json, ok)
+        if non_full:
             raw, raw_dict, md, res_json, ok = _invoke_tool_safe(
                 tools_mod.get_topic_sections_text,
-                {"topic_id": tid, "section_ids": sids},
+                {"topic_id": tid, "section_ids": non_full},
             )
             topic_payloads[tid] = (raw, raw_dict, md, res_json, ok)
 
@@ -1327,16 +1511,18 @@ def _materialize_candidates(
     boosted_topics: set[str] = set()
     for q_origin, hit in chosen_secs:
         sid = (hit.section_id or "").strip()
-        payload = topic_payloads.get(hit.topic_id)
+        is_full = sid.upper() == "FULL"
+        payload = calc_full_payloads.get(hit.topic_id) if is_full else topic_payloads.get(hit.topic_id)
         if not payload:
             continue
         raw, raw_dict, md, res_json, ok = payload
         if not ok:
             continue
-        if sid == "FULL":
+        if is_full:
             excerpt = md
         else:
-            excerpt = extract_section_excerpts(md, sids_by_topic.get(hit.topic_id, [sid])).get(sid, "")
+            non_full = [s for s in sids_by_topic.get(hit.topic_id, [sid]) if s.upper() != "FULL"] or [sid]
+            excerpt = extract_section_excerpts(md, non_full).get(sid, "")
         if not excerpt.strip() or excerpt.strip().startswith(_SUBSUMED_MARKER):
             continue
         sec_titles = dict(raw_dict.get("sectionTitles") or raw_dict.get("section_titles") or {})
@@ -1362,7 +1548,7 @@ def _materialize_candidates(
                 topic_subtype=sub,
                 section_id=sid,
                 heading=heading,
-                excerpt=_compact_preview(excerpt, excerpt_chars),
+                excerpt=_compact_section_preview(excerpt, excerpt_chars),
                 score=score,
                 query_origin=q_origin,
                 full_markdown=excerpt.strip(),
@@ -1484,6 +1670,7 @@ def _materialize_candidates(
             idx_t += 1
             inline_tables_added += 1
 
+    out_secs = _deduplicate_drug_monograph_sections(out_secs)
     stats = {
         "inline_tables_added": inline_tables_added,
         "related_boosted_topics": len(boosted_topics),
@@ -1612,6 +1799,8 @@ def fanout_lexical_only(
                 tid = str(item.get("id") or "").strip()
                 title = str(item.get("title") or "").strip()
                 if not tid or not title:
+                    continue
+                if _is_patient_handout_title(title):
                     continue
                 item_sub = str(item.get("subtype") or "").strip().lower()
                 if item_sub and not _subtype_allowed(item_sub, scope):

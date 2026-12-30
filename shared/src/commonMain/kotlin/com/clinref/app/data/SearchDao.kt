@@ -429,7 +429,12 @@ class SearchDao(
         return NormalizedQuery(rules, fixedTokens, stopwordFreeTokens, fillerFreeTokens, significantFtsTokens)
     }
 
-    fun searchTopicsDetailed(query: String, preference: String = "X"): SearchQueryOutcome {
+    fun searchTopicsDetailed(
+        query: String,
+        preference: String = "X",
+        includeSnippets: Boolean = true,
+        includeTables: Boolean = true
+    ): SearchQueryOutcome {
         val clean = query.trim().lowercase()
         if (clean.isEmpty()) {
             return SearchQueryOutcome(matchType = SearchMatchType.EMPTY)
@@ -453,19 +458,19 @@ class SearchDao(
             tokens = norm.significantFtsTokens,
             preference = preference,
             includeMedia = false,
-            includeSnippets = true,
+            includeSnippets = includeSnippets,
             limit = FTS_HYBRID_POOL_LIMIT
         )
-        val baseTableHits = ftsOutcome.hits.filter { it.kind == 2 }
+        val baseTableHits = if (includeTables) ftsOutcome.hits.filter { it.kind == 2 } else emptyList()
         val baseAndTables = baseTableHits.filter { it.fromAndQuery }
-        val extraTableHits = if (baseAndTables.size >= 2) {
+        val extraTableHits = if (!includeTables || baseAndTables.size >= 2) {
             emptyList()
         } else {
             searchFtsWithAndFallback(
                 tokens = norm.significantFtsTokens,
                 preference = preference,
                 includeMedia = false,
-                includeSnippets = true,
+                includeSnippets = includeSnippets,
                 limit = FTS_EXTRA_TABLES_LIMIT,
                 kindsOverride = "d.kind = 2"
             ).hits
@@ -474,7 +479,7 @@ class SearchDao(
         val rawDirectTables = (baseTableHits + extraTableHits).distinctBy { it.entityId }
         val andTableHits = rawDirectTables.filter { it.fromAndQuery }
         val orTableCandidates = rawDirectTables.filter { !it.fromAndQuery }
-        val qualifiedOrTableHits = if (orTableCandidates.isNotEmpty() && minOrOverlap >= 2) {
+        val qualifiedOrTableHits = if (includeTables && orTableCandidates.isNotEmpty() && minOrOverlap >= 2) {
             filterTablesByMinTokenOverlap(orTableCandidates, norm.significantFtsTokens, minOrOverlap)
         } else {
             emptyList()
@@ -484,7 +489,7 @@ class SearchDao(
             return unidexOutcome
         }
 
-        val allFtsHits = (ftsOutcome.hits.filter { it.kind != 2 || it.fromAndQuery } + andTableHits)
+        val allFtsHits = (ftsOutcome.hits.filter { it.kind != 2 || (includeTables && it.fromAndQuery) } + andTableHits)
             .distinctBy { Triple(it.kind, it.entityId, it.sectionId ?: "") }
         val ftsTopicRows = extractTopicRowsFromFts(allFtsHits)
         val interleaveFts = ftsOutcome.matchedAllTokens && (
@@ -515,33 +520,37 @@ class SearchDao(
                     topicSubtype = hit.topicSubtype
                 )
             }
-        val linkedTableHints = resolveLinkedTablesForSections(matchedSections)
-        val andDirectHints = directTableHits
-            .filter { it.fromAndQuery }
-            .map { hit ->
-                MatchedTableHint(
-                    graphicId = hit.entityId,
-                    title = hit.topicTitle,
-                    parentTopicId = hit.parentTopicId,
-                    parentTopicTitle = hit.parentTopicTitle,
-                    snippet = hit.snippet
-                )
-            }
-        val orDirectHints = directTableHits
-            .filter { !it.fromAndQuery }
-            .map { hit ->
-                MatchedTableHint(
-                    graphicId = hit.entityId,
-                    title = hit.topicTitle,
-                    parentTopicId = hit.parentTopicId,
-                    parentTopicTitle = hit.parentTopicTitle,
-                    snippet = hit.snippet
-                )
-            }
-        // Priority: AND-matched tables -> linked (table N) tables from matchedSections -> qualified OR-matched tables.
-        val matchedTables = (andDirectHints + linkedTableHints + orDirectHints)
-            .distinctBy { it.graphicId }
-            .take(FTS_MAX_TABLE_HITS)
+        val matchedTables = if (!includeTables) {
+            emptyList()
+        } else {
+            val linkedTableHints = resolveLinkedTablesForSections(matchedSections)
+            val andDirectHints = directTableHits
+                .filter { it.fromAndQuery }
+                .map { hit ->
+                    MatchedTableHint(
+                        graphicId = hit.entityId,
+                        title = hit.topicTitle,
+                        parentTopicId = hit.parentTopicId,
+                        parentTopicTitle = hit.parentTopicTitle,
+                        snippet = hit.snippet
+                    )
+                }
+            val orDirectHints = directTableHits
+                .filter { !it.fromAndQuery }
+                .map { hit ->
+                    MatchedTableHint(
+                        graphicId = hit.entityId,
+                        title = hit.topicTitle,
+                        parentTopicId = hit.parentTopicId,
+                        parentTopicTitle = hit.parentTopicTitle,
+                        snippet = hit.snippet
+                    )
+                }
+            // Priority: AND-matched tables -> linked (table N) tables from matchedSections -> qualified OR-matched tables.
+            (andDirectHints + linkedTableHints + orDirectHints)
+                .distinctBy { it.graphicId }
+                .take(FTS_MAX_TABLE_HITS)
+        }
 
         val finalMatchType = when {
             unidexOutcome.matchType == SearchMatchType.EMPTY && mergedRows.isNotEmpty() -> SearchMatchType.FTS_HYBRID

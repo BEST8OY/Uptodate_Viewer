@@ -872,3 +872,94 @@ class TestZeroRebuildUtdassetHints:
             tools_mod=_FakeTools,
         )
         assert no_tbl.tables == []
+
+    def test_p0_p2_retrieval_fixes_parity(self, monkeypatch):
+        import clinref.data.tools as tools_mod
+        from clinref.agent.planner import _is_transient_error
+        from clinref.agent.prompts import CANONICAL_ABSTENTION
+        from clinref.embeddings.hybrid import (
+            PlannedCandidateSection,
+            VectorHit,
+            _compact_section_preview,
+            _compact_table_preview,
+            _deduplicate_drug_monograph_sections,
+            _round_robin_tables,
+        )
+
+        # is_transient_error rejects numeric IDs/doses and matches HTTP status phrases.
+        for msg in (
+            "Failed to parse topic 50034 payload",
+            "Invalid dose 500 mg in schema",
+            "Max output length 4296 exceeded",
+            "Unknown model id: llama-504b",
+            "Topic 502 not found in database",
+        ):
+            assert _is_transient_error(RuntimeError(msg)) is False, msg
+        for msg in ("HTTP 429 Too Many Requests", "status=503", "Server returned 502", "504 Gateway Timeout"):
+            assert _is_transient_error(RuntimeError(msg)) is True, msg
+
+        # extract_inline_table_ids captures ALL graphicRef tokens per graphic_table anchor.
+        html = '<a class="graphic graphic_table graphicRef79290 graphicRef56826">table 2A-B</a>'
+        assert tools_mod.extract_inline_table_ids(html, {"79290", "56826"}) == ["79290", "56826"]
+
+        # Section & table previews preserve body and footnote tail.
+        long_parent = "[Parent context — Overview]:\n" + ("Parent intro word " * 60)
+        sec_prev = _compact_section_preview(f"{long_parent}\n\nActual clinical dosing is 5 mg twice daily.", 160)
+        assert sec_prev.startswith("Actual clinical dosing")
+        assert "[Parent context" not in sec_prev
+
+        tbl_md = (
+            "### Graphic Table: Abx\n\n| Drug | Dose |\n|---|---|\n"
+            + ("| Amoxicillin | 500 mg PO TID |\n" * 40)
+            + "Caution: Adjust dose in severe renal impairment."
+        )
+        tbl_prev = _compact_table_preview(tbl_md, 560)
+        assert tbl_prev.startswith("| Drug | Dose |")
+        assert " ... " in tbl_prev
+        assert "severe renal impairment" in tbl_prev
+
+        # Score-sorted table merge with M1 + 0.03 boost.
+        m1 = [("q", VectorHit(id="52349", score=0.75, kind=2), True)]
+        sem = [[("q", VectorHit(id="59746", score=0.90, kind=2), False), ("q", VectorHit(id="60001", score=0.77, kind=2), False)]]
+        assert [x[1].id for x in _round_robin_tables(m1, sem, max_total=4)] == ["59746", "52349", "60001"]
+
+        # Drug monograph dedup (identical/near-identical F-ID merged, distinct kept, tie favors drug_general).
+        body = "Infants, Children, and Adolescents: IV 50 mg/kg/dose; max 2,000 mg/dose."
+        deduped = _deduplicate_drug_monograph_sections([
+            PlannedCandidateSection("S1", "9585", "Drug", "drug_general", "F191093", "Peds", body[:40], 0.85, "q", body),
+            PlannedCandidateSection("S2", "12982", "Drug P", "drug_pediatric", "F191093", "Peds", body[:40], 0.89, "q", body + " Ref."),
+            PlannedCandidateSection("S3", "9585", "Drug", "drug_general", "F200", "Other", "Adult", 0.80, "q", "Adult only 100 mg PO daily."),
+            PlannedCandidateSection("S4", "12982", "Drug P", "drug_pediatric", "F200", "Other", "Neo", 0.80, "q", "Neonate gestational age under 28 weeks protocol."),
+        ])
+        assert [s.key for s in deduped] == ["S1", "S2", "S3"]
+        assert deduped[0].topic_id == "12982"
+
+        # Low-sim empty-keep suppresses gap-fill and does NOT trigger selector fallback.
+        monkeypatch.setattr(tools_mod, "_db", object())
+        ood_pool = _sample_pool(match_type="anchor_fallback", max_sim=0.73)
+        planner_ood = _ScriptedLLM([
+            json.dumps({"intent": "general", "facets": ["k8s"], "queries": [{"q": "k8s", "scope": "both"}]}),
+            json.dumps({"keep_sections": [], "keep_tables": [], "gap_queries": [{"q": "kubernetes hpa", "scope": "medical"}]}),
+        ])
+        synth_ood = _ScriptedLLM(["SHOULD_NOT_RUN"])
+        agent_ood = create_clinical_agent(llm=synth_ood, llm_tool_free=synth_ood, llm_planner=planner_ood, tools=[], hybrid_retriever=_FakePoolRetriever([ood_pool]))
+        out_ood = agent_ood.invoke(create_initial_state("kubernetes hpa yaml", "sys"))
+        assert out_ood["messages"][-1].content == CANONICAL_ABSTENTION
+        assert len(synth_ood.calls) == 0
+        assert "gap_fill" not in out_ood["telemetry"]
+
+        # Fast-path keeps up to 12 sections (not truncated at 8).
+        many_secs = [
+            PlannedCandidateSection(f"S{i}", f"T{i}", f"Topic {i}", "medical_review", "H1", f"Sec {i}", f"Body {i}", 0.88, "clonidine", f"Body {i}.")
+            for i in range(1, 16)
+        ]
+        fp_pool = PlannedCandidatePool(
+            sections=many_secs, tables=[], topics=[], search_records=[],
+            telemetry={"mode": "hybrid", "per_query": [{"match_type": "exact", "max_topic_sim": 0.90}]},
+        )
+        planner_fp = _ScriptedLLM([json.dumps({"intent": "general", "facets": ["drug"], "queries": [{"q": "clonidine", "scope": "drug"}]})])
+        synth_fp = _ScriptedLLM(["**Done.**"])
+        agent_fp = create_clinical_agent(llm=synth_fp, llm_tool_free=synth_fp, llm_planner=planner_fp, tools=[], hybrid_retriever=_FakePoolRetriever([fp_pool]))
+        out_fp = agent_fp.invoke(create_initial_state("clonidine", "sys"))
+        assert out_fp["telemetry"]["fast_path_skipped_selector"] is True
+        assert len(out_fp["turn_context"]["fetched_sections"]) == 12

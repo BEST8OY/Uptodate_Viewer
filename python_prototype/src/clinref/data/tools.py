@@ -143,10 +143,9 @@ class TopicOverviewResponse(BaseModel):
 TopicOverviewResult = TopicOverviewResponse
 
 
-_INLINE_TABLE_CLASS_RE = re.compile(
-    r"""class\s*=\s*["'][^"']*(?:\bgraphic_table\b[^"']*\bgraphicRef(\d+)\b|\bgraphicRef(\d+)\b[^"']*\bgraphic_table\b)[^"']*["']""",
-    re.IGNORECASE,
-)
+_CLASS_ATTR_RE = re.compile(r"""\bclass\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+_GRAPHIC_TABLE_TOKEN_RE = re.compile(r"\bgraphic_table\b", re.IGNORECASE)
+_GRAPHIC_REF_ID_RE = re.compile(r"\bgraphicRef(\d+)\b", re.IGNORECASE)
 
 
 def extract_inline_table_ids(section_html: str, allowed_table_ids: set[str]) -> list[str]:
@@ -155,11 +154,15 @@ def extract_inline_table_ids(section_html: str, allowed_table_ids: set[str]) -> 
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for m in _INLINE_TABLE_CLASS_RE.finditer(section_html):
-        gid = m.group(1) or m.group(2) or ""
-        if gid and gid in allowed_table_ids and gid not in BOILERPLATE_GRAPHIC_IDS and gid not in seen:
-            seen.add(gid)
-            out.append(gid)
+    for class_match in _CLASS_ATTR_RE.finditer(section_html):
+        class_val = class_match.group(1)
+        if not _GRAPHIC_TABLE_TOKEN_RE.search(class_val):
+            continue
+        for ref_match in _GRAPHIC_REF_ID_RE.finditer(class_val):
+            gid = ref_match.group(1)
+            if gid and gid in allowed_table_ids and gid not in BOILERPLATE_GRAPHIC_IDS and gid not in seen:
+                seen.add(gid)
+                out.append(gid)
     return out
 
 
@@ -547,14 +550,32 @@ def _build_refine_suggestions(query: str, effective_query: str, dropped_tokens: 
     return out
 
 
-def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -> SearchTopicsResponse:
+def _search_topics_impl(
+    clean_query: str,
+    limit: int = DEFAULT_SEARCH_RESULTS,
+    *,
+    include_refine_suggestions: bool = True,
+    include_snippets: bool = True,
+    include_tables: bool = True,
+) -> SearchTopicsResponse:
     if _db is None:
         return SearchTopicsResponse(error="Database not initialized")
     if not clean_query:
         return SearchTopicsResponse(query="", results=[], refine_with=[], message="")
 
     effective_limit = max(1, int(limit))
-    detailed = _db.search_topics_detailed(clean_query, limit=effective_limit) if hasattr(_db, "search_topics_detailed") else None
+    if hasattr(_db, "search_topics_detailed"):
+        try:
+            detailed = _db.search_topics_detailed(
+                clean_query,
+                limit=effective_limit,
+                include_snippets=include_snippets,
+                include_tables=include_tables,
+            )
+        except TypeError:
+            detailed = _db.search_topics_detailed(clean_query, limit=effective_limit)
+    else:
+        detailed = None
     if isinstance(detailed, dict) and "results" in detailed and "match_type" in detailed:
         results = detailed["results"]
         match_type = detailed.get("match_type") or "exact"
@@ -577,7 +598,11 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
         ][:effective_limit]
 
         if match_type == "anchor_fallback":
-            anchor_suggestions = _build_refine_suggestions(clean_query, effective_query, dropped_tokens, limit=20)
+            anchor_suggestions = (
+                _build_refine_suggestions(clean_query, effective_query, dropped_tokens, limit=20)
+                if include_refine_suggestions
+                else []
+            )
             dropped_note = f" (unmatched terms: {', '.join(dropped_tokens)})" if dropped_tokens else ""
             return SearchTopicsResponse(
                 query=clean_query,
@@ -594,7 +619,7 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
             )
 
         word_count = len(clean_query.split())
-        should_offer_proactive = (
+        should_offer_proactive = include_refine_suggestions and (
             word_count <= 2 or len(formatted) >= DEFAULT_SEARCH_RESULTS or match_type == "multi_token"
         )
         proactive_refines = (
@@ -614,7 +639,7 @@ def _search_topics_impl(clean_query: str, limit: int = DEFAULT_SEARCH_RESULTS) -
         )
 
     # No direct hit: surface refine_with suggestions without blind auto-redirects.
-    suggestions = _db.get_suggestions(clean_query, limit=20)
+    suggestions = _db.get_suggestions(clean_query, limit=20) if include_refine_suggestions else []
     message = (
         f"No topic match and no suggestions available for '{clean_query}'."
         if not suggestions

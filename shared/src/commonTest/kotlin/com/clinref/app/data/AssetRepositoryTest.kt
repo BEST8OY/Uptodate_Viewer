@@ -44,7 +44,7 @@ class AssetRepositoryTest {
         )
         val repo = AssetRepository(assetDao)
 
-        (1..17).forEach { repo.getGraphic(it.toString()) }
+        (1..(AssetRepository.MAX_CACHED_GRAPHICS + 1)).forEach { repo.getGraphic(it.toString()) }
         repo.getGraphic("1")
 
         verify(exactly = 2) { assetDao.getGraphicJson("1") }
@@ -58,10 +58,11 @@ class AssetRepositoryTest {
         )
         val repo = AssetRepository(assetDao)
 
-        (1..20).forEach { repo.getGraphic(it.toString()) }
-        repo.getGraphic("20")
+        val total = AssetRepository.MAX_CACHED_GRAPHICS + 4
+        (1..total).forEach { repo.getGraphic(it.toString()) }
+        repo.getGraphic(total.toString())
 
-        verify(exactly = 1) { assetDao.getGraphicJson("20") }
+        verify(exactly = 1) { assetDao.getGraphicJson(total.toString()) }
     }
 
     @Test
