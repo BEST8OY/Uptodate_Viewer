@@ -20,20 +20,27 @@ class ContentRepository(
         val contributors: List<ContributorGroup>? = null
     )
 
+    private val topicContentCache = object : LinkedHashMap<String, TopicContent>(MAX_CACHED_TOPICS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TopicContent>): Boolean =
+            size > MAX_CACHED_TOPICS
+    }
     private val topicSectionTitlesCache = ConcurrentHashMap<String, Map<String, String>>()
     private val topicTitlesCache = ConcurrentHashMap<String, String>()
 
     fun getTopicContent(topicId: String): TopicContent? {
+        val clean = topicId.trim()
+        if (clean.isEmpty()) return null
+        synchronized(topicContentCache) { topicContentCache[clean] }?.let { return it }
+
         val content = contentDao.getTopicContent(topicId) ?: return null
         if (content.title.isNotEmpty()) {
-            val clean = topicId.trim()
             topicTitlesCache.putIfAbsent(clean, content.title)
-            val numId = Regex("""\d+""").find(clean)?.value
+            val numId = NUMERIC_ID_REGEX.find(clean)?.value
             if (numId != null && numId != clean) {
                 topicTitlesCache.putIfAbsent(numId, content.title)
             }
         }
-        return TopicContent(
+        val result = TopicContent(
             bodyHtml = content.bodyHtml,
             outlineHtml = content.outlineHtml,
             title = content.title,
@@ -43,6 +50,8 @@ class ContentRepository(
             relatedCalculators = content.relatedCalculators,
             contributors = content.contributors
         )
+        synchronized(topicContentCache) { topicContentCache[clean] = result }
+        return result
     }
 
     fun getTopicTitle(topicId: String): String? {
@@ -93,6 +102,8 @@ class ContentRepository(
     }
 
     companion object {
+        const val MAX_CACHED_TOPICS = 32
+        private val NUMERIC_ID_REGEX = Regex("""\d+""")
         private val A_TAG_REGEX = Regex(
             """<a\s+[^>]*href=['"]([^'"]*)['"][^>]*>(.*?)</a>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)

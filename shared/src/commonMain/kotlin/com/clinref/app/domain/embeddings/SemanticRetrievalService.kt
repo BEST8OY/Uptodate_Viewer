@@ -514,6 +514,16 @@ class SemanticRetrievalService(
             return if (clean.length <= limit) clean else clean.take((limit - 3).coerceAtLeast(0)).trimEnd() + "..."
         }
 
+        private fun compactTablePreview(markdown: String, limit: Int): String {
+            val trimmed = markdown.trim()
+            val body = if (trimmed.startsWith("### Graphic Table:")) {
+                trimmed.substringAfter("\n").trimStart()
+            } else {
+                trimmed
+            }
+            return compactPreview(body, limit)
+        }
+
         private fun extractSectionBlocks(markdown: String, sectionIds: List<String>): Map<String, String> {
             if (sectionIds.isEmpty() || markdown.isBlank()) return emptyMap()
             if ("=== Section: " !in markdown) {
@@ -869,7 +879,7 @@ class SemanticRetrievalService(
                         graphicId = gid,
                         title = title,
                         parentTopicId = parentTid,
-                        excerpt = compactPreview(resp.markdown, excerptChars),
+                        excerpt = compactTablePreview(resp.markdown, excerptChars),
                         score = score,
                         queryOrigin = qOrigin,
                         fromM1 = fromM1,
@@ -899,7 +909,7 @@ class SemanticRetrievalService(
                             graphicId = gid,
                             title = title,
                             parentTopicId = meta.second,
-                            excerpt = compactPreview(resp.markdown, excerptChars),
+                            excerpt = compactTablePreview(resp.markdown, excerptChars),
                             score = derivedScore,
                             queryOrigin = meta.third,
                             fromM1 = true,

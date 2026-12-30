@@ -1241,6 +1241,13 @@ def _compact_preview(text: str, limit: int) -> str:
     return clean[: max(0, limit - 3)].rstrip() + "..."
 
 
+def _compact_table_preview(markdown: str, limit: int) -> str:
+    trimmed = (markdown or "").strip()
+    if trimmed.startswith("### Graphic Table:"):
+        trimmed = trimmed.split("\n", 1)[1].lstrip() if "\n" in trimmed else ""
+    return _compact_preview(trimmed, limit)
+
+
 _RELATED_MEDICAL_SUBTYPES = frozenset({"medical_review", "medical_society_guidelines"})
 _RELATED_DRUG_SUBTYPES = frozenset({"drug_general", "drug_pediatric"})
 
@@ -1427,7 +1434,7 @@ def _materialize_candidates(
                 graphic_id=gid,
                 title=title,
                 parent_topic_id=parent_tid,
-                excerpt=_compact_preview(md, excerpt_chars),
+                excerpt=_compact_table_preview(md, excerpt_chars),
                 score=score,
                 query_origin=q_origin,
                 from_m1=from_m1,
@@ -1464,7 +1471,7 @@ def _materialize_candidates(
                     graphic_id=gid,
                     title=title,
                     parent_topic_id=parent_tid,
-                    excerpt=_compact_preview(md, excerpt_chars),
+                    excerpt=_compact_table_preview(md, excerpt_chars),
                     score=derived_score,
                     query_origin=q_origin,
                     from_m1=True,
