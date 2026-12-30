@@ -70,15 +70,12 @@ class SearchDao(
         const val FTS_MIN_AND_HITS = 5
         const val DEFAULT_SUGGESTIONS_LIMIT = 30
         const val DEFAULT_FULL_TEXT_LIMIT = 30
-        const val DEFAULT_TOPIC_SECTIONS_FTS_LIMIT = 8
         const val FTS_HYBRID_POOL_LIMIT = 25
         const val FTS_EXTRA_TABLES_LIMIT = 4
         const val FTS_MAX_SECTION_HITS = 8
         const val FTS_INTERLEAVE_MIN_UNIDEX_RESULTS = 8
         const val FTS_MAX_TABLE_HITS = 4
-        const val FTS_TOPIC_SCOPED_CANDIDATE_POOL = 24
         const val FTS_MAX_TERMS = 8
-        const val FTS_TOPIC_SCOPED_MAX_TERMS = 6
         const val UNIDEX_MULTI_TOKEN_QUERY_LIMIT = 8
         const val UNIDEX_TITLE_FALLBACK_LIMIT = 20
         const val UNIDEX_ANCHOR_QUERY_LIMIT = 5
@@ -791,120 +788,6 @@ class SearchDao(
         return filterExistingTopicAssets(resolved)
     }
 
-    /**
-     * Topic-scoped two-tier FTS5 section search (`d.kind = 1 AND d.entity_id = ?`) using
-     * body-prioritized BM25 `(0.0, 4.0, 3.0)`:
-     * - Tier 1: Strict AND over active Stage-1 [searchQuery] tokens (when provided)
-     * - Tier 2: Clinically weighted [question] tokens with synonym/shorthand expansion
-     *   and >= 2 distinct token overlap verification when >= 2 query tokens exist.
-     */
-    fun searchTopicSectionsFts(
-        topicId: String,
-        question: String,
-        searchQuery: String = "",
-        limit: Int = DEFAULT_TOPIC_SECTIONS_FTS_LIMIT
-    ): List<MatchedSectionHint> {
-        val cleanTopicId = extractNumericId(topicId).ifBlank { topicId.trim() }
-        val ftsDb = dbManager.getFtsDbOrNull() ?: return emptyList()
-        if (cleanTopicId.isEmpty() || limit <= 0) return emptyList()
-
-        val rules = getReplacRules()
-        val expansionCache = HashMap<String, List<List<String>>>()
-        val results = mutableListOf<MatchedSectionHint>()
-        val seenSectionIds = HashSet<String>()
-
-        fun appendHits(hits: List<MatchedSectionHint>) {
-            for (hit in hits) {
-                if (hit.sectionId.isNotBlank() && seenSectionIds.add(hit.sectionId)) {
-                    results.add(hit)
-                    if (results.size >= limit) break
-                }
-            }
-        }
-
-        // Tier 1: Strict AND over active Stage-1 search query inside this topic
-        val cleanSearch = searchQuery.trim().lowercase()
-        val tier1Hints = if (cleanSearch.isNotEmpty()) {
-            val searchTokens = normalizeQueryTokens(cleanSearch).significantFtsTokens
-            val andExpr = buildTopicScopedMatchExpr(searchTokens, rules = rules, expansionCache = expansionCache, useOr = false, maxTerms = FTS_TOPIC_SCOPED_MAX_TERMS)
-            if (andExpr.isNotEmpty()) {
-                queryTopicScopedSections(
-                    ftsDb = ftsDb,
-                    topicId = cleanTopicId,
-                    matchExpr = andExpr,
-                    limit = limit
-                ).map { it.hint }
-            } else {
-                emptyList()
-            }
-        } else {
-            emptyList()
-        }
-
-        // Tier 2: Clinically weighted question tokens (punct-clean before replac) with >= 2 overlap.
-        // Tier-2 patient/question hits are prioritized ahead of generic Tier-1 hits so broad search queries never starve them.
-        val cleanQuestion = question.trim().lowercase()
-        if (cleanQuestion.isEmpty()) {
-            appendHits(tier1Hints)
-            return results
-        }
-
-        val qTokensRaw = normalizeQueryTokens(cleanQuestion, splitNonAlnum = true)
-            .significantFtsTokens
-            .filter { tok -> tok.length >= 2 && !tok.all { it.isDigit() } }
-
-        if (qTokensRaw.isNotEmpty()) {
-            val weighted = getTokensByClinicalWeight(qTokensRaw)
-            val precomputedScores = weighted.map { (tok, w) ->
-                val hasDbExpansion = tok in rules.synonyms ||
-                    expandedTokenAlternatives(tok, rules, expansionCache).size > 1
-                Triple(tok, if (w > 0 || hasDbExpansion) w + 1 else 0, tok.length)
-            }.sortedWith(compareByDescending<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
-                .map { it.first }
-                .take(FTS_TOPIC_SCOPED_MAX_TERMS)
-
-            if (precomputedScores.isNotEmpty()) {
-                val orExpr = buildTopicScopedMatchExpr(precomputedScores, rules = rules, expansionCache = expansionCache, useOr = true, maxTerms = FTS_TOPIC_SCOPED_MAX_TERMS)
-                if (orExpr.isNotEmpty()) {
-                    val tier1SectionIds = tier1Hints.mapNotNull { it.sectionId.takeIf(String::isNotBlank) }.toHashSet()
-                    val minOverlap = minOf(2, precomputedScores.size)
-                    val termGroups = precomputedScores.map { tok -> expandedTokenAlternatives(tok, rules, expansionCache) }
-                    val candidates = queryTopicScopedSections(
-                        ftsDb = ftsDb,
-                        topicId = cleanTopicId,
-                        matchExpr = orExpr,
-                        limit = FTS_TOPIC_SCOPED_CANDIDATE_POOL
-                    )
-                    val verified = candidates
-                        .mapNotNull { cand ->
-                            val hay = "${cand.hint.heading} ${cand.body}".lowercase()
-                            val hayTokens = hay.split(NON_ALNUM_REGEX).filter { it.isNotEmpty() }.toHashSet()
-                            val hayStems = hayTokens.mapTo(HashSet(hayTokens.size)) { stemWord(it) }
-                            val overlap = termGroups.count { alts ->
-                                alts.any { phrase ->
-                                    phrase.all { word -> tokenMatchesHaystack(word, hayTokens, hayStems) }
-                                }
-                            }
-                            if (overlap >= minOverlap) {
-                                val inTier1 = if (cand.hint.sectionId in tier1SectionIds) 1 else 0
-                                Triple(cand.hint, (overlap * 2) + inTier1, cand.score)
-                            } else {
-                                null
-                            }
-                        }
-                        .sortedWith(compareByDescending<Triple<MatchedSectionHint, Int, Double>> { it.second }.thenBy { it.third })
-                        .map { it.first }
-                    appendHits(verified)
-                }
-            }
-        }
-
-        if (results.size < limit && tier1Hints.isNotEmpty()) {
-            appendHits(tier1Hints)
-        }
-        return results
-    }
-
     private fun stemWord(word: String): String {
         if (word.length <= 3) return word
         for (suf in STEM_SUFFIXES) {
@@ -914,23 +797,6 @@ class SearchDao(
         }
         return word
     }
-
-    private fun tokenMatchesHaystack(word: String, hayTokens: Set<String>, hayStems: Set<String>): Boolean {
-        if (word in hayTokens) return true
-        val wStem = stemWord(word)
-        if (wStem in hayStems) return true
-        if (wStem.length >= 7) {
-            val prefix = wStem.take(minOf(6, wStem.length))
-            if (hayTokens.any { it.startsWith(prefix) && kotlin.math.abs(it.length - wStem.length) <= 4 }) return true
-        }
-        return false
-    }
-
-    private data class TopicScopedSectionCandidate(
-        val hint: MatchedSectionHint,
-        val body: String,
-        val score: Double
-    )
 
     private fun lookupUnidexEnglStrings(
         term: String,
@@ -961,111 +827,6 @@ class SearchDao(
                     stmt.bindLong(5, limit.toLong())
                 }
             ) { stmt -> stmt.getText(0) }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun lookupUnidexEnglExpansions(token: String): List<List<String>> {
-        if (token.length < 2 || token.length > 10) return emptyList()
-        return lookupUnidexEnglStrings(token, maxTermLength = 10, limit = 4).mapNotNull { engl ->
-            engl.split(NON_ALNUM_REGEX).filter { it.length >= 2 }.takeIf { it.isNotEmpty() }
-        }
-    }
-
-    private fun expandedTokenAlternatives(
-        token: String,
-        rules: ReplacRules,
-        cache: MutableMap<String, List<List<String>>>
-    ): List<List<String>> {
-        val clean = token.lowercase().trim()
-        cache[clean]?.let { return it }
-        val alts = mutableListOf(listOf(clean))
-        rules.synonyms[clean]?.let { syn ->
-            val synWords = syn.split(NON_ALNUM_REGEX).filter { it.length >= 2 }
-            if (synWords.isNotEmpty()) alts.add(synWords)
-        }
-        alts.addAll(lookupUnidexEnglExpansions(clean))
-        val distinct = alts.distinct()
-        cache[clean] = distinct
-        return distinct
-    }
-
-    private fun buildTopicScopedMatchExpr(
-        tokens: List<String>,
-        rules: ReplacRules,
-        expansionCache: MutableMap<String, List<List<String>>>,
-        useOr: Boolean,
-        maxTerms: Int
-    ): String {
-        val cleanTerms = tokens.flatMap { raw ->
-            raw.lowercase()
-                .split(NON_ALNUM_REGEX)
-                .filter { it.length >= 2 || (it.length == 1 && it[0].isDigit()) }
-        }.distinct().take(maxTerms)
-        if (cleanTerms.isEmpty()) return ""
-
-        val clauses = cleanTerms.map { term ->
-            val alts = expandedTokenAlternatives(term, rules, expansionCache)
-            if (alts.size == 1) {
-                "\"${alts.first().first()}\""
-            } else {
-                val renderedAlts = alts.map { words ->
-                    if (words.size == 1) "\"${words.first()}\""
-                    else "(" + words.joinToString(" AND ") { "\"$it\"" } + ")"
-                }
-                "(" + renderedAlts.joinToString(" OR ") + ")"
-            }
-        }
-        val joiner = if (useOr) " OR " else " AND "
-        return clauses.joinToString(joiner)
-    }
-
-    private fun queryTopicScopedSections(
-        ftsDb: SQLiteConnection,
-        topicId: String,
-        matchExpr: String,
-        limit: Int
-    ): List<TopicScopedSectionCandidate> {
-        if (limit <= 0) return emptyList()
-        val sql = """
-            SELECT
-                d.section_id,
-                d.topic_title,
-                d.heading,
-                snippet(clinref_fts, 2, '', '', '…', 18) AS snip,
-                d.body,
-                bm25(clinref_fts, 0.0, 4.0, 3.0) AS score
-            FROM clinref_fts
-            JOIN fts_docs d ON d.id = clinref_fts.rowid
-            WHERE d.kind = 1
-              AND d.entity_id = ?
-              AND d.section_id IS NOT NULL
-              AND clinref_fts MATCH ?
-            ORDER BY score ASC
-            LIMIT ?
-        """.trimIndent()
-        return try {
-            ftsDb.useQuery(
-                sql,
-                bind = { stmt ->
-                    stmt.bindText(1, topicId)
-                    stmt.bindText(2, matchExpr)
-                    stmt.bindLong(3, limit.toLong())
-                }
-            ) { stmt ->
-                TopicScopedSectionCandidate(
-                    hint = MatchedSectionHint(
-                        topicId = topicId,
-                        topicTitle = stmt.getText(1),
-                        sectionId = stmt.getText(0),
-                        heading = stmt.getText(2),
-                        snippet = stmt.getText(3).trim()
-                    ),
-                    body = stmt.getText(4),
-                    score = stmt.getDouble(5)
-                )
-            }
         } catch (_: Exception) {
             emptyList()
         }

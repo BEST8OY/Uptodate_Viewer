@@ -194,7 +194,7 @@ class SemanticRetrievalService(
      * Execute decomposed subqueries via subtype-aware hybrid retrieval and facet-balanced merge.
      *
      * Candidates are materialized with short previews for the listwise selector and NEVER enter
-     * `TurnContextAccumulator` until explicitly selected. Zero wordlists — pure DB `topic_subtype`.
+     * synthesis evidence until explicitly selected. Zero wordlists — pure DB `topic_subtype`.
      */
     suspend fun searchHybridBatch(
         queries: List<PlannedQuery>,
@@ -249,7 +249,6 @@ class SemanticRetrievalService(
                 includeSnippets = false,
                 includeTables = pq.wantTables
             )
-            searchResponses.add(resp)
             val matchType = parseMatchType(resp.matchType.orEmpty())
             val isExactMatch = matchType == SearchDao.SearchMatchType.EXACT ||
                 matchType == SearchDao.SearchMatchType.NORMALIZED
@@ -301,6 +300,29 @@ class SemanticRetrievalService(
             } else {
                 emptyList()
             }
+            val finalTopicIds = HybridSearchRanker.applyTier2SectionBoost(
+                tier1 = tier1,
+                lexical = lexFiltered,
+                sectionHits = secHits,
+                matchType = matchType,
+                config = config
+            )
+            val respByTopicId = resp.results.associateBy { it.id }
+            val boostedResults = if (finalTopicIds.isNotEmpty() && resp.results.isNotEmpty()) {
+                buildList(resp.results.size) {
+                    val added = HashSet<String>(resp.results.size)
+                    for (tid in finalTopicIds) {
+                        val item = respByTopicId[tid] ?: continue
+                        if (added.add(tid)) add(item)
+                    }
+                    for (item in resp.results) {
+                        if (added.add(item.id)) add(item)
+                    }
+                }
+            } else {
+                resp.results
+            }
+            searchResponses.add(resp.copy(results = boostedResults))
 
             val mergedSecs = ArrayList<VectorHit>(secHits.size + resp.matchedSections.size)
             val seenSecKeys = HashSet<Pair<String, String>>()

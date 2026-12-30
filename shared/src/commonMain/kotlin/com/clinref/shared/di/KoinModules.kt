@@ -80,8 +80,7 @@ val commonAiModule: Module = module {
     }
     single {
         KoogAgentFactory(
-            securePreferences = get(),
-            secureLogger = get()
+            securePreferences = get()
         )
     }
     single {
@@ -93,7 +92,6 @@ val commonAiModule: Module = module {
     single {
         com.clinref.app.domain.ai.ClinicalOrchestrator(
             medicalDatabaseTools = get(),
-            secureLogger = get(),
             semanticRetrievalService = get()
         )
     }

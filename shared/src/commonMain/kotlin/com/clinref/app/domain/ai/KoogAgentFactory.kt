@@ -19,8 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 private const val TAG = "KoogAgentFactory"
 
 class KoogAgentFactory(
-    private val securePreferences: SecurePreferences,
-    private val secureLogger: SecureLogger? = null
+    private val securePreferences: SecurePreferences
 ) {
 
     private val httpClientFactory: ai.koog.http.client.KoogHttpClient.Factory = SafeKoogHttpClientFactory()
@@ -89,6 +88,20 @@ class KoogAgentFactory(
                 ps.copy(
                     maxTokens = plannerMaxTokens,
                     reasoningEffort = level
+                )
+            } else {
+                ps.copy(maxTokens = plannerMaxTokens)
+            }
+            is ProviderSettings.Anthropic -> if (level != null) {
+                val budget = when (level) {
+                    "low" -> 1024
+                    "medium" -> 2048
+                    else -> 4096
+                }
+                ps.copy(
+                    maxTokens = plannerMaxTokens,
+                    enableThinking = true,
+                    thinkingBudget = budget
                 )
             } else {
                 ps.copy(maxTokens = plannerMaxTokens)

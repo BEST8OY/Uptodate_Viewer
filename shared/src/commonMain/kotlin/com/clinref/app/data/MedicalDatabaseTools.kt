@@ -21,18 +21,6 @@ class MedicalDatabaseTools(
     private val assetRepository: AssetRepository
 ) {
 
-    val getTopicOverviewTool by lazy { com.clinref.app.data.tools.GetTopicOverviewTool(this) }
-    val searchTopicsTool by lazy { com.clinref.app.data.tools.SearchTopicsTool(this) }
-    val getTopicSectionsTextTool by lazy { com.clinref.app.data.tools.GetTopicSectionsTextTool(this) }
-    val getGraphicContentTool by lazy { com.clinref.app.data.tools.GetGraphicContentTool(this) }
-
-    fun asToolList(): List<ai.koog.agents.core.tools.Tool<*, *>> = listOf(
-        getTopicOverviewTool,
-        searchTopicsTool,
-        getTopicSectionsTextTool,
-        getGraphicContentTool
-    )
-
     fun getTopicTitle(topicId: String): String? = contentRepository.getTopicTitle(topicId)
     fun getSectionTitle(topicId: String, sectionId: String): String? = contentRepository.getSectionTitle(topicId, sectionId)
 
@@ -107,7 +95,7 @@ class MedicalDatabaseTools(
         private val ROWSPAN_REGEX = Regex("""\browspan\s*=\s*["']?(\d+)""", RegexOption.IGNORE_CASE)
         private val SUP_TAG_REGEX = Regex("""<sup\b[^>]*>(.*?)</sup>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         private val SUP_EXP_CONTENT_REGEX = Regex("""^[+\-−]?\d+[+\-−]?$|^[+\-−]$""")
-        private val SUP_PREV_BASE_REGEX = Regex("""(?:^|[^a-zA-Z0-9])(?:10|m|cm|mm|km|nm|µm|μm|um|kg|g|mg|s|sec|min|hr|l|dl|ml|mol|mmol|ca|mg|na|k|fe|zn|cu|cl|hco|po|so|no)$""", RegexOption.IGNORE_CASE)
+        private val SUP_PREV_BASE_REGEX = Regex("""(?:^|[^a-zA-Z0-9])(?:10|m|cm|mm|km|nm|µm|μm|um|kg|g|mg|s|sec|min|hr|l|dl|ml|mol|mmol|ca|na|k|fe|zn|cu|cl|hco|po|so|no)$""", RegexOption.IGNORE_CASE)
         private val NEWLINE_REGEX = Regex("""[\r\n]+""")
         private val RAW_GRAPHIC_PREFIX_REGEX = Regex("(?i)^(?:graphic[-_]?(?:table[-_]?)?|table[-_]?)")
         private val CLASS_ATTR_REGEX = Regex("""\bclass\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
@@ -224,22 +212,6 @@ class MedicalDatabaseTools(
 
     fun searchTopics(query: String): SearchTopicsResponse =
         searchTopics(query, DEFAULT_SEARCH_RESULTS)
-
-    fun searchTopicSectionsFts(
-        topicId: String,
-        question: String,
-        searchQuery: String = "",
-        limit: Int = 8
-    ): List<MatchedSectionHint> = try {
-        searchRepository.searchTopicSectionsFts(
-            topicId = topicId,
-            question = question,
-            searchQuery = searchQuery,
-            limit = limit
-        )
-    } catch (_: Exception) {
-        emptyList()
-    }
 
     fun searchTopics(query: String, maxResults: Int): SearchTopicsResponse =
         searchTopics(

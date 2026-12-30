@@ -1,5 +1,7 @@
 package com.clinref.app.domain.ai
 
+import ai.koog.prompt.executor.clients.anthropic.AnthropicParams
+import ai.koog.prompt.executor.clients.anthropic.models.AnthropicThinking
 import ai.koog.prompt.executor.clients.google.GoogleParams
 import ai.koog.prompt.executor.clients.google.models.GoogleThinkingLevel
 import ai.koog.prompt.executor.clients.openai.OpenAIChatParams
@@ -81,6 +83,29 @@ class KoogAgentFactoryTest {
             assertNotNull(openai.reasoningEffort)
             assertEquals(ReasoningEffort.MEDIUM, openai.reasoningEffort)
             assertEquals(8192, openai.maxTokens)
+
+            prefs.saveApiKey(AiProvider.ANTHROPIC, "fake-anthropic-key")
+            val anthropic = factory.resolvePlannerRuntime(
+                AiConfiguration(
+                    provider = AiProvider.ANTHROPIC,
+                    model = "claude-sonnet-4-5",
+                    providerSettings = ProviderSettings.Anthropic(maxTokens = 8192, enableThinking = false),
+                    plannerThinkingLevel = "low"
+                )
+            )!!.third as AnthropicParams
+            assertEquals(1024, (anthropic.thinking as AnthropicThinking.Enabled).budgetTokens)
+            assertEquals(8192, anthropic.maxTokens)
+
+            val anthropicHigh = factory.resolvePlannerRuntime(
+                AiConfiguration(
+                    provider = AiProvider.ANTHROPIC,
+                    model = "claude-sonnet-4-5",
+                    providerSettings = ProviderSettings.Anthropic(maxTokens = 1024, enableThinking = false),
+                    plannerThinkingLevel = "high"
+                )
+            )!!.third as AnthropicParams
+            assertEquals(4096, (anthropicHigh.thinking as AnthropicThinking.Enabled).budgetTokens)
+            assertEquals(8192, anthropicHigh.maxTokens)
 
             prefs.saveApiKey(AiProvider.NVIDIA, "fake-nvidia-key")
             val nvidia = factory.resolvePlannerRuntime(

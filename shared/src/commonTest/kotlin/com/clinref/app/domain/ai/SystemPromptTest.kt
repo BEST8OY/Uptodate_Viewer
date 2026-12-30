@@ -140,17 +140,17 @@ class SystemPromptTest {
                 contentSnippet = "(Content included in section [H8] above)"
             )
         )
-        val accumulator = TurnContextAccumulator()
-        sections.forEach { sec ->
-            accumulator.onToolCallStarting("call-${sec.sectionId}", """{"topicId":"${sec.topicId}","sectionIds":["${sec.sectionId}"]}""")
-            accumulator.onToolCallCompleted(
-                toolCallId = "call-${sec.sectionId}",
-                toolName = "getTopicSectionsText",
-                result = """{"topicId":"${sec.topicId}","topicTitle":"${sec.topicTitle}","sectionTitles":{"${sec.sectionId}":"${sec.sectionTitle}"},"markdown":"=== Section: ${sec.sectionId} ===\n${sec.contentSnippet}"}""",
-                success = true
-            )
-        }
-        val turnContext = accumulator.buildTurnContext("")
+        val turnContext = TurnContext(
+            fetchedSections = sections,
+            topicRefs = sections.map { sec ->
+                TopicRef(
+                    topicId = sec.topicId,
+                    sectionId = sec.sectionId,
+                    label = sec.sectionTitle,
+                    topicTitle = sec.topicTitle
+                )
+            }
+        )
         val formatted = SystemPrompt.formatSynthesisPrompt("CAP treatment", turnContext)
 
         assertTrue(formatted.contains("Section: Initial Empiric Therapy [Topic: CAP]:"))

@@ -159,30 +159,6 @@ object VectorMath {
         return acc
     }
 
-    /**
-     * Cosine similarity between a unit-norm [query] float vector and a per-vector
-     * symmetric-int8 quantized vector stored inside [packed] starting at [offset].
-     *
-     * Because index vectors are unit-normalized before int8 quantization, scaling
-     * the integer dot product by [scale] yields the cosine similarity directly
-     * without allocating a temporary float buffer. We divide by the quantized
-     * vector norm lazily when exact normalization is required.
-     */
-    fun dotInt8Scaled(
-        query: FloatArray,
-        packed: ByteArray,
-        offset: Int,
-        dim: Int,
-        scale: Float
-    ): Float {
-        if (scale == 0f || dim <= 0) return 0f
-        var acc = 0f
-        for (i in 0 until dim) {
-            acc += query[i] * packed[offset + i].toInt()
-        }
-        return acc * scale
-    }
-
     /** Exact cosine similarity between a unit-norm [query] and packed int8 row. */
     fun cosineInt8(
         query: FloatArray,

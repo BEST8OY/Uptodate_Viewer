@@ -63,11 +63,11 @@ class StreamingManagerTest {
     }
 
     @Test
-    fun `clears both streaming and reasoning buffers on tool call start and reset`() {
+    fun `clears both streaming and reasoning buffers on planned step start and reset`() {
         manager.onStreamingReasoningDelta("Intermediate thinking...")
         manager.onStreamingTextDelta("Partial answer...")
 
-        manager.onToolCallStarting("getTopicSectionsText", """{"topicId":"100"}""")
+        manager.onPlannedStepStarting("step_search", "Search UpToDate", liveStatus = "Searching…")
         assertEquals("", manager.uiState.value.streamingText)
         assertEquals("", manager.uiState.value.reasoningText)
 
@@ -79,7 +79,7 @@ class StreamingManagerTest {
 
     @Test
     fun `manages synthesis step lifecycle in orchestration indicator`() {
-        manager.onToolCallStarting("searchTopics", """{"query":"common cold"}""", "call_1")
+        manager.onPlannedStepStarting("step_plan", "Plan Queries", liveStatus = "Planning searches…")
         assertEquals(StreamingManager.StepStatus.IN_PROGRESS, manager.uiState.value.steps.first().status)
 
         // Starting synthesis completes previous in-progress steps and adds step_synthesis
@@ -94,71 +94,11 @@ class StreamingManagerTest {
         assertEquals(StreamingManager.StepStatus.IN_PROGRESS, steps[1].status)
         assertEquals("Synthesizing point-of-care guidance…", manager.uiState.value.statusText)
 
-        // Waiting for LLM during synthesis preserves synthesis status text
-        manager.onWaitingForLlm()
-        assertEquals("Synthesizing point-of-care guidance…", manager.uiState.value.statusText)
-
         // Completion transitions synthesis step to COMPLETED
         manager.onCompleted("Final clinical recommendations.", emptyList(), emptyList())
         val completedSteps = manager.uiState.value.steps
         assertEquals(StreamingManager.StepStatus.COMPLETED, completedSteps[1].status)
         assertEquals("Complete", manager.uiState.value.statusText)
-    }
-
-    @Test
-    fun `resolves raw topic IDs to titles from search results cache`() {
-        val searchJson = """
-            {
-                "query": "common cold",
-                "results": [
-                    {"id": "16629", "title": "The common cold in adults: Treatment and prevention"}
-                ],
-                "message": ""
-            }
-        """.trimIndent()
-        manager.onToolCallStarting("searchTopics", """{"query":"common cold"}""", "call_search")
-        manager.onToolCallCompleted("searchTopics", searchJson, "call_search")
-
-        // Step 2: getTopicOverview uses raw ID "16629" in args
-        manager.onToolCallStarting("getTopicOverview", """{"topicId":"16629"}""", "call_overview")
-
-        val overviewStep = manager.uiState.value.steps.find { it.id == "call_overview" }
-        assertEquals(
-            "The common cold in adults: Treatment and prevention",
-            overviewStep?.detail
-        )
-    }
-
-    @Test
-    fun `does not fall back to raw topic ID when title is unknown`() {
-        manager.onToolCallStarting("getTopicOverview", """{"topicId":"99999"}""", "call_unknown")
-        val step = manager.uiState.value.steps.find { it.id == "call_unknown" }
-        assertNull(step?.detail)
-    }
-
-    @Test
-    fun `correlates tool call completions accurately by callId`() {
-        manager.onToolCallStarting("getTopicOverview", """{"topicId":"16629"}""", "call_1")
-        manager.onToolCallStarting("getTopicSectionsText", """{"topicId":"16629"}""", "call_2")
-
-        val stepsInitial = manager.uiState.value.steps
-        assertEquals(2, stepsInitial.size)
-        assertTrue(stepsInitial.all { it.status == StreamingManager.StepStatus.IN_PROGRESS })
-
-        // Complete call_1
-        val overviewJson = """
-            {
-                "topicId": "16629",
-                "title": "The common cold in adults: Treatment and prevention",
-                "sections": [{"secId": "s1", "title": "Clinical presentation", "anchor": "s1"}],
-                "relatedTopics": []
-            }
-        """.trimIndent()
-        manager.onToolCallCompleted("getTopicOverview", overviewJson, "call_1")
-
-        val stepsAfterFirst = manager.uiState.value.steps
-        assertEquals(StreamingManager.StepStatus.COMPLETED, stepsAfterFirst.find { it.id == "call_1" }?.status)
-        assertEquals(StreamingManager.StepStatus.IN_PROGRESS, stepsAfterFirst.find { it.id == "call_2" }?.status)
     }
 
     @Test
@@ -201,8 +141,8 @@ class StreamingManagerTest {
     fun `transitions orchestration phases through evidence retrieval, synthesis, and completion`() {
         assertEquals(StreamingManager.OrchestrationPhase.IDLE, manager.uiState.value.phase)
 
-        // Stage 1: Evidence Retrieval starts on tool call
-        manager.onToolCallStarting("searchTopics", """{"query":"pneumonia"}""", "call_1")
+        // Stage 1: Evidence Retrieval starts on planned step
+        manager.onPlannedStepStarting("step_plan", "Plan Queries", liveStatus = "Planning searches…")
         assertEquals(StreamingManager.OrchestrationPhase.EVIDENCE_RETRIEVAL, manager.uiState.value.phase)
 
         // Stage 2: Synthesis starts
@@ -216,50 +156,6 @@ class StreamingManagerTest {
         // Reset returns to IDLE
         manager.reset()
         assertEquals(StreamingManager.OrchestrationPhase.IDLE, manager.uiState.value.phase)
-    }
-
-    @Test
-    fun `corrects 0 sections detail and avoids getting stuck in fetching evidence state`() {
-        // Topic setup
-        val searchJson = """{"query":"moxifloxacin","results":[{"id":"101","title":"Moxifloxacin: Drug information"}],"message":""}"""
-        manager.onToolCallStarting("searchTopics", """{"query":"moxifloxacin"}""", "call_search")
-        manager.onToolCallCompleted("searchTopics", searchJson, "call_search")
-
-        // Start fetching sections
-        manager.onToolCallStarting("getTopicSectionsText", """{"topicId":"101","sectionIds":["nonexistent"]}""", "call_sections")
-        val initialStep = manager.uiState.value.steps.find { it.id == "call_sections" }
-        assertEquals("Moxifloxacin: Drug information", initialStep?.detail)
-
-        // Complete with 0 sections matched
-        val emptySectionsJson = """{"topicId":"101","topicTitle":"Moxifloxacin: Drug information","sectionTitles":{},"markdown":""}"""
-        manager.onToolCallCompleted("getTopicSectionsText", emptySectionsJson, "call_sections")
-
-        val completedStep = manager.uiState.value.steps.find { it.id == "call_sections" }
-        assertEquals(StreamingManager.StepStatus.COMPLETED, completedStep?.status)
-        assertEquals("No sections matched in Moxifloxacin: Drug information", completedStep?.detail)
-    }
-
-    @Test
-    fun `tracks accumulated section count and singularizes section labels`() {
-        assertEquals(0, manager.uiState.value.sectionsReadCount)
-
-        // 1 section response
-        val oneSectionJson = """{"topicId":"101","topicTitle":"Amoxicillin","sectionTitles":{"s1":"Dosing"},"markdown":"Text"}"""
-        manager.onToolCallStarting("getTopicSectionsText", """{"topicId":"101"}""", "call_1")
-        manager.onToolCallCompleted("getTopicSectionsText", oneSectionJson, "call_1")
-
-        assertEquals(1, manager.uiState.value.sectionsReadCount)
-        val step1 = manager.uiState.value.steps.find { it.id == "call_1" }
-        assertEquals("1 section from Amoxicillin", step1?.detail)
-
-        // 3 sections response
-        val threeSectionsJson = """{"topicId":"102","topicTitle":"Doxycycline","sectionTitles":{"s1":"Dosing","s2":"Adverse","s3":"Renal"},"markdown":"Text"}"""
-        manager.onToolCallStarting("getTopicSectionsText", """{"topicId":"102"}""", "call_2")
-        manager.onToolCallCompleted("getTopicSectionsText", threeSectionsJson, "call_2")
-
-        assertEquals(4, manager.uiState.value.sectionsReadCount)
-        val step2 = manager.uiState.value.steps.find { it.id == "call_2" }
-        assertEquals("3 sections from Doxycycline", step2?.detail)
     }
 
     @Test
@@ -296,34 +192,6 @@ class StreamingManagerTest {
     }
 
     @Test
-    fun `getGraphicContent tool completion populates liveDiscoveredSources with isGraphic true`() {
-        val graphicJson = """{"graphicId":"12345","title":"Table 1: Empiric Antibiotic Regimens","markdown":"| Drug | Dose |\n|---|---|\n| Ceftriaxone | 1 g IV |"}"""
-        manager.onToolCallStarting("getGraphicContent", """{"graphicId":"12345"}""", "call_graphic")
-        manager.onToolCallCompleted("getGraphicContent", graphicJson, "call_graphic")
-
-        val sources = manager.uiState.value.discoveredSources
-        assertEquals(1, sources.size)
-        val source = sources.first()
-        assertEquals("12345", source.topicId)
-        assertEquals("Table 1: Empiric Antibiotic Regimens", source.title)
-        assertTrue(source.isGraphic)
-    }
-
-    @Test
-    fun `getTopicSectionsText tool completion populates liveDiscoveredSources with isGraphic false`() {
-        val sectionsJson = """{"topicId":"101","topicTitle":"Pneumonia Treatment","sectionTitles":{"s1":"Overview"},"markdown":"Text"}"""
-        manager.onToolCallStarting("getTopicSectionsText", """{"topicId":"101"}""", "call_sec")
-        manager.onToolCallCompleted("getTopicSectionsText", sectionsJson, "call_sec")
-
-        val sources = manager.uiState.value.discoveredSources
-        assertEquals(1, sources.size)
-        val source = sources.first()
-        assertEquals("101", source.topicId)
-        assertEquals("Pneumonia Treatment", source.title)
-        assertFalse(source.isGraphic)
-    }
-
-    @Test
     fun `TopicRef serializes and deserializes with isGraphic backwards compatibility`() {
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         // Older JSON without isGraphic field
@@ -341,7 +209,7 @@ class StreamingManagerTest {
     fun `epoch turnId prevents late callbacks from cancelled turn polluting a new turn`() {
         // Start Turn 1
         manager.startTurn("conv-1", "turn-1")
-        manager.onToolCallStarting("searchTopics", """{"query":"asthma"}""", "call_t1", turnId = "turn-1")
+        manager.onPlannedStepStarting("step_plan", "Plan Queries", liveStatus = "Planning…", turnId = "turn-1")
         assertEquals(1, manager.uiState.value.steps.size)
 
         // Start Turn 2
@@ -351,7 +219,7 @@ class StreamingManagerTest {
 
         // Late callback from Turn 1 arrives
         manager.onStreamingTextDelta("Late tokens from turn-1", turnId = "turn-1")
-        manager.onToolCallCompleted("searchTopics", "{}", "call_t1", turnId = "turn-1")
+        manager.onPlannedStepCompleted("step_plan", "2 queries", turnId = "turn-1")
 
         // Turn 2 state remains completely clean
         assertEquals("", manager.uiState.value.streamingText)

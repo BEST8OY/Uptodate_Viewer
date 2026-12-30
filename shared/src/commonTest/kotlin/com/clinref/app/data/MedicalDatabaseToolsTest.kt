@@ -11,10 +11,6 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
-import com.clinref.app.data.tools.GetGraphicContentTool
-import com.clinref.app.data.tools.GetTopicOverviewTool
-import com.clinref.app.data.tools.GetTopicSectionsTextTool
-import com.clinref.app.data.tools.SearchTopicsTool
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -196,40 +192,6 @@ class MedicalDatabaseToolsTest {
         val res = tools.getGraphicContent("999")
         assertNotNull(res.error)
         assertTrue(res.error!!.contains("not a table"))
-    }
-
-    @Test
-    fun `asToolList returns the 4 class-based retrieval tools`() {
-        val toolList = tools.asToolList()
-        assertEquals(4, toolList.size)
-        val names = toolList.map { it.name }.toSet()
-        assertTrue(names.contains("getTopicOverview"))
-        assertTrue(names.contains("searchTopics"))
-        assertTrue(names.contains("getTopicSectionsText"))
-        assertTrue(names.contains("getGraphicContent"))
-        assertFalse(names.contains("searchTopicSections"))
-        assertFalse(names.contains("getTopicBrief"))
-        assertFalse(names.contains("getTopicOutline"))
-        assertFalse(names.contains("submitClinicalAnswer"))
-    }
-
-    @Test
-    fun `class-based tools execute properly and return structured content`() = runBlocking {
-        every { searchRepository.searchTopics("metformin") } returns listOf(
-            SearchResult.Topic("Metformin Overview", "456")
-        )
-        val searchToolResult = tools.searchTopicsTool.execute(SearchTopicsTool.Args("metformin"))
-        assertEquals(1, searchToolResult.results.size)
-
-        every { assetRepository.getGraphic("999") } returns GraphicData(
-            id = "999",
-            title = "Sample Image",
-            imageHtml = "<div>img</div>",
-            subtype = "graphic_image"
-        )
-        val graphicResult = tools.getGraphicContentTool.execute(GetGraphicContentTool.Args("999"))
-        assertNotNull(graphicResult.error)
-        assertTrue(graphicResult.error!!.contains("not a table"))
     }
 
     @Test
@@ -749,26 +711,6 @@ class MedicalDatabaseToolsTest {
         val md = res.markdown
         assertTrue(md.contains("=== Calculator: AHA PREVENT Calculator ==="))
         assertTrue(md.contains("PREVENT Risk Calculator Inputs"))
-    }
-
-    @Test
-    fun `getTopicOverviewTool executes properly with snake_case and camelCase args`() = runBlocking {
-        every { contentRepository.getTopicContent("100") } returns ContentRepository.TopicContent(
-            outlineHtml = """<a href="appAction({&quot;section&quot;:&quot;H_SR&quot;})">Summary &amp; Recommendations</a>""",
-            bodyHtml = """<p id="H_SR">Guidance 10 mg.</p>"""
-        )
-        every { contentRepository.getTopicTitle("100") } returns "Topic 100"
-
-        // Execute via class-based Koog tool instance
-        val res1 = tools.getTopicOverviewTool.execute(
-            GetTopicOverviewTool.Args(topicId = "100")
-        )
-        assertEquals("100", res1.topicId)
-
-        // Test JSON argument deserialization parity
-        val jsonArgs = """{"topic_id": "100"}"""
-        val decodedArgs = json.decodeFromString<GetTopicOverviewTool.Args>(jsonArgs)
-        assertEquals("100", decodedArgs.topicId)
     }
 
     @Test

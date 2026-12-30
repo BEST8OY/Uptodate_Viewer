@@ -889,7 +889,8 @@ private fun RetrievalPlannerGroup(
     )
     val modelSummary = configuration.plannerModel.ifBlank { "Same as primary" }
     val supportsThinkingOverride = configuration.provider == AiProvider.GOOGLE ||
-        configuration.provider == AiProvider.OPENAI
+        configuration.provider == AiProvider.OPENAI ||
+        configuration.provider == AiProvider.ANTHROPIC
     val thinkingSummary = if (supportsThinkingOverride) {
         " · ${configuration.plannerThinkingLevel?.replaceFirstChar { it.uppercase() } ?: "Default"} thinking"
     } else {
@@ -973,7 +974,9 @@ private fun RetrievalPlannerGroup(
                         )
                         if (supportsThinkingOverride) {
                             SettingsChipGroup(
-                                title = if (configuration.provider == AiProvider.GOOGLE) {
+                                title = if (configuration.provider == AiProvider.GOOGLE ||
+                                    configuration.provider == AiProvider.ANTHROPIC
+                                ) {
                                     "Planner Thinking Level"
                                 } else {
                                     "Planner Reasoning Effort"

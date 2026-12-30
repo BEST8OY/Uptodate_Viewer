@@ -396,7 +396,7 @@ class SearchDaoTest {
     }
 
     @Test
-    fun `matchedSections excludes OR-fallback noise and searchTopicSectionsFts ranks inside-topic sections with shorthand`() {
+    fun `matchedSections excludes OR-fallback noise`() {
         val ftsDb = createInMemoryFtsDb()
         try {
             insertTopic("1031", "Atrial fibrillation in adults: Use of oral anticoagulants")
@@ -412,12 +412,6 @@ class SearchDaoTest {
                 "SPECIFIC PATIENT GROUPS > Chronic kidney disease > Choice of anticoagulant > Stage G4 or G5",
                 "In patients with atrial fibrillation and chronic kidney disease stage G4 or G5, apixaban dosing requires caution."
             )
-            insertFtsDoc(
-                ftsDb, 3L, 1, "1031", "H9999", "medical_review",
-                "Atrial fibrillation in adults: Use of oral anticoagulants",
-                "INVESTIGATIONAL AGENTS",
-                "Factor XIa inhibitors are investigational."
-            )
 
             val dbManager = mockk<DatabaseManager>(relaxed = true)
             every { dbManager.getUnidexDb() } returns unidexDb
@@ -426,43 +420,9 @@ class SearchDaoTest {
             every { dbManager.getFtsDbOrNull() } returns ftsDb
             val dao = SearchDao(dbManager)
 
-            // DB-driven unidex query.engl acronym expansion ("pe" -> "pulmonary embolism" / "preeclampsia") without hardcoded maps
-            unidexDb.useExecute(
-                "INSERT INTO query (nqid, disp, hide, engl, d1, d2, d3, weight) VALUES (99, 'pe', 'T', 'pulmonary embolism', 'p', 'pe', 'pe', 10)"
-            )
-            unidexDb.useExecute(
-                "INSERT INTO query (nqid, disp, hide, engl, d1, d2, d3, weight) VALUES (100, 'pe (preeclampsia)', NULL, 'preeclampsia', 'p', 'pe', 'pe ', 30008)"
-            )
-            insertTopic("8265", "Acute pulmonary embolism in adults")
-            insertFtsDoc(
-                ftsDb, 4L, 1, "8265", "H8265", "medical_review",
-                "Acute pulmonary embolism in adults",
-                "INITIAL TREATMENT > Anticoagulation",
-                "Prompt anticoagulation is indicated for acute pulmonary embolism in most patients."
-            )
-
             // Query where AND fails ("apixaban" + "nonexistent_term_xyz"): OR hits must NOT enter matchedSections
             val noisySearch = dao.searchTopicsDetailed("apixaban nonexistent_term_xyz")
             assertTrue(noisySearch.matchedSections.isEmpty())
-
-            // Topic-scoped FTS with Tier 1 searchQuery + question token overlap finds H3984411832
-            val scoped = dao.searchTopicSectionsFts(
-                topicId = "1031",
-                question = "68yo man with afib and ckd stage g4, apixaban dose?",
-                searchQuery = "apixaban"
-            )
-            assertTrue(scoped.isNotEmpty())
-            assertEquals("H3984411832", scoped.first().sectionId)
-            assertTrue(scoped.none { it.sectionId == "H9999" })
-
-            // Topic-scoped Tier 2 FTS expands "pe" via unidex query.engl even with empty searchQuery
-            val englScoped = dao.searchTopicSectionsFts(
-                topicId = "8265",
-                question = "acute pe anticoagulation",
-                searchQuery = ""
-            )
-            assertTrue(englScoped.isNotEmpty())
-            assertEquals("H8265", englScoped.first().sectionId)
         } finally {
             ftsDb.close()
         }
@@ -551,16 +511,8 @@ class SearchDaoTest {
                 every { mgr.hasFtsDb() } returns true
                 every { mgr.getFtsDbOrNull() } returns satFtsDb
             })
-            val nonStarved = satDao.searchTopicSectionsFts(
-                topicId = "201",
-                question = "dosing in renal disease? (kidney)",
-                searchQuery = "abdominal pain",
-                limit = 2
-            )
-            assertEquals("H_SPEC", nonStarved.firstOrNull()?.sectionId)
             assertTrue(satDao.searchFts("abdominal", limit = 0).isEmpty())
             assertTrue(satDao.searchFts("abdominal", limit = -1).isEmpty())
-            assertTrue(satDao.searchTopicSectionsFts("201", "dosing", limit = -1).isEmpty())
         } finally {
             satFtsDb.close()
         }

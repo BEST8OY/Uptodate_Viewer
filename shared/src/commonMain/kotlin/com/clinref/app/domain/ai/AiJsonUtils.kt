@@ -5,7 +5,7 @@ import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Shared JSON configuration and string sanitization utilities
- * for the AI domain layer (TurnContextAccumulator, StreamingManager).
+ * for the AI domain layer (ClinicalOrchestrator, PlannedRetrieval, StreamingManager).
  */
 object AiJsonUtils {
 

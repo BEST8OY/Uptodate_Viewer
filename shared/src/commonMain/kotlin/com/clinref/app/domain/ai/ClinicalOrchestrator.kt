@@ -30,7 +30,6 @@ import kotlinx.coroutines.flow.Flow
  */
 class ClinicalOrchestrator(
     private val medicalDatabaseTools: MedicalDatabaseTools,
-    private val secureLogger: SecureLogger? = null,
     private val semanticRetrievalService: SemanticRetrievalService? = null
 ) {
     companion object {

@@ -15,8 +15,8 @@ import kotlinx.serialization.json.jsonPrimitive
  * Raw SQLite DAO for the optional `clinref_embeddings.db` vector index (schema v1).
  *
  * Memory layout & design:
- * - **Tier 1** (`topic_embeddings` 256-d + `kind IN (2, 3)` tables/calculators 768-d
- *   + `intent_prototypes` 768-d) is loaded lazily into compact flat packed `ByteArray`
+ * - **Tier 1** (`topic_embeddings` 256-d + `kind IN (2, 3)` tables/calculators 768-d)
+ *   is loaded lazily into compact flat packed `ByteArray`
  *   int8 matrices (~15 MB total RAM for the full 22.5k-topic / 10.5k-doc corpus).
  * - **Tier 2** (`kind = 1` sections, ~457k chunks at 256-d) stays on disk and is
  *   queried scoped by `entity_id` via `PRIMARY KEY (kind, entity_id, section_id, chunk_idx)` (< 2 ms).

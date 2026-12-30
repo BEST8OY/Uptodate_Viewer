@@ -56,18 +56,6 @@ class SearchRepository(
         )
     }
 
-    fun searchTopicSectionsFts(
-        topicId: String,
-        question: String,
-        searchQuery: String = "",
-        limit: Int = 8
-    ): List<MatchedSectionHint> = searchDao.searchTopicSectionsFts(
-        topicId = topicId,
-        question = question,
-        searchQuery = searchQuery,
-        limit = limit
-    )
-
     fun searchFullText(
         query: String,
         audience: Audience = Audience.ALL,
