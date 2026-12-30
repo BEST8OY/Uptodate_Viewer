@@ -1,0 +1,14 @@
+ClinRef — Third-Party Notices
+
+This project integrates optional on-device semantic retrieval powered by:
+
+1. EmbeddingGemma 2 text 270M
+   Source: https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm
+   Base model: google/embeddinggemma-2
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   Note: Model weights and generated vector indexes (`clinref_embeddings.db`) are
+   NOT bundled in source control and must be downloaded/generated separately.
+
+2. LiteRT-LM (`com.google.ai.edge.litertlm:litertlm-jvm` & `litertlm-android`, 0.21.0)
+   Source: https://github.com/google-ai-edge/LiteRT-LM
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
